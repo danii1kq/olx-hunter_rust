@@ -6,10 +6,11 @@ min_score = 8
 desired = ["16 ГБ оперативной памяти", "SSD от 512 ГБ"]
 red_flags = ["дефекты", "после ремонта", "перекупщик"]
 # reference_price_kzt = 230000
-# Пауза между переходами по OLX и пределы обхода выдачи.
-request_delay_seconds = 1.0
-max_pages = 10
-max_navigations = 60
+# Пауза между запросами к OLX и пределы обхода выдачи.
+# Одна страница API содержит 40 объявлений: 50 страниц = до 2000 карточек.
+request_delay_seconds = 0.2
+max_pages = 50
+max_navigations = 500
 # Пауза между проверками в фоновом режиме наблюдения.
 watch_interval_seconds = 120
 
@@ -18,4 +19,4 @@ model = "hy4-flash"
 max_per_run = 20
 max_per_day = 50
 # Сколько запросов к модели выполнять одновременно.
-workers = 3
+workers = 6

@@ -122,7 +122,7 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
     }
     connection.pragma_update(None, "journal_mode", "WAL")?;
     {
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for statement in BASE_SCHEMA {
             transaction.execute(statement, [])?;
         }
@@ -196,7 +196,7 @@ pub fn timestamp() -> String {
 
 /// Marks unfinished runs as interrupted after a crash.
 pub fn recover_runs(connection: &mut Connection, keep_id: Option<i64>) -> StorageResult<()> {
-    let transaction = connection.transaction()?;
+    let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if let Some(keep) = keep_id {
         transaction.execute(
             "UPDATE runs SET status='interrupted',
@@ -222,7 +222,7 @@ pub fn recover_runs(connection: &mut Connection, keep_id: Option<i64>) -> Storag
 
 /// Inserts a new run row and returns its id.
 pub fn start_run(connection: &mut Connection, config: &Config) -> StorageResult<i64> {
-    let transaction = connection.transaction()?;
+    let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     transaction.execute(
         "INSERT INTO runs(started_at,status,profile) VALUES (?, 'running', ?)",
         params![timestamp(), config.to_profile_json()],
@@ -258,7 +258,7 @@ pub fn save_item(
     let now = timestamp();
     let snapshot = snapshot_json(listing);
     let identity = olx_id(&listing.url);
-    let transaction = connection.transaction()?;
+    let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut existing: Option<i64> = None;
     if let Some(identity) = &identity {
         existing = transaction
@@ -309,7 +309,7 @@ pub fn reserve_attempt(
     let day = now.date_naive();
     let today = day.format("%Y-%m-%d").to_string();
     let tomorrow = (day + chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
-    let transaction = connection.transaction()?;
+    let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let daily: i64 = transaction.query_row(
         "SELECT count(*) FROM attempts WHERE started_at>=? AND started_at<?",
         params![today, tomorrow],
@@ -526,7 +526,7 @@ pub fn finish_attempt(
     message: Option<&str>,
     retry_time: Option<&str>,
 ) -> StorageResult<()> {
-    let transaction = connection.transaction()?;
+    let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     transaction.execute("UPDATE attempts SET outcome=? WHERE id=?", params![outcome, attempt_id])?;
     if let Some(result) = result {
         transaction.execute(
@@ -688,7 +688,7 @@ fn listing_row_from(row: &Row<'_>) -> rusqlite::Result<ListingRow> {
 /// Toggles the favorite flag for every listing sharing the OLX id.
 /// Returns the affected ids, or an empty vector when nothing matched.
 pub fn set_favorite(connection: &mut Connection, listing_id: i64, favorite: bool) -> StorageResult<Vec<i64>> {
-    let transaction = connection.transaction()?;
+    let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut statement = transaction.prepare(
         "UPDATE listings SET favorite=? WHERE id=? OR olx_id=(SELECT olx_id FROM listings WHERE id=?)
          RETURNING id",
