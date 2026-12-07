@@ -1,0 +1,32 @@
+# Local secrets, configuration, and runtime data
+.env
+.env.*
+!.env.example
+/config.local.toml
+/data/
+/reports/
+/logs/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.pre-queue.bak*
+*.pre-web.bak*
+*.log
+
+# Rust build output
+/target/
+
+# Frontend tooling
+node_modules/
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# Agent skills and their lockfile stay local, never in the repository
+.agents/
+.claude/
+.opencode/
+skills-lock.json
