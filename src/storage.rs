@@ -1,0 +1,823 @@
+//! SQLite storage: schema migrations, run bookkeeping and query helpers.
+//!
+//! The schema mirrors the original Python application so an existing
+//! `hunter.sqlite3` keeps working after the switch to Rust.
+
+use std::path::{Path, PathBuf};
+
+use chrono::{SecondsFormat, Utc};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::Serialize;
+use serde_json::Value;
+use thiserror::Error;
+
+use crate::config::Config;
+use crate::listing::{Listing, olx_id};
+
+pub const SCHEMA_VERSION: i64 = 2;
+
+const BASE_SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS listings (
+        id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE,
+        first_seen TEXT NOT NULL, last_seen TEXT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS runs (
+        id INTEGER PRIMARY KEY, started_at TEXT NOT NULL,
+        status TEXT NOT NULL, profile TEXT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS analyses (
+        cache_key TEXT PRIMARY KEY, result TEXT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS run_items (
+        run_id INTEGER NOT NULL REFERENCES runs(id),
+        listing_id INTEGER NOT NULL REFERENCES listings(id),
+        snapshot TEXT NOT NULL, reason TEXT, result TEXT,
+        included INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (run_id, listing_id)
+    )",
+    "CREATE TABLE IF NOT EXISTS attempts (
+        id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES runs(id),
+        cache_key TEXT NOT NULL, started_at TEXT NOT NULL, outcome TEXT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+];
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("{0}")]
+    Message(String),
+}
+
+pub type StorageResult<T> = Result<T, StorageError>;
+
+/// Opens one connection with the pragmas the application relies on.
+pub fn connect(path: &Path) -> StorageResult<Connection> {
+    let connection = Connection::open(path)?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
+    connection.pragma_update(None, "busy_timeout", 15_000)?;
+    Ok(connection)
+}
+
+pub fn schema_version(connection: &Connection) -> StorageResult<i64> {
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(StorageError::Message(
+            "Версия базы данных новее версии приложения".into(),
+        ));
+    }
+    Ok(version)
+}
+
+fn column_exists(connection: &Connection, table: &str, column: &str) -> StorageResult<bool> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Creates or migrates the database. Call under the scan lock.
+pub fn initialize(path: &Path) -> StorageResult<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| StorageError::Message(error.to_string()))?;
+    }
+    let mut connection = connect(path)?;
+    let version = schema_version(&connection)?;
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+    let had_listings: bool = connection
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='listings'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if had_listings {
+        let suffix = if version == 0 { ".pre-web.bak" } else { ".pre-queue.bak" };
+        let backup_path = path.with_file_name(format!(
+            "{}{}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            suffix
+        ));
+        if !backup_path.exists() {
+            let temporary = backup_path.with_extension("bak.tmp");
+            if temporary.exists() {
+                std::fs::remove_file(&temporary)
+                    .map_err(|error| StorageError::Message(error.to_string()))?;
+            }
+            connection.execute("VACUUM INTO ?1", [temporary.to_string_lossy().as_ref()])?;
+            std::fs::rename(&temporary, &backup_path)
+                .map_err(|error| StorageError::Message(error.to_string()))?;
+        }
+    }
+    connection.pragma_update(None, "journal_mode", "WAL")?;
+    {
+        let transaction = connection.transaction()?;
+        for statement in BASE_SCHEMA {
+            transaction.execute(statement, [])?;
+        }
+        if !column_exists(&transaction, "listings", "favorite")? {
+            transaction.execute(
+                "ALTER TABLE listings ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !column_exists(&transaction, "listings", "olx_id")? {
+            transaction.execute("ALTER TABLE listings ADD COLUMN olx_id TEXT", [])?;
+        }
+        if !column_exists(&transaction, "run_items", "analysis_input")? {
+            transaction.execute("ALTER TABLE run_items ADD COLUMN analysis_input TEXT", [])?;
+        }
+        for (column, definition) in [
+            ("collection_finished", "INTEGER NOT NULL DEFAULT 0"),
+            ("collection_error", "TEXT"),
+            ("analysis_error", "TEXT"),
+            ("analysis_retry_at", "TEXT"),
+        ] {
+            if !column_exists(&transaction, "runs", column)? {
+                transaction.execute(&format!("ALTER TABLE runs ADD COLUMN {column} {definition}"), [])?;
+            }
+        }
+        transaction.execute(
+            "UPDATE runs SET collection_finished=1 WHERE status IN ('completed', 'partial')",
+            [],
+        )?;
+        {
+            let mut statement = transaction.prepare("SELECT id, url FROM listings")?;
+            let rows = statement
+                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (id, url) in rows {
+                transaction.execute(
+                    "UPDATE listings SET olx_id=? WHERE id=?",
+                    params![olx_id(&url), id],
+                )?;
+            }
+        }
+        transaction.execute("CREATE INDEX IF NOT EXISTS listings_olx_id ON listings(olx_id)", [])?;
+        transaction.execute(
+            "UPDATE listings SET favorite=1 WHERE olx_id IN (
+                SELECT olx_id FROM listings WHERE favorite=1 AND olx_id IS NOT NULL
+            )",
+            [],
+        )?;
+        transaction.execute(
+            "CREATE INDEX IF NOT EXISTS run_items_listing_run ON run_items(listing_id, run_id DESC)",
+            [],
+        )?;
+        transaction.execute(
+            "CREATE INDEX IF NOT EXISTS attempts_cache_outcome ON attempts(cache_key, outcome)",
+            [],
+        )?;
+        transaction.execute(
+            "CREATE INDEX IF NOT EXISTS attempts_started_at ON attempts(started_at)",
+            [],
+        )?;
+        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        transaction.commit()?;
+    }
+    Ok(())
+}
+
+/// Current UTC timestamp in the format stored in SQLite.
+pub fn timestamp() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false)
+}
+
+/// Marks unfinished runs as interrupted after a crash.
+pub fn recover_runs(connection: &mut Connection, keep_id: Option<i64>) -> StorageResult<()> {
+    let transaction = connection.transaction()?;
+    if let Some(keep) = keep_id {
+        transaction.execute(
+            "UPDATE runs SET status='interrupted',
+                collection_error=CASE WHEN collection_finished=0
+                    THEN coalesce(collection_error, 'Сбор объявлений был прерван.')
+                    ELSE collection_error END
+            WHERE status IN ('running', 'watching') AND id!=?",
+            [keep],
+        )?;
+    } else {
+        transaction.execute(
+            "UPDATE runs SET status='interrupted',
+                collection_error=CASE WHEN collection_finished=0
+                    THEN coalesce(collection_error, 'Сбор объявлений был прерван.')
+                    ELSE collection_error END
+            WHERE status IN ('running', 'watching')",
+            [],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+/// Inserts a new run row and returns its id.
+pub fn start_run(connection: &mut Connection, config: &Config) -> StorageResult<i64> {
+    let transaction = connection.transaction()?;
+    transaction.execute(
+        "INSERT INTO runs(started_at,status,profile) VALUES (?, 'running', ?)",
+        params![timestamp(), config.to_profile_json()],
+    )?;
+    let id = transaction.last_insert_rowid();
+    transaction.commit()?;
+    Ok(id)
+}
+
+fn snapshot_json(listing: &Listing) -> String {
+    serde_json::json!({
+        "url": listing.url,
+        "title": listing.title,
+        "price_kzt": listing.price_kzt,
+        "city": listing.city,
+        "published_at": listing.published_at,
+        "image_url": listing.image_url,
+    })
+    .to_string()
+}
+
+/// Upserts the listing and records it in the run. Returns the listing id when
+/// this run item is new.
+pub fn save_item(
+    connection: &mut Connection,
+    run_id: i64,
+    listing: &Listing,
+    reason: Option<&str>,
+    payload: Option<&str>,
+    result: Option<&str>,
+    included: bool,
+) -> StorageResult<Option<i64>> {
+    let now = timestamp();
+    let snapshot = snapshot_json(listing);
+    let identity = olx_id(&listing.url);
+    let transaction = connection.transaction()?;
+    let mut existing: Option<i64> = None;
+    if let Some(identity) = &identity {
+        existing = transaction
+            .query_row(
+                "SELECT id FROM listings WHERE olx_id=? ORDER BY id LIMIT 1",
+                [identity],
+                |row| row.get(0),
+            )
+            .optional()?;
+    }
+    if existing.is_none() {
+        existing = transaction
+            .query_row("SELECT id FROM listings WHERE url=?", [&listing.url], |row| row.get(0))
+            .optional()?;
+    }
+    let listing_id = match existing {
+        Some(id) => {
+            transaction.execute("UPDATE listings SET last_seen=? WHERE id=?", params![now, id])?;
+            id
+        }
+        None => {
+            transaction.execute(
+                "INSERT INTO listings(url,first_seen,last_seen,olx_id) VALUES (?,?,?,?)",
+                params![listing.url, now, now, identity],
+            )?;
+            transaction.last_insert_rowid()
+        }
+    };
+    transaction.execute(
+        "INSERT INTO run_items(run_id,listing_id,snapshot,reason,result,included,analysis_input)
+         VALUES (?,?,?,?,?,?,?) ON CONFLICT(run_id,listing_id) DO NOTHING",
+        params![run_id, listing_id, snapshot, reason, result, included, payload],
+    )?;
+    let inserted = transaction.changes() > 0;
+    transaction.commit()?;
+    Ok(inserted.then_some(listing_id))
+}
+
+/// Reserves one model attempt inside the daily budget.
+pub fn reserve_attempt(
+    connection: &mut Connection,
+    run_id: i64,
+    listing_id: i64,
+    cache_key: &str,
+    per_day: u32,
+) -> StorageResult<Option<i64>> {
+    let now = Utc::now();
+    let day = now.date_naive();
+    let today = day.format("%Y-%m-%d").to_string();
+    let tomorrow = (day + chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+    let transaction = connection.transaction()?;
+    let daily: i64 = transaction.query_row(
+        "SELECT count(*) FROM attempts WHERE started_at>=? AND started_at<?",
+        params![today, tomorrow],
+        |row| row.get(0),
+    )?;
+    if daily >= i64::from(per_day) {
+        transaction.commit()?;
+        return Ok(None);
+    }
+    transaction.execute(
+        "INSERT INTO attempts(run_id,cache_key,started_at,outcome) VALUES (?,?,?,'reserved')",
+        params![run_id, cache_key, now.to_rfc3339_opts(SecondsFormat::Micros, false)],
+    )?;
+    let id = transaction.last_insert_rowid();
+    transaction.execute(
+        "UPDATE run_items SET reason='retry_requires_confirmation' WHERE run_id=? AND listing_id=?",
+        params![run_id, listing_id],
+    )?;
+    transaction.commit()?;
+    Ok(Some(id))
+}
+
+/// One run with aggregate counters, shaped exactly like the frontend expects.
+#[derive(Debug, Clone, Serialize)]
+pub struct RunSummary {
+    pub id: i64,
+    pub started_at: String,
+    pub status: String,
+    pub profile: Value,
+    pub saved: i64,
+    pub analyzed: i64,
+    pub pending: i64,
+    pub included: i64,
+    pub needs_retry: i64,
+    pub collection_finished: bool,
+    pub collection_error: Option<String>,
+    pub analysis_error: Option<String>,
+    pub analysis_retry_at: Option<String>,
+}
+
+fn run_summary_from_row(row: &Row<'_>) -> rusqlite::Result<RunSummary> {
+    let profile: String = row.get(3)?;
+    let profile: Value = serde_json::from_str(&profile).unwrap_or(Value::Null);
+    let reduced = serde_json::json!({
+        "query": profile.get("query").cloned().unwrap_or(Value::Null),
+        "city": profile.get("city").cloned().unwrap_or(Value::Null),
+        "max_price_kzt": profile.get("max_price_kzt").cloned().unwrap_or(Value::Null),
+        "min_score": profile.get("min_score").cloned().unwrap_or(Value::Null),
+    });
+    Ok(RunSummary {
+        id: row.get(0)?,
+        started_at: row.get(1)?,
+        status: row.get(2)?,
+        profile: reduced,
+        collection_finished: row.get::<_, i64>(4)? != 0,
+        collection_error: row.get(5)?,
+        analysis_error: row.get(6)?,
+        analysis_retry_at: row.get(7)?,
+        saved: row.get(8)?,
+        analyzed: row.get(9)?,
+        pending: row.get(10)?,
+        included: row.get(11)?,
+        needs_retry: row.get(12)?,
+    })
+}
+
+const SUMMARY_SELECT: &str = "
+    SELECT r.id, r.started_at, r.status, r.profile,
+        r.collection_finished, r.collection_error, r.analysis_error, r.analysis_retry_at,
+        count(i.listing_id) AS saved, count(i.result) AS analyzed,
+        count(i.analysis_input) AS pending, coalesce(sum(i.included), 0) AS included,
+        count(CASE WHEN i.analysis_input IS NOT NULL
+            AND i.reason='retry_requires_confirmation' THEN 1 END) AS needs_retry
+    FROM (SELECT * FROM runs ";
+
+/// Returns run summaries, newest first. `run_id` narrows the result to one run.
+pub fn run_summaries(
+    connection: &Connection,
+    run_id: Option<i64>,
+    limit: i64,
+) -> StorageResult<Vec<RunSummary>> {
+    let (sql, params): (String, Vec<i64>) = match run_id {
+        Some(id) => (
+            format!("{SUMMARY_SELECT}WHERE id=? ORDER BY id DESC LIMIT ?) r
+                LEFT JOIN run_items i ON i.run_id=r.id
+                GROUP BY r.id ORDER BY r.id DESC"),
+            vec![id, limit],
+        ),
+        None => (
+            format!("{SUMMARY_SELECT}ORDER BY id DESC LIMIT ?) r
+                LEFT JOIN run_items i ON i.run_id=r.id
+                GROUP BY r.id ORDER BY r.id DESC"),
+            vec![limit],
+        ),
+    };
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement
+        .query_map(rusqlite::params_from_iter(params), run_summary_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Stored run row used to resume analysis.
+#[derive(Debug, Clone)]
+pub struct RunRow {
+    pub id: i64,
+    pub status: String,
+    pub profile: String,
+    pub analysis_retry_at: Option<String>,
+    pub collection_error: Option<String>,
+}
+
+pub fn find_run(connection: &Connection, run_id: i64) -> StorageResult<Option<RunRow>> {
+    Ok(connection
+        .query_row(
+            "SELECT id, status, profile, analysis_retry_at, collection_error FROM runs WHERE id=?",
+            [run_id],
+            |row| {
+                Ok(RunRow {
+                    id: row.get(0)?,
+                    status: row.get(1)?,
+                    profile: row.get(2)?,
+                    analysis_retry_at: row.get(3)?,
+                    collection_error: row.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Listing ids of a run that still have a prepared model payload.
+pub fn pending_listing_ids(connection: &Connection, run_id: i64) -> StorageResult<Vec<i64>> {
+    let mut statement = connection.prepare(
+        "SELECT listing_id FROM run_items WHERE run_id=? AND analysis_input IS NOT NULL ORDER BY rowid",
+    )?;
+    let rows = statement
+        .query_map([run_id], |row| row.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Distinct OLX ids that already have a saved analysis.
+pub fn known_olx_ids(connection: &Connection) -> StorageResult<std::collections::HashSet<String>> {
+    let mut statement = connection.prepare(
+        "SELECT DISTINCT l.olx_id FROM listings l JOIN run_items i ON i.listing_id=l.id
+         WHERE i.result IS NOT NULL AND l.olx_id IS NOT NULL",
+    )?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<std::collections::HashSet<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn cached_analysis(connection: &Connection, cache_key: &str) -> StorageResult<Option<String>> {
+    Ok(connection
+        .query_row("SELECT result FROM analyses WHERE cache_key=?", [cache_key], |row| row.get(0))
+        .optional()?)
+}
+
+/// Attempts already spent for one cache key, split into total and legacy failures.
+pub fn attempt_counts(connection: &Connection, cache_key: &str) -> StorageResult<(i64, i64)> {
+    Ok(connection.query_row(
+        "SELECT count(*) AS total, count(CASE WHEN outcome='failed' THEN 1 END) AS legacy
+         FROM attempts WHERE cache_key=? AND outcome IN ('reserved','ambiguous','invalid_response','failed')",
+        [cache_key],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
+pub fn analysis_input(connection: &Connection, run_id: i64, listing_id: i64) -> StorageResult<Option<String>> {
+    Ok(connection
+        .query_row(
+            "SELECT analysis_input FROM run_items WHERE run_id=? AND listing_id=?",
+            params![run_id, listing_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// Updates one run item after a model attempt.
+#[allow(clippy::too_many_arguments)]
+pub fn set_item(
+    connection: &Connection,
+    run_id: i64,
+    listing_id: i64,
+    reason: Option<&str>,
+    result: Option<&str>,
+    included: bool,
+    keep_payload: bool,
+) -> StorageResult<()> {
+    connection.execute(
+        "UPDATE run_items SET reason=?, result=?, included=?,
+            analysis_input=CASE WHEN ? THEN analysis_input END
+         WHERE run_id=? AND listing_id=?",
+        params![reason, result, included, keep_payload, run_id, listing_id],
+    )?;
+    Ok(())
+}
+
+/// Stores the outcome of an attempt and the optional valid analysis atomically.
+#[allow(clippy::too_many_arguments)]
+pub fn finish_attempt(
+    connection: &mut Connection,
+    attempt_id: i64,
+    outcome: &str,
+    cache_key: &str,
+    result: Option<&str>,
+    run_id: i64,
+    listing_id: i64,
+    reason: Option<&str>,
+    included: bool,
+    keep_payload: bool,
+    message: Option<&str>,
+    retry_time: Option<&str>,
+) -> StorageResult<()> {
+    let transaction = connection.transaction()?;
+    transaction.execute("UPDATE attempts SET outcome=? WHERE id=?", params![outcome, attempt_id])?;
+    if let Some(result) = result {
+        transaction.execute(
+            "INSERT INTO analyses VALUES(?,?) ON CONFLICT DO NOTHING",
+            params![cache_key, result],
+        )?;
+    }
+    transaction.execute(
+        "UPDATE run_items SET reason=?, result=?, included=?,
+            analysis_input=CASE WHEN ? THEN analysis_input END
+         WHERE run_id=? AND listing_id=?",
+        params![reason, result, included, keep_payload, run_id, listing_id],
+    )?;
+    if let Some(message) = message {
+        transaction.execute(
+            "UPDATE runs SET analysis_error=?, analysis_retry_at=? WHERE id=?",
+            params![message, retry_time, run_id],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+pub fn update_run_status(
+    connection: &Connection,
+    run_id: i64,
+    status: &str,
+    analysis_error: Option<&str>,
+    analysis_retry_at: Option<&str>,
+) -> StorageResult<()> {
+    connection.execute(
+        "UPDATE runs SET status=?, analysis_error=?, analysis_retry_at=? WHERE id=?",
+        params![status, analysis_error, analysis_retry_at, run_id],
+    )?;
+    Ok(())
+}
+
+pub fn set_collection_state(
+    connection: &Connection,
+    run_id: i64,
+    finished: bool,
+    error: Option<&str>,
+) -> StorageResult<()> {
+    connection.execute(
+        "UPDATE runs SET collection_finished=?, collection_error=? WHERE id=?",
+        params![finished, error, run_id],
+    )?;
+    Ok(())
+}
+
+pub fn reset_run_for_resume(connection: &Connection, run_id: i64) -> StorageResult<()> {
+    connection.execute(
+        "UPDATE runs SET status='running', collection_error=NULL, analysis_error=NULL,
+            analysis_retry_at=NULL WHERE id=?",
+        [run_id],
+    )?;
+    Ok(())
+}
+
+/// Counters used when finalizing a run.
+pub fn finalize_counters(connection: &Connection, run_id: i64) -> StorageResult<(i64, i64)> {
+    Ok(connection.query_row(
+        "SELECT count(analysis_input), count(CASE WHEN reason='retry_limit' THEN 1 END)
+         FROM run_items WHERE run_id=?",
+        [run_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
+pub fn setup_completed(connection: &Connection) -> StorageResult<bool> {
+    Ok(connection
+        .query_row("SELECT 1 FROM app_settings WHERE key='setup_completed'", [], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+pub fn mark_setup_completed(connection: &Connection) -> StorageResult<()> {
+    connection.execute(
+        "INSERT OR REPLACE INTO app_settings VALUES('setup_completed', '1')",
+        [],
+    )?;
+    Ok(())
+}
+
+/// One saved run item as returned to the UI.
+#[derive(Debug, Clone, Serialize)]
+pub struct ListingRow {
+    pub id: i64,
+    pub run_id: i64,
+    pub listing: Value,
+    pub analysis: Option<Value>,
+    pub reason: Option<String>,
+    pub included: bool,
+    pub favorite: bool,
+}
+
+/// Reads run items for the UI. `favorites` ignores `run_id` and returns the
+/// latest item of every favorite listing.
+pub fn listing_rows(
+    connection: &Connection,
+    run_id: Option<i64>,
+    favorites: bool,
+    included_only: bool,
+) -> StorageResult<Vec<ListingRow>> {
+    let mut result = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if favorites {
+        let mut statement = connection.prepare(
+            "SELECT i.listing_id, i.run_id, i.snapshot, i.result, i.reason, i.included, l.favorite, l.olx_id
+             FROM listings l JOIN run_items i ON l.id=i.listing_id
+             WHERE l.favorite=1 AND i.run_id=(
+                 SELECT max(j.run_id) FROM run_items j WHERE j.listing_id=l.id
+             ) ORDER BY i.run_id DESC, i.listing_id DESC",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let identity: String = row
+                .get::<_, Option<String>>(7)?
+                .unwrap_or_else(|| row.get::<_, i64>(0).map(|id| id.to_string()).unwrap_or_default());
+            if !seen.insert(identity) {
+                continue;
+            }
+            result.push(listing_row_from(row)?);
+        }
+        return Ok(result);
+    }
+    let run_id = match run_id {
+        Some(id) => id,
+        None => connection
+            .query_row("SELECT max(id) FROM runs", [], |row| row.get::<_, Option<i64>>(0))?
+            .unwrap_or(0),
+    };
+    let mut statement = connection.prepare(
+        "SELECT i.listing_id, i.run_id, i.snapshot, i.result, i.reason, i.included, l.favorite, l.olx_id
+         FROM run_items i JOIN listings l ON l.id=i.listing_id
+         WHERE i.run_id=? AND (?=0 OR i.included=1) ORDER BY i.listing_id DESC",
+    )?;
+    let mut rows = statement.query(params![run_id, included_only])?;
+    while let Some(row) = rows.next()? {
+        result.push(listing_row_from(row)?);
+    }
+    Ok(result)
+}
+
+fn listing_row_from(row: &Row<'_>) -> rusqlite::Result<ListingRow> {
+    let snapshot: String = row.get(2)?;
+    let analysis: Option<String> = row.get(3)?;
+    Ok(ListingRow {
+        id: row.get(0)?,
+        run_id: row.get(1)?,
+        listing: serde_json::from_str(&snapshot).unwrap_or(Value::Null),
+        analysis: analysis.and_then(|text| serde_json::from_str(&text).ok()),
+        reason: row.get(4)?,
+        included: row.get::<_, i64>(5)? != 0,
+        favorite: row.get::<_, i64>(6)? != 0,
+    })
+}
+
+/// Toggles the favorite flag for every listing sharing the OLX id.
+/// Returns the affected ids, or an empty vector when nothing matched.
+pub fn set_favorite(connection: &mut Connection, listing_id: i64, favorite: bool) -> StorageResult<Vec<i64>> {
+    let transaction = connection.transaction()?;
+    let mut statement = transaction.prepare(
+        "UPDATE listings SET favorite=? WHERE id=? OR olx_id=(SELECT olx_id FROM listings WHERE id=?)
+         RETURNING id",
+    )?;
+    let ids = statement
+        .query_map(params![i64::from(favorite), listing_id, listing_id], |row| row.get(0))?
+        .collect::<Result<Vec<i64>, _>>()?;
+    drop(statement);
+    transaction.commit()?;
+    Ok(ids)
+}
+
+/// Snapshot and result of every included item of a run, for CSV export.
+pub fn export_rows(connection: &Connection, run_id: i64) -> StorageResult<Vec<(String, String)>> {
+    let mut statement =
+        connection.prepare("SELECT snapshot, result FROM run_items WHERE run_id=? AND included=1")?;
+    let rows = statement
+        .query_map([run_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn run_exists(connection: &Connection, run_id: i64) -> StorageResult<bool> {
+    Ok(connection
+        .query_row("SELECT 1 FROM runs WHERE id=?", [run_id], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+/// Path helper used by callers that only have the database file.
+pub fn database_dir(path: &Path) -> PathBuf {
+    path.parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hunter.sqlite3");
+        (dir, path)
+    }
+
+    fn listing(index: i64) -> Listing {
+        Listing {
+            url: format!("https://www.olx.kz/d/obyavlenie/x-ID{index}.html"),
+            title: format!("ThinkPad {index}"),
+            price_kzt: Some(170_000),
+            city: Some("Алматы".into()),
+            published_at: Some(Utc::now()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn initialize_is_idempotent_and_keeps_rows() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        initialize(&path).unwrap();
+        let connection = connect(&path).unwrap();
+        assert_eq!(schema_version(&connection).unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn migrates_a_legacy_database_with_backup() {
+        let (dir, path) = temp_db();
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute(
+                    "CREATE TABLE listings (id INTEGER PRIMARY KEY, url TEXT UNIQUE, first_seen TEXT, last_seen TEXT)",
+                    [],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO listings VALUES(1, 'https://www.olx.kz/d/example-ID1.html', 'a', 'b')",
+                    [],
+                )
+                .unwrap();
+        }
+        initialize(&path).unwrap();
+        assert!(dir.path().join("hunter.sqlite3.pre-web.bak").exists());
+        let connection = connect(&path).unwrap();
+        let (url, favorite): (String, i64) = connection
+            .query_row("SELECT url, favorite FROM listings WHERE id=1", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(url, "https://www.olx.kz/d/example-ID1.html");
+        assert_eq!(favorite, 0);
+    }
+
+    #[test]
+    fn records_runs_and_items() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let mut connection = connect(&path).unwrap();
+        let config = Config::from_toml(
+            "query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n",
+        )
+        .unwrap();
+        let run_id = start_run(&mut connection, &config).unwrap();
+        let first = save_item(&mut connection, run_id, &listing(1), None, Some("{\"a\":1}"), None, false)
+            .unwrap();
+        assert!(first.is_some());
+        let again = save_item(&mut connection, run_id, &listing(1), None, None, None, false).unwrap();
+        assert_eq!(again, None);
+        let summaries = run_summaries(&connection, Some(run_id), 1).unwrap();
+        assert_eq!(summaries[0].saved, 1);
+        assert_eq!(summaries[0].pending, 1);
+        assert_eq!(summaries[0].profile["query"], "ThinkPad");
+    }
+
+    #[test]
+    fn reserves_attempts_within_the_daily_budget() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let mut connection = connect(&path).unwrap();
+        let config = Config::from_toml(
+            "query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n",
+        )
+        .unwrap();
+        let run_id = start_run(&mut connection, &config).unwrap();
+        let listing_id = save_item(&mut connection, run_id, &listing(1), None, Some("{}"), None, false)
+            .unwrap()
+            .unwrap();
+        assert!(reserve_attempt(&mut connection, run_id, listing_id, "key", 1).unwrap().is_some());
+        assert!(reserve_attempt(&mut connection, run_id, listing_id, "key", 1).unwrap().is_none());
+    }
+}
