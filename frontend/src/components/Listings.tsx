@@ -51,11 +51,23 @@ function safeOlxLink(value: string): string | null {
   }
 }
 
+function safeImageUrl(value?: string | null): string | null {
+  if (!value) return null
+  try {
+    const url = new URL(value)
+    const host = url.hostname
+    return url.protocol === "https:" && (host === "olxcdn.com" || host.endsWith(".olxcdn.com")) && !url.username && !url.password && (!url.port || url.port === "443") ? url.href : null
+  } catch {
+    return null
+  }
+}
+
 function Picture({ item }: { item: Listing }) {
   const [failed, setFailed] = useState(false)
-  useEffect(() => setFailed(false), [item.listing.image_url])
-  return <div className="listing-image">{item.listing.image_url && !failed
-    ? <img src={item.listing.image_url} alt="" loading="lazy" referrerPolicy="no-referrer" onError={() => setFailed(true)} />
+  const source = safeImageUrl(item.listing.image_url)
+  useEffect(() => setFailed(false), [source])
+  return <div className="listing-image">{source && !failed
+    ? <img src={source} alt="" loading="lazy" referrerPolicy="no-referrer" onError={() => setFailed(true)} />
     : <div className="image-placeholder"><ImageOff size={23} /><span>Нет фото</span></div>}</div>
 }
 

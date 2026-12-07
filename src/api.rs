@@ -267,6 +267,11 @@ async fn local_security(State(state): State<AppState>, request: Request, next: N
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("geolocation=(), camera=(), microphone=()"),
+    );
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
@@ -831,5 +836,31 @@ mod tests {
         assert!(std::fs::read_to_string(dir.path().join(".env")).unwrap().contains("synthetic-secret"));
         let saved = Config::load(&dir.path().join("config.local.toml")).unwrap();
         assert_eq!(saved.query, "ThinkPad");
+    }
+
+    #[test]
+    fn export_csv_neutralizes_formulas() {
+        let rows = vec![(
+            serde_json::json!({
+                "url": "https://www.olx.kz/d/obyavlenie/x-ID1.html",
+                "title": "=cmd|' /C calc'!A0",
+                "city": "Алматы",
+                "price_kzt": 170000,
+            })
+            .to_string(),
+            serde_json::json!({
+                "score": 8,
+                "summary": "+SUM(A1)",
+                "risks": ["@risk"],
+                "verdict": "inspect",
+            })
+            .to_string(),
+        )];
+        let csv = export_csv(&rows).unwrap();
+        assert!(csv.starts_with('\u{feff}'));
+        assert!(csv.contains("\"score\",\"price_kzt\",\"title\""));
+        assert!(csv.contains("\"'=cmd|"));
+        assert!(csv.contains("\"'+SUM(A1)\""));
+        assert!(csv.contains("\"'@risk\""));
     }
 }
