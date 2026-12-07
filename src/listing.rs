@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, TimeZone, Utc};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -43,7 +43,7 @@ pub fn olx_id(url: &str) -> Option<String> {
 }
 
 /// A normalized OLX advertisement.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Listing {
     pub url: String,
     pub title: String,
@@ -400,7 +400,7 @@ mod tests {
         assert!(!text.contains("777 123"));
         assert!(!text.contains("seller@example.com"));
         assert!(!text.contains("t.me"));
-        assert_eq!(text, "[контакт], почта [контакт] или [контакт]");
+        assert_eq!(text, "Звоните [контакт], почта [контакт] или [контакт]");
     }
 
     #[test]
