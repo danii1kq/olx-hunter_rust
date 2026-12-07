@@ -130,12 +130,30 @@ pub trait Analyser: Send + Sync {
     fn analyse(&self, payload: Value, model: String) -> AnalyseFuture;
 }
 
-/// Reads the API key from the environment.
+/// Reads the API key from the runtime override or the environment.
 pub fn llm_api_key() -> Option<String> {
+    if let Some(key) = runtime_key()
+        .read()
+        .expect("key lock is not poisoned")
+        .clone()
+    {
+        return Some(key);
+    }
     std::env::var("LLM_API_KEY")
         .ok()
         .filter(|key| !key.trim().is_empty())
         .or_else(|| std::env::var("OPENCODE_API_KEY").ok().filter(|key| !key.trim().is_empty()))
+}
+
+/// Replaces the key for the current process without touching the environment.
+pub fn set_llm_api_key(key: Option<String>) {
+    *runtime_key().write().expect("key lock is not poisoned") = key;
+}
+
+fn runtime_key() -> &'static std::sync::RwLock<Option<String>> {
+    static RUNTIME_KEY: std::sync::OnceLock<std::sync::RwLock<Option<String>>> =
+        std::sync::OnceLock::new();
+    RUNTIME_KEY.get_or_init(|| std::sync::RwLock::new(None))
 }
 
 /// OpenAI-compatible HTTP client for the OpenCode inference gateway.

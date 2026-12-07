@@ -4,4 +4,5 @@ pub mod analysis;
 pub mod config;
 pub mod listing;
 pub mod olx;
+pub mod service;
 pub mod storage;

@@ -1,0 +1,1125 @@
+//! The scan, watch and resume pipeline shared by the CLI and the web API.
+
+use std::collections::HashSet;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use chrono::{DateTime, Utc};
+use fs2::FileExt;
+use rusqlite::Connection;
+use serde::Serialize;
+use serde_json::Value;
+use thiserror::Error;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio_util::sync::CancellationToken;
+
+use crate::analysis::{
+    Analyser, Analysis, AnalysisError, cache_key, llm_api_key, payload_for,
+};
+use crate::config::Config;
+use crate::listing::{Listing, filter_reason, read_listings};
+use crate::olx::{Collected, CollectOptions, Collector, SearchResult};
+use crate::storage::{self, RunSummary, StorageError};
+
+#[derive(Debug, Error)]
+pub enum ServiceError {
+    #[error("Уже выполняется другое сканирование")]
+    Busy,
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("{0}")]
+    Message(String),
+}
+
+/// Snapshot of pipeline progress, forwarded to the UI.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Progress {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch: Option<bool>,
+}
+
+pub type ProgressFn = Arc<dyn Fn(Progress) + Send + Sync>;
+
+fn no_progress() -> ProgressFn {
+    Arc::new(|_| {})
+}
+
+/// Result of one scan invocation.
+#[derive(Debug, Clone, Default)]
+pub struct RunOutcome {
+    pub run_id: i64,
+    pub partial: bool,
+    pub processed: usize,
+    pub errors: usize,
+    pub message: Option<String>,
+}
+
+/// Cross-process lock on `data/scan.lock`.
+struct ScanLock {
+    file: File,
+}
+
+impl ScanLock {
+    fn acquire(path: &Path) -> Result<Self, ServiceError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| ServiceError::Message(error.to_string()))?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|error| ServiceError::Message(error.to_string()))?;
+        file.try_lock_exclusive().map_err(|_| ServiceError::Busy)?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for ScanLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Runs a short blocking database section on the blocking pool.
+pub async fn db_call<T, F>(path: &Path, work: F) -> Result<T, ServiceError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Connection) -> Result<T, ServiceError> + Send + 'static,
+{
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut connection = storage::connect(&path)?;
+        work(&mut connection)
+    })
+    .await
+    .map_err(|error| ServiceError::Message(format!("фоновая задача упала: {error}")))?
+}
+
+/// Initializes the database and optionally recovers interrupted runs.
+pub async fn prepare_database(path: PathBuf, recover: bool) -> Result<(), ServiceError> {
+    let already_ready = if path.exists() {
+        db_call(&path, |connection| {
+            Ok(storage::schema_version(connection)? == storage::SCHEMA_VERSION)
+        })
+        .await
+        .unwrap_or(false)
+    } else {
+        false
+    };
+    if already_ready && !recover {
+        return Ok(());
+    }
+    let lock_path = path.parent().unwrap_or(Path::new(".")).join("scan.lock");
+    match ScanLock::acquire(&lock_path) {
+        Ok(_lock) => {
+            let init_path = path.clone();
+            db_call(&path, move |_| {
+                storage::initialize(&init_path)?;
+                Ok(())
+            })
+            .await?;
+            if recover {
+                db_call(&path, |connection| {
+                    storage::recover_runs(connection, None)?;
+                    Ok(())
+                })
+                .await?;
+            }
+            Ok(())
+        }
+        Err(ServiceError::Busy) if already_ready => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Everything one scan needs.
+#[derive(Clone)]
+pub struct ScanRequest {
+    pub config: Config,
+    pub db_path: PathBuf,
+    pub input_path: Option<PathBuf>,
+    pub limit: Option<usize>,
+    pub use_ai: bool,
+    pub retry_failed: bool,
+    pub run_id: Option<i64>,
+    pub keep_open: bool,
+    pub stop: CancellationToken,
+    pub skip_known: bool,
+}
+
+impl ScanRequest {
+    /// A plain foreground scan of the configured profile.
+    pub fn new(config: Config, db_path: PathBuf) -> Self {
+        Self {
+            config,
+            db_path,
+            input_path: None,
+            limit: None,
+            use_ai: false,
+            retry_failed: false,
+            run_id: None,
+            keep_open: false,
+            stop: CancellationToken::new(),
+            skip_known: false,
+        }
+    }
+}
+
+/// Executes one scan: collect, persist, analyse, finalize.
+pub async fn run_scan(
+    request: ScanRequest,
+    collector: Arc<dyn Collector>,
+    analyser: Arc<dyn Analyser>,
+    progress: Option<ProgressFn>,
+) -> Result<RunOutcome, ServiceError> {
+    let progress = progress.unwrap_or_else(no_progress);
+    let ScanRequest {
+        config,
+        db_path,
+        input_path,
+        limit,
+        use_ai,
+        retry_failed,
+        run_id,
+        keep_open,
+        stop,
+        skip_known,
+    } = request;
+    let _lock = ScanLock::acquire(&db_path.parent().unwrap_or(Path::new(".")).join("scan.lock"))?;
+    let init_path = db_path.clone();
+    db_call(&db_path, move |_| {
+        storage::initialize(&init_path)?;
+        Ok(())
+    })
+    .await?;
+
+    let run_config = config.clone();
+    let run_id = db_call(&db_path, move |connection| {
+        storage::recover_runs(connection, run_id)?;
+        match run_id {
+            None => Ok(storage::start_run(connection, &run_config)?),
+            Some(id) => {
+                if storage::find_run(connection, id)?.is_none() {
+                    return Err(ServiceError::Message("Запуск не найден".into()));
+                }
+                storage::reset_run_for_resume(connection, id)?;
+                Ok(id)
+            }
+        }
+    })
+    .await?;
+
+    let started_at = Utc::now();
+    let started = Instant::now();
+    progress(Progress {
+        phase: Some("searching".into()),
+        run_id: Some(run_id),
+        ..Default::default()
+    });
+
+    let known: HashSet<String> = if skip_known {
+        db_call(&db_path, |connection| Ok(storage::known_olx_ids(connection)?)).await?
+    } else {
+        HashSet::new()
+    };
+
+    // Analysis workers consume listing ids while collection keeps running.
+    let (queue_tx, queue_rx) = mpsc::unbounded_channel::<i64>();
+    let queue_rx = Arc::new(AsyncMutex::new(queue_rx));
+    let pause = Arc::new(PauseState::default());
+    let budget = Arc::new(Budget::new());
+    let analysis_handle = if use_ai {
+        Some(tokio::spawn(run_analysis_pool(
+            db_path.clone(),
+            run_id,
+            config.clone(),
+            queue_rx,
+            analyser.clone(),
+            retry_failed,
+            stop.clone(),
+            pause.clone(),
+            budget.clone(),
+        )))
+    } else {
+        None
+    };
+
+    let mut processed = 0usize;
+    let mut metrics = serde_json::Map::new();
+    let source: SearchResult = if let Some(input_path) = &input_path {
+        let (listings, errors) = tokio::task::spawn_blocking({
+            let input_path = input_path.clone();
+            move || read_listings(&input_path)
+        })
+        .await
+        .map_err(|error| ServiceError::Message(error.to_string()))?
+        .map_err(ServiceError::Message)?;
+        for listing in listings {
+            if let Some(listing_id) = store_listing(
+                &db_path,
+                run_id,
+                &config,
+                &listing,
+                None,
+                true,
+                started_at,
+                use_ai,
+                &queue_tx,
+                &mut metrics,
+                &started,
+            )
+            .await?
+            {
+                let _ = listing_id;
+                processed += 1;
+            }
+        }
+        SearchResult {
+            errors,
+            ..Default::default()
+        }
+    } else {
+        let (sink_tx, mut sink_rx) = mpsc::unbounded_channel::<Collected>();
+        let options = CollectOptions {
+            limit,
+            known,
+            stop: stop.clone(),
+        };
+        let collect_future = collector.collect(config.clone(), options, sink_tx);
+        let collect_handle = tokio::spawn(collect_future);
+        while let Some(collected) = sink_rx.recv().await {
+            if let Some(listing_id) = store_listing(
+                &db_path,
+                run_id,
+                &config,
+                &collected.listing,
+                collected.reason,
+                false,
+                started_at,
+                use_ai,
+                &queue_tx,
+                &mut metrics,
+                &started,
+            )
+            .await?
+            {
+                processed += 1;
+                let _ = listing_id;
+            }
+        }
+        collect_handle
+            .await
+            .map_err(|error| ServiceError::Message(error.to_string()))?
+    };
+
+    metrics.insert(
+        "collection_seconds".into(),
+        Value::from((started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0),
+    );
+    let mut source_error = source.error;
+    if source.errors > 0 && source_error.is_none() {
+        source_error = Some(format!(
+            "Не удалось обработать карточек или страниц: {}.",
+            source.errors
+        ));
+    }
+    let clean = source_error.is_none() && !source.limited;
+    db_call(&db_path, {
+        let source_error = source_error.clone();
+        move |connection| {
+            if keep_open && !clean {
+                connection.execute(
+                    "UPDATE runs SET collection_error=? WHERE id=?",
+                    rusqlite::params![source_error, run_id],
+                )?;
+            } else {
+                storage::set_collection_state(
+                    connection,
+                    run_id,
+                    clean,
+                    source_error.as_deref(),
+                )?;
+            }
+            Ok(())
+        }
+    })
+    .await?;
+    progress(Progress {
+        phase: Some(if use_ai { "analyzing" } else { "searching" }.into()),
+        run_id: Some(run_id),
+        ..Default::default()
+    });
+
+    drop(queue_tx);
+    let analysis = match analysis_handle {
+        Some(handle) => handle
+            .await
+            .map_err(|error| ServiceError::Message(error.to_string()))?,
+        None => AnalysisOutcome::default(),
+    };
+
+    metrics.insert(
+        "model_seconds".into(),
+        Value::from((analysis.model_seconds * 1000.0).round() / 1000.0),
+    );
+    let (partial, message) = finish_run(&db_path, run_id, analysis).await?;
+    metrics.insert(
+        "processed".into(),
+        Value::from(processed as u64),
+    );
+    if keep_open {
+        db_call(&db_path, move |connection| {
+            storage::update_run_status(connection, run_id, "watching", None, None)?;
+            Ok(())
+        })
+        .await?;
+        progress(Progress {
+            phase: Some("watching".into()),
+            run_id: Some(run_id),
+            metrics: Some(Value::Object(metrics)),
+            watch: Some(true),
+            ..Default::default()
+        });
+    } else {
+        progress(Progress {
+            phase: Some(if partial { "partial" } else { "completed" }.into()),
+            run_id: Some(run_id),
+            metrics: Some(Value::Object(metrics)),
+            ..Default::default()
+        });
+    }
+    Ok(RunOutcome {
+        run_id,
+        partial,
+        processed,
+        errors: source.errors,
+        message,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn store_listing(
+    db_path: &Path,
+    run_id: i64,
+    config: &Config,
+    listing: &Listing,
+    source_reason: Option<String>,
+    keep_filtered: bool,
+    started_at: DateTime<Utc>,
+    use_ai: bool,
+    queue_tx: &mpsc::UnboundedSender<i64>,
+    metrics: &mut serde_json::Map<String, Value>,
+    started: &Instant,
+) -> Result<Option<i64>, ServiceError> {
+    let reason = filter_reason(listing, config, Utc::now(), Some(started_at), false);
+    if reason.is_some() && !keep_filtered {
+        return Ok(None);
+    }
+    let reason = reason.map(str::to_string).or(source_reason);
+    let mut payload: Option<String> = None;
+    let mut cached: Option<String> = None;
+    let mut final_reason = reason;
+    if final_reason.is_none() {
+        let prepared = payload_for(listing, config);
+        let key = cache_key(&prepared, &config.ai.model);
+        let match_result = db_call(db_path, move |connection| {
+            Ok(storage::cached_analysis(connection, &key)?)
+        })
+        .await?;
+        if let Some(result) = match_result {
+            cached = Some(result);
+        } else if use_ai {
+            payload = Some(serde_json::to_string(&prepared).expect("payload is serializable"));
+            final_reason = Some("analysis_pending".into());
+        } else {
+            final_reason = Some("not_analyzed".into());
+        }
+    }
+    let included = cached
+        .as_deref()
+        .and_then(|result| result_included(result, config))
+        .unwrap_or(false);
+    let listing_clone = listing.clone();
+    let reason_clone = final_reason.clone();
+    let payload_clone = payload.clone();
+    let cached_clone = cached.clone();
+    let listing_id = db_call(db_path, move |connection| {
+        Ok(storage::save_item(
+            connection,
+            run_id,
+            &listing_clone,
+            reason_clone.as_deref(),
+            payload_clone.as_deref(),
+            cached_clone.as_deref(),
+            included,
+        )?)
+    })
+    .await?;
+    if listing_id.is_some() {
+        metrics
+            .entry("first_saved_seconds")
+            .or_insert_with(|| Value::from((started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0));
+    }
+    if payload.is_some()
+        && let Some(id) = listing_id
+    {
+        let _ = queue_tx.send(id);
+    }
+    Ok(listing_id)
+}
+
+fn result_included(result: &str, config: &Config) -> Option<bool> {
+    let analysis: Analysis = serde_json::from_str(result).ok()?;
+    Some(analysis.score >= config.min_score && analysis.verdict == crate::analysis::Verdict::Inspect)
+}
+
+#[derive(Default)]
+struct PauseState {
+    paused: AtomicBool,
+    message: Mutex<Option<String>>,
+    until: Mutex<Option<String>>,
+}
+
+impl PauseState {
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    fn pause(&self, message: &str, until: Option<String>) {
+        let mut current = self.message.lock().expect("pause mutex is not poisoned");
+        if current.is_none() {
+            *current = Some(message.to_string());
+            *self.until.lock().expect("pause mutex is not poisoned") = until;
+        }
+        self.paused.store(true, Ordering::SeqCst);
+    }
+}
+
+struct Budget {
+    used: AtomicU32,
+}
+
+impl Budget {
+    fn new() -> Self {
+        Self {
+            used: AtomicU32::new(0),
+        }
+    }
+
+    /// Reserves one slot of the per-run budget, or returns false.
+    fn try_reserve(&self, limit: u32) -> bool {
+        let mut current = self.used.load(Ordering::SeqCst);
+        loop {
+            if current >= limit {
+                return false;
+            }
+            match self.used.compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return true,
+                Err(value) => current = value,
+            }
+        }
+    }
+
+    fn release(&self) {
+        self.used.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Default)]
+struct AnalysisOutcome {
+    message: Option<String>,
+    until: Option<String>,
+    model_seconds: f64,
+}
+
+/// Processes listings from `receiver` with `config.ai.workers` concurrent calls.
+#[allow(clippy::too_many_arguments)]
+async fn run_analysis_pool(
+    db_path: PathBuf,
+    run_id: i64,
+    config: Config,
+    receiver: Arc<AsyncMutex<mpsc::UnboundedReceiver<i64>>>,
+    analyser: Arc<dyn Analyser>,
+    retry_failed: bool,
+    stop: CancellationToken,
+    pause: Arc<PauseState>,
+    budget: Arc<Budget>,
+) -> AnalysisOutcome {
+    let model_seconds = Arc::new(AtomicU64::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..config.ai.workers.max(1) {
+        let db_path = db_path.clone();
+        let config = config.clone();
+        let receiver = receiver.clone();
+        let analyser = analyser.clone();
+        let pause = pause.clone();
+        let budget = budget.clone();
+        let stop = stop.clone();
+        let model_seconds = model_seconds.clone();
+        handles.push(tokio::spawn(async move {
+            loop {
+                let listing_id = {
+                    let mut receiver = receiver.lock().await;
+                    receiver.recv().await
+                };
+                let Some(listing_id) = listing_id else {
+                    break;
+                };
+                if stop.is_cancelled() || pause.is_paused() {
+                    continue;
+                }
+                process_one(
+                    &db_path,
+                    run_id,
+                    &config,
+                    listing_id,
+                    analyser.as_ref(),
+                    retry_failed,
+                    &pause,
+                    &budget,
+                    &model_seconds,
+                )
+                .await;
+            }
+        }));
+    }
+    for handle in handles {
+        let _ = handle.await;
+    }
+    AnalysisOutcome {
+        message: pause.message.lock().expect("pause mutex").clone(),
+        until: pause.until.lock().expect("pause mutex").clone(),
+        model_seconds: model_seconds.load(Ordering::SeqCst) as f64 / 1000.0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_one(
+    db_path: &Path,
+    run_id: i64,
+    config: &Config,
+    listing_id: i64,
+    analyser: &dyn Analyser,
+    retry_failed: bool,
+    pause: &PauseState,
+    budget: &Budget,
+    model_seconds: &AtomicU64,
+) {
+    enum Prepared {
+        Cached,
+        Skip,
+        Ready { payload: Value, key: String, total: i64 },
+    }
+
+    if pause.is_paused() {
+        return;
+    }
+    let model = config.ai.model.clone();
+    let config_for_db = config.clone();
+    let prepared = match db_call(db_path, move |connection| {
+        let Some(text) = storage::analysis_input(connection, run_id, listing_id)? else {
+            return Ok(Prepared::Skip);
+        };
+        let payload: Value = serde_json::from_str(&text)
+            .map_err(|error| ServiceError::Message(error.to_string()))?;
+        let key = cache_key(&payload, &config_for_db.ai.model);
+        if let Some(result) = storage::cached_analysis(connection, &key)? {
+            let included = result_included(&result, &config_for_db).unwrap_or(false);
+            storage::set_item(connection, run_id, listing_id, None, Some(&result), included, false)?;
+            return Ok(Prepared::Cached);
+        }
+        let (total, legacy) = storage::attempt_counts(connection, &key)?;
+        if total >= 2 && total != legacy {
+            storage::set_item(connection, run_id, listing_id, Some("retry_limit"), None, false, false)?;
+            return Ok(Prepared::Skip);
+        }
+        if total > 0 && !retry_failed {
+            storage::set_item(
+                connection,
+                run_id,
+                listing_id,
+                Some("retry_requires_confirmation"),
+                None,
+                false,
+                true,
+            )?;
+            return Ok(Prepared::Skip);
+        }
+        Ok(Prepared::Ready { payload, key, total })
+    })
+    .await
+    {
+        Ok(prepared) => prepared,
+        Err(_) => return,
+    };
+    let Prepared::Ready { payload, key, total } = prepared else {
+        return;
+    };
+
+    if !budget.try_reserve(config.ai.max_per_run) {
+        pause.pause("Достигнут лимит текущей сессии анализа.", None);
+        return;
+    }
+    let reservation = db_call(db_path, {
+        let key = key.clone();
+        let per_day = config.ai.max_per_day;
+        move |connection| {
+            Ok(storage::reserve_attempt(
+                connection,
+                run_id,
+                listing_id,
+                &key,
+                per_day,
+            )?)
+        }
+    })
+    .await;
+    let attempt = match reservation {
+        Ok(Some(attempt)) => attempt,
+        Ok(None) => {
+            budget.release();
+            let tomorrow = Utc::now().date_naive() + chrono::Duration::days(1);
+            let until = tomorrow
+                .and_hms_opt(0, 0, 0)
+                .map(|date| date.and_utc().to_rfc3339());
+            pause.pause("Достигнут суточный лимит запросов к модели.", until);
+            return;
+        }
+        Err(_) => {
+            budget.release();
+            return;
+        }
+    };
+
+    let started = Instant::now();
+    let response = analyser.analyse(payload, model).await;
+    model_seconds.fetch_add(started.elapsed().as_millis() as u64, Ordering::SeqCst);
+
+    let (outcome, mut reason, result): (&str, Option<&str>, Option<String>) = match &response {
+        Ok(analysis) => ("success", None, Some(
+            serde_json::to_string(analysis).expect("analysis is serializable"),
+        )),
+        Err(AnalysisError::AuthRejected { .. }) | Err(AnalysisError::MissingKey) => {
+            pause.pause("Модель отклонила ключ или доступ. Проверьте настройки.", None);
+            ("auth_rejected", Some("analysis_pending"), None)
+        }
+        Err(AnalysisError::RateLimited { retry_at }) => {
+            pause.pause(
+                "Сервис модели ограничил запросы. Продолжите анализ после паузы.",
+                retry_at.clone(),
+            );
+            ("rate_limited", Some("analysis_pending"), None)
+        }
+        Err(AnalysisError::Unavailable) | Err(AnalysisError::Provider { .. }) => {
+            pause.pause(
+                "Ошибка сервиса модели. Для текущей карточки нужен явный повтор.",
+                None,
+            );
+            ("ambiguous", Some("retry_requires_confirmation"), None)
+        }
+        Err(AnalysisError::InvalidResponse(_)) => {
+            ("invalid_response", Some("retry_requires_confirmation"), None)
+        }
+    };
+    if matches!(outcome, "ambiguous" | "invalid_response") && total > 0 {
+        reason = Some("retry_limit");
+    }
+    let included = result
+        .as_deref()
+        .and_then(|result| result_included(result, config))
+        .unwrap_or(false);
+    let keep_payload = result.is_none() && reason != Some("retry_limit");
+    let (message, until) = {
+        let message = pause.message.lock().expect("pause mutex").clone();
+        let until = pause.until.lock().expect("pause mutex").clone();
+        (message, until)
+    };
+    let _ = db_call(db_path, move |connection| {
+        storage::finish_attempt(
+            connection,
+            attempt,
+            outcome,
+            &key,
+            result.as_deref(),
+            run_id,
+            listing_id,
+            reason,
+            included,
+            keep_payload,
+            message.as_deref(),
+            until.as_deref(),
+        )?;
+        Ok(())
+    })
+    .await;
+}
+
+/// Updates status and counters at the end of a scan.
+async fn finish_run(
+    db_path: &Path,
+    run_id: i64,
+    outcome: AnalysisOutcome,
+) -> Result<(bool, Option<String>), ServiceError> {
+    db_call(db_path, move |connection| {
+        let run = storage::find_run(connection, run_id)?
+            .ok_or_else(|| ServiceError::Message("Запуск не найден".into()))?;
+        let (remaining, terminal) = storage::finalize_counters(connection, run_id)?;
+        let message = outcome.message.clone().or_else(|| {
+            if remaining > 0 {
+                Some("Некоторые объявления ожидают подтверждения повторного анализа.".into())
+            } else if terminal > 0 {
+                Some("Для некоторых объявлений исчерпаны попытки анализа.".into())
+            } else {
+                None
+            }
+        });
+        let partial = run.collection_error.is_some() || message.is_some();
+        let status = if partial { "partial" } else { "completed" };
+        storage::update_run_status(
+            connection,
+            run_id,
+            status,
+            message.as_deref(),
+            outcome.until.as_deref(),
+        )?;
+        Ok((partial, run.collection_error.or(message)))
+    })
+    .await
+}
+
+/// Repeats scans in one run until `stop` is cancelled.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_watch(
+    config: Config,
+    db_path: PathBuf,
+    collector: Arc<dyn Collector>,
+    analyser: Arc<dyn Analyser>,
+    progress: Option<ProgressFn>,
+    stop: CancellationToken,
+    interval_seconds: Option<u64>,
+) -> Result<(), ServiceError> {
+    let progress = progress.unwrap_or_else(no_progress);
+    let interval = interval_seconds.unwrap_or(config.watch_interval_seconds);
+    let mut run_id: Option<i64> = None;
+    while !stop.is_cancelled() {
+        let mut request = ScanRequest::new(config.clone(), db_path.clone());
+        request.use_ai = true;
+        request.run_id = run_id;
+        request.keep_open = true;
+        request.skip_known = true;
+        request.stop = stop.clone();
+        match run_scan(request, collector.clone(), analyser.clone(), Some(progress.clone())).await {
+            Ok(outcome) => run_id = Some(outcome.run_id),
+            Err(ServiceError::Busy) => progress(Progress {
+                phase: Some("watching".into()),
+                run_id,
+                error: Some("Уже выполняется другое сканирование.".into()),
+                ..Default::default()
+            }),
+            Err(error) => return Err(error),
+        }
+        tokio::select! {
+            _ = stop.cancelled() => break,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(interval)) => {}
+        }
+    }
+    if let Some(run_id) = run_id {
+        db_call(&db_path, move |connection| {
+            connection.execute(
+                "UPDATE runs SET status='completed' WHERE id=? AND status IN ('watching', 'running', 'partial')",
+                [run_id],
+            )?;
+            Ok(())
+        })
+        .await?;
+    }
+    progress(Progress {
+        phase: Some("completed".into()),
+        run_id,
+        watch: Some(false),
+        ..Default::default()
+    });
+    Ok(())
+}
+
+/// Continues the saved analysis queue of one run.
+pub async fn resume_analysis(
+    db_path: PathBuf,
+    run_id: i64,
+    retry_failed: bool,
+    analyser: Arc<dyn Analyser>,
+    progress: Option<ProgressFn>,
+) -> Result<(bool, Option<String>), ServiceError> {
+    let progress = progress.unwrap_or_else(no_progress);
+    let _lock = ScanLock::acquire(&db_path.parent().unwrap_or(Path::new(".")).join("scan.lock"))?;
+    let (config, ids) = db_call(&db_path, move |connection| {
+        let run = storage::find_run(connection, run_id)?
+            .ok_or_else(|| ServiceError::Message("Запуск не найден".into()))?;
+        let config = Config::from_profile_json(&run.profile).map_err(ServiceError::Message)?;
+        if let Some(retry_at) = &run.analysis_retry_at
+            && let Ok(retry_at) = DateTime::parse_from_rfc3339(retry_at)
+            && retry_at.with_timezone(&Utc) > Utc::now()
+        {
+            return Err(ServiceError::Message("Сервис модели ещё ограничивает запросы".into()));
+        }
+        let ids = storage::pending_listing_ids(connection, run_id)?;
+        if ids.is_empty() {
+            return Err(ServiceError::Message("В очереди этого запуска нет объявлений".into()));
+        }
+        storage::reset_run_for_resume(connection, run_id)?;
+        Ok((config, ids))
+    })
+    .await?;
+    progress(Progress {
+        phase: Some("analyzing".into()),
+        run_id: Some(run_id),
+        ..Default::default()
+    });
+
+    let (queue_tx, queue_rx) = mpsc::unbounded_channel::<i64>();
+    for id in ids {
+        let _ = queue_tx.send(id);
+    }
+    drop(queue_tx);
+    let queue_rx = Arc::new(AsyncMutex::new(queue_rx));
+    let pause = Arc::new(PauseState::default());
+    let budget = Arc::new(Budget::new());
+    let stop = CancellationToken::new();
+    let outcome = run_analysis_pool(
+        db_path.clone(),
+        run_id,
+        config,
+        queue_rx,
+        analyser,
+        retry_failed,
+        stop,
+        pause,
+        budget,
+    )
+    .await;
+    let (partial, message) = finish_run(&db_path, run_id, outcome).await?;
+    progress(Progress {
+        phase: Some(if partial { "partial" } else { "completed" }.into()),
+        run_id: Some(run_id),
+        ..Default::default()
+    });
+    Ok((partial, message))
+}
+
+/// Reads run summaries for the CLI and API.
+pub async fn summaries(db_path: &Path, run_id: Option<i64>, limit: i64) -> Result<Vec<RunSummary>, ServiceError> {
+    db_call(db_path, move |connection| Ok(storage::run_summaries(connection, run_id, limit)?)).await
+}
+
+/// True when an API key is configured in the environment or `.env`.
+pub fn key_present(env_path: &Path) -> bool {
+    if llm_api_key().is_some() {
+        return true;
+    }
+    if !env_path.exists() {
+        return false;
+    }
+    dotenvy::from_path_iter(env_path)
+        .map(|values| {
+            values.filter_map(Result::ok).any(|(key, value)| {
+                matches!(key.as_str(), "LLM_API_KEY" | "OPENCODE_API_KEY") && !value.trim().is_empty()
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Stores a new API key in `.env` and the current process environment.
+pub fn save_api_key(env_path: &Path, key: &str) -> Result<(), ServiceError> {
+    if key.contains(['\r', '\n', '\0']) {
+        return Err(ServiceError::Message("Ключ должен занимать одну строку".into()));
+    }
+    let mut lines: Vec<String> = std::fs::read_to_string(env_path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("LLM_API_KEY="))
+        .map(str::to_string)
+        .collect();
+    lines.push(format!("LLM_API_KEY={key}"));
+    std::fs::write(env_path, lines.join("\n") + "\n")
+        .map_err(|error| ServiceError::Message(error.to_string()))?;
+    crate::analysis::set_llm_api_key(Some(key.to_string()));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::{AnalyseFuture, Verdict};
+    use std::sync::atomic::AtomicUsize;
+
+    struct MockCollector {
+        calls: AtomicUsize,
+        seen_known: Mutex<Vec<HashSet<String>>>,
+    }
+
+    impl Collector for MockCollector {
+        fn collect(
+            &self,
+            _config: Config,
+            options: CollectOptions,
+            sink: mpsc::UnboundedSender<Collected>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SearchResult> + Send>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.seen_known.lock().unwrap().push(options.known.clone());
+            let _ = sink.send(Collected {
+                listing: Listing {
+                    url: "https://www.olx.kz/d/obyavlenie/x-ID1.html".into(),
+                    title: "ThinkPad".into(),
+                    price_kzt: Some(170_000),
+                    city: Some("Алматы".into()),
+                    published_at: Some(Utc::now()),
+                    ..Default::default()
+                },
+                reason: None,
+            });
+            Box::pin(async { SearchResult::default() })
+        }
+    }
+
+    struct MockAnalyser {
+        calls: AtomicUsize,
+        fail_always: AtomicBool,
+    }
+
+    impl Analyser for MockAnalyser {
+        fn analyse(&self, _payload: Value, _model: String) -> AnalyseFuture {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let fail = self.fail_always.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if fail {
+                    Err(AnalysisError::InvalidResponse("synthetic failure".into()))
+                } else {
+                    Ok(Analysis {
+                        score: 8,
+                        summary: "Проверить".into(),
+                        pros: vec![],
+                        risks: vec![],
+                        verdict: Verdict::Inspect,
+                    })
+                }
+            })
+        }
+    }
+
+    fn config() -> Config {
+        Config::from_toml(
+            "query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n[ai]\nworkers = 2\n",
+        )
+        .unwrap()
+    }
+
+    fn analyser() -> Arc<MockAnalyser> {
+        Arc::new(MockAnalyser {
+            calls: AtomicUsize::new(0),
+            fail_always: AtomicBool::new(false),
+        })
+    }
+
+    #[tokio::test]
+    async fn scan_saves_and_analyses_listings() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data/hunter.sqlite3");
+        let collector = Arc::new(MockCollector {
+            calls: AtomicUsize::new(0),
+            seen_known: Mutex::new(Vec::new()),
+        });
+        let analyser = analyser();
+        let mut request = ScanRequest::new(config(), db_path.clone());
+        request.use_ai = true;
+        let outcome = run_scan(request, collector, analyser.clone(), None)
+            .await
+            .unwrap();
+        assert!(!outcome.partial);
+        assert_eq!(outcome.processed, 1);
+        assert_eq!(analyser.calls.load(Ordering::SeqCst), 1);
+        let summaries = summaries(&db_path, None, 10).await.unwrap();
+        assert_eq!(summaries[0].saved, 1);
+        assert_eq!(summaries[0].analyzed, 1);
+        assert_eq!(summaries[0].included, 1);
+    }
+
+    #[tokio::test]
+    async fn failed_attempt_needs_explicit_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data/hunter.sqlite3");
+        let collector = Arc::new(MockCollector {
+            calls: AtomicUsize::new(0),
+            seen_known: Mutex::new(Vec::new()),
+        });
+        let analyser = analyser();
+        analyser.fail_always.store(true, Ordering::SeqCst);
+        let mut request = ScanRequest::new(config(), db_path.clone());
+        request.use_ai = true;
+        let first = run_scan(request.clone(), collector.clone(), analyser.clone(), None)
+            .await
+            .unwrap();
+        assert!(first.partial);
+        assert_eq!(analyser.calls.load(Ordering::SeqCst), 1);
+        // A second scan does not retry without confirmation.
+        let second = run_scan(request.clone(), collector.clone(), analyser.clone(), None)
+            .await
+            .unwrap();
+        assert!(second.partial);
+        assert_eq!(analyser.calls.load(Ordering::SeqCst), 1);
+        request.retry_failed = true;
+        let _ = run_scan(request, collector, analyser.clone(), None).await.unwrap();
+        assert_eq!(analyser.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn watch_reuses_one_run_and_skips_known_listings() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data/hunter.sqlite3");
+        let collector = Arc::new(MockCollector {
+            calls: AtomicUsize::new(0),
+            seen_known: Mutex::new(Vec::new()),
+        });
+        let stop = CancellationToken::new();
+        let handle = tokio::spawn(run_watch(
+            config(),
+            db_path.clone(),
+            collector.clone(),
+            analyser(),
+            None,
+            stop.clone(),
+            Some(1),
+        ));
+        for _ in 0..200 {
+            if collector.calls.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        stop.cancel();
+        handle.await.unwrap().unwrap();
+        let seen = collector.seen_known.lock().unwrap().clone();
+        assert!(seen.len() >= 2);
+        assert!(seen[0].is_empty());
+        assert!(seen[1].contains("1"));
+        let summaries = summaries(&db_path, None, 10).await.unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].status, "completed");
+    }
+}
