@@ -1,0 +1,224 @@
+//! Typed application configuration loaded from TOML.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+/// Settings for the language model analysis stage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiConfig {
+    #[serde(default = "default_model")]
+    pub model: String,
+    #[serde(default = "default_max_per_run")]
+    pub max_per_run: u32,
+    #[serde(default = "default_max_per_day")]
+    pub max_per_day: u32,
+    #[serde(default = "default_workers")]
+    pub workers: u32,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            model: default_model(),
+            max_per_run: default_max_per_run(),
+            max_per_day: default_max_per_day(),
+            workers: default_workers(),
+        }
+    }
+}
+
+impl AiConfig {
+    /// Checks the same bounds that the original Python profile enforced.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.model.trim().is_empty() {
+            return Err("ai.model не должен быть пустым".into());
+        }
+        if !(1..=100).contains(&self.max_per_run) {
+            return Err("ai.max_per_run должен быть от 1 до 100".into());
+        }
+        if !(1..=1000).contains(&self.max_per_day) {
+            return Err("ai.max_per_day должен быть от 1 до 1000".into());
+        }
+        if !(1..=8).contains(&self.workers) {
+            return Err("ai.workers должен быть от 1 до 8".into());
+        }
+        Ok(())
+    }
+}
+
+fn default_model() -> String {
+    "hy4-flash".into()
+}
+fn default_max_per_run() -> u32 {
+    20
+}
+fn default_max_per_day() -> u32 {
+    50
+}
+fn default_workers() -> u32 {
+    6
+}
+
+/// One search profile: what to look for and how much crawling is allowed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub query: String,
+    pub city: String,
+    pub max_price_kzt: i64,
+    #[serde(default = "default_max_age_hours")]
+    pub max_age_hours: u32,
+    #[serde(default = "default_min_score")]
+    pub min_score: u8,
+    #[serde(default)]
+    pub desired: Vec<String>,
+    #[serde(default)]
+    pub red_flags: Vec<String>,
+    #[serde(default)]
+    pub reference_price_kzt: Option<i64>,
+    #[serde(default = "default_request_delay")]
+    pub request_delay_seconds: f64,
+    #[serde(default = "default_max_pages")]
+    pub max_pages: u32,
+    #[serde(default = "default_max_navigations")]
+    pub max_navigations: u32,
+    #[serde(default = "default_watch_interval")]
+    pub watch_interval_seconds: u64,
+    #[serde(default)]
+    pub ai: AiConfig,
+}
+
+fn default_max_age_hours() -> u32 {
+    72
+}
+fn default_min_score() -> u8 {
+    8
+}
+fn default_request_delay() -> f64 {
+    0.2
+}
+fn default_max_pages() -> u32 {
+    50
+}
+fn default_max_navigations() -> u32 {
+    500
+}
+fn default_watch_interval() -> u64 {
+    120
+}
+
+impl Config {
+    /// Validates every field and trims free-form text.
+    pub fn validate(&mut self) -> Result<(), String> {
+        self.query = self.query.trim().to_string();
+        self.city = self.city.trim().to_string();
+        if self.query.is_empty() || self.query.chars().count() > 120 {
+            return Err("query должен быть от 1 до 120 символов".into());
+        }
+        if self.city.is_empty() || self.city.chars().count() > 120 {
+            return Err("city должен быть от 1 до 120 символов".into());
+        }
+        if self.max_price_kzt <= 0 {
+            return Err("max_price_kzt должен быть положительным".into());
+        }
+        if !(1..=168).contains(&self.max_age_hours) {
+            return Err("max_age_hours должен быть от 1 до 168".into());
+        }
+        if !(1..=10).contains(&self.min_score) {
+            return Err("min_score должен быть от 1 до 10".into());
+        }
+        if self.desired.len() > 20 {
+            return Err("desired: не более 20 пунктов".into());
+        }
+        if self.red_flags.len() > 20 {
+            return Err("red_flags: не более 20 пунктов".into());
+        }
+        if let Some(reference) = self.reference_price_kzt
+            && reference <= 0
+        {
+            return Err("reference_price_kzt должен быть положительным".into());
+        }
+        if !(0.0..=10.0).contains(&self.request_delay_seconds) {
+            return Err("request_delay_seconds должен быть от 0 до 10".into());
+        }
+        if !(1..=100).contains(&self.max_pages) {
+            return Err("max_pages должен быть от 1 до 100".into());
+        }
+        if !(1..=500).contains(&self.max_navigations) {
+            return Err("max_navigations должен быть от 1 до 500".into());
+        }
+        if !(15..=3600).contains(&self.watch_interval_seconds) {
+            return Err("watch_interval_seconds должен быть от 15 до 3600".into());
+        }
+        self.ai.validate()
+    }
+
+    /// Parses and validates a TOML document.
+    pub fn from_toml(text: &str) -> Result<Self, String> {
+        let mut config: Config = toml::from_str(text).map_err(|error| error.to_string())?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Reads and validates `path`.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        Self::from_toml(&text)
+    }
+
+    /// Serializes the profile as compact JSON for the `runs.profile` column.
+    pub fn to_profile_json(&self) -> String {
+        serde_json::to_string(self).expect("configuration is always serializable")
+    }
+
+    /// Parses a stored profile back into a configuration.
+    pub fn from_profile_json(text: &str) -> Result<Self, String> {
+        let mut config: Config = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        config.validate()?;
+        Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINIMAL: &str = r#"
+        query = "ThinkPad T14"
+        city = "Алматы"
+        max_price_kzt = 200000
+    "#;
+
+    #[test]
+    fn defaults_fill_optional_fields() {
+        let config = Config::from_toml(MINIMAL).unwrap();
+        assert_eq!(config.max_age_hours, 72);
+        assert_eq!(config.min_score, 8);
+        assert_eq!(config.max_pages, 50);
+        assert_eq!(config.ai.model, "hy4-flash");
+        assert_eq!(config.ai.workers, 6);
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        let text = format!("{MINIMAL}\nsurprise = 1\n");
+        assert!(Config::from_toml(&text).is_err());
+    }
+
+    #[test]
+    fn rejects_out_of_range_values() {
+        let text = format!("{MINIMAL}\nmin_score = 11\n");
+        assert!(Config::from_toml(&text).is_err());
+        let text = format!("{MINIMAL}\nmax_price_kzt = 0\n");
+        assert!(Config::from_toml(&text).is_err());
+    }
+
+    #[test]
+    fn profile_json_round_trips() {
+        let config = Config::from_toml(MINIMAL).unwrap();
+        let restored = Config::from_profile_json(&config.to_profile_json()).unwrap();
+        assert_eq!(config, restored);
+    }
+}
