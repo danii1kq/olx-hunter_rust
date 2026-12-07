@@ -476,17 +476,16 @@ async fn scan_status(State(state): State<AppState>) -> Json<Value> {
     if job.phase.is_empty() {
         job.phase = "idle".into();
     }
-    if job.run_id.is_some() || job.phase == "idle" {
-        if let Ok(rows) = service::summaries(&state.db_path, job.run_id, 1).await
-            && let Some(run) = rows.into_iter().next()
-        {
-            job.run_id = Some(run.id);
-            if job.phase == "idle" {
-                job.phase = run.status.clone();
-            }
-            job.processed = run.saved;
-            job.run = Some(run);
+    if (job.run_id.is_some() || job.phase == "idle")
+        && let Ok(rows) = service::summaries(&state.db_path, job.run_id, 1).await
+        && let Some(run) = rows.into_iter().next()
+    {
+        job.run_id = Some(run.id);
+        if job.phase == "idle" {
+            job.phase = run.status.clone();
         }
+        job.processed = run.saved;
+        job.run = Some(run);
     }
     Json(job.to_json())
 }

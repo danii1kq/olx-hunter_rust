@@ -233,6 +233,10 @@ async fn print_run(db: &std::path::Path, run_id: i64, only_top: bool) -> Result<
         Ok(storage::listing_rows(connection, Some(run_id), false, only_top)?)
     })
     .await?;
+    if rows.is_empty() {
+        println!("Подходящих оценённых объявлений нет. Причины отбора видны в history без фильтра.");
+        return Ok(());
+    }
     for row in rows {
         let score = row
             .analysis

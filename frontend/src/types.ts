@@ -45,6 +45,6 @@ export type Bootstrap = { token: string; setup_completed: boolean; has_key: bool
 export const defaultConfig: Config = {
   query: "", city: "", max_price_kzt: 200000, max_age_hours: 72, min_score: 8,
   desired: [], red_flags: [], reference_price_kzt: null,
-  request_delay_seconds: 1, max_pages: 10, max_navigations: 60, watch_interval_seconds: 120,
-  ai: { model: "hy4-flash", max_per_run: 20, max_per_day: 50, workers: 3 },
+  request_delay_seconds: 0.2, max_pages: 50, max_navigations: 500, watch_interval_seconds: 120,
+  ai: { model: "hy4-flash", max_per_run: 20, max_per_day: 50, workers: 6 },
 }
