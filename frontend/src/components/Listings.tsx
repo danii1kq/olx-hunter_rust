@@ -71,6 +71,44 @@ function Picture({ item }: { item: Listing }) {
     : <div className="image-placeholder"><ImageOff size={23} /><span>Нет фото</span></div>}</div>
 }
 
+function SkeletonLine({ width = "" }: { width?: string }) {
+  return <div className={`skeleton skeleton-line ${width}`} />
+}
+
+export function ListingSkeletons({ count = 6, table = false }: { count?: number; table?: boolean }) {
+  if (table) {
+    return <div className="table-container" aria-hidden="true"><table><tbody>
+      {Array.from({ length: count }, (_, index) => <tr key={index}>
+        <td><SkeletonLine /><SkeletonLine width="short" /></td>
+        <td><SkeletonLine width="short" /></td>
+        <td><SkeletonLine width="short" /></td>
+        <td><SkeletonLine width="short" /></td>
+        <td><SkeletonLine width="short" /></td>
+        <td><SkeletonLine width="short" /></td>
+      </tr>)}
+    </tbody></table></div>
+  }
+  return <div className="cards-grid" aria-hidden="true">
+    {Array.from({ length: count }, (_, index) => <div className="listing-card skeleton-card" key={index}>
+      <div className="skeleton skeleton-image" />
+      <div className="card-content">
+        <SkeletonLine width="short" />
+        <SkeletonLine />
+        <SkeletonLine width="medium" />
+        <SkeletonLine width="short" />
+      </div>
+    </div>)}
+  </div>
+}
+
+export function HistorySkeleton({ count = 4 }: { count?: number }) {
+  return <div aria-hidden="true">{Array.from({ length: count }, (_, index) => <div className="history-row" key={index}>
+    <div className="skeleton skeleton-icon" />
+    <div className="history-text"><SkeletonLine width="medium" /><SkeletonLine width="short" /></div>
+    <SkeletonLine width="short" />
+  </div>)}</div>
+}
+
 function Score({ item }: { item: Listing }) {
   return item.analysis ? <span className="score"><Sparkles size={13} /> {item.analysis.score}<small>/ 10</small></span> : <span className="score score-empty">Без оценки</span>
 }

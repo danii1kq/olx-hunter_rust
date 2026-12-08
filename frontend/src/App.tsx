@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react"
 import { ArrowDownUp, ArrowRight, Bookmark, CheckCircle2, ChevronDown, CircleAlert, Clock3, Download, Grid2X2, LayoutDashboard, List, LoaderCircle, Moon, Plus, Radar, Search, Settings2, SlidersHorizontal, Sparkles, Square, Sun } from "lucide-react"
 import { Button } from "./components/ui/button"
-import { ListingCards, ListingDetail, ListingTable } from "./components/Listings"
+import { ListingCards, ListingDetail, ListingSkeletons, ListingTable, HistorySkeleton } from "./components/Listings"
 import { Settings } from "./components/Settings"
 import type { Bootstrap, Config, Job, Listing, Run } from "./types"
 
@@ -37,6 +37,8 @@ function App() {
   const [priceMax, setPriceMax] = useState("")
   const [pageLimit, setPageLimit] = useState(60)
   const [refreshTick, setRefreshTick] = useState(0)
+  const [listLoading, setListLoading] = useState(false)
+  const [runsLoading, setRunsLoading] = useState(false)
   const [selected, setSelected] = useState<Listing | null>(null)
   const [selectedRun, setSelectedRun] = useState<number | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -101,18 +103,22 @@ function App() {
   useEffect(() => {
     if (!token) return
     const controller = new AbortController()
+    setRunsLoading(true)
     request<Run[]>("/api/runs", "", { signal: controller.signal })
       .then((value) => { if (!controller.signal.aborted) setRuns(value) })
       .catch(() => { if (!controller.signal.aborted) setError("Не удалось загрузить историю.") })
+      .finally(() => { if (!controller.signal.aborted) setRunsLoading(false) })
     return () => controller.abort()
   }, [token, historyPhase, job.run_id])
 
   useEffect(() => {
-    if (!token || !listPath) return
+    if (!token || !listPath) { setListLoading(false); return }
     const controller = new AbortController()
+    setListLoading(true)
     request<Listing[]>(listPath, "", { signal: controller.signal })
       .then((value) => { if (!controller.signal.aborted) setResults({ path: listPath, items: value }) })
       .catch(() => { if (!controller.signal.aborted) setError("Не удалось загрузить объявления.") })
+      .finally(() => { if (!controller.signal.aborted) setListLoading(false) })
     return () => controller.abort()
   }, [token, listPath, historyPhase, refreshTick])
 
@@ -218,7 +224,7 @@ function App() {
       <div className="content-wrap">
         {error && <div className="notice notice-error" role="alert"><CircleAlert size={17} />{error}<button onClick={() => setError("")} aria-label="Закрыть">×</button></div>}
         {job.error && !running && <div className="notice notice-error"><CircleAlert size={17} />{job.error}</div>}
-        {page === "history" ? <><div className="page-heading"><div><div className="eyebrow">ВАША АКТИВНОСТЬ</div><h1>История поисков</h1><p>Результаты предыдущих запусков всегда под рукой.</p></div></div><div className="history-list">{runs.length === 0 ? <div className="empty-state"><Clock3 size={28} /><h3>История пока пуста</h3><p>Здесь появятся ваши запуски поиска.</p></div> : runs.map((run) => <div className="history-row" key={run.id}><div className="history-icon"><Clock3 size={18} /></div><div className="history-text"><strong>Поиск #{run.id}</strong><span>{new Date(run.started_at).toLocaleString("ru-RU")}</span></div><span className="history-status">{phaseLabel(run.status)}</span><Button variant="ghost" size="small" onClick={() => { setSelectedRun(run.id); setPage("listings"); setFilter("all") }}>Посмотреть <ArrowRight size={15} /></Button><Button asChild variant="ghost" size="icon"><a href={`/api/runs/${run.id}/export`} aria-label="Скачать CSV"><Download size={17} /></a></Button></div>)}</div></> : <>
+        {page === "history" ? <><div className="page-heading"><div><div className="eyebrow">ВАША АКТИВНОСТЬ</div><h1>История поисков</h1><p>Результаты предыдущих запусков всегда под рукой.</p></div></div><div className="history-list">{runsLoading && runs.length === 0 ? <HistorySkeleton /> : runs.length === 0 ? <div className="empty-state"><Clock3 size={28} /><h3>История пока пуста</h3><p>Здесь появятся ваши запуски поиска.</p></div> : runs.map((run) => <div className="history-row" key={run.id}><div className="history-icon"><Clock3 size={18} /></div><div className="history-text"><strong>Поиск #{run.id}</strong><span>{new Date(run.started_at).toLocaleString("ru-RU")}</span></div><span className="history-status">{phaseLabel(run.status)}</span><Button variant="ghost" size="small" onClick={() => { setSelectedRun(run.id); setPage("listings"); setFilter("all") }}>Посмотреть <ArrowRight size={15} /></Button><Button asChild variant="ghost" size="icon"><a href={`/api/runs/${run.id}/export`} aria-label="Скачать CSV"><Download size={17} /></a></Button></div>)}</div></> : <>
           <div className="page-heading"><div><div className="eyebrow">ВАШ ПЕРСОНАЛЬНЫЙ ПОИСК</div><h1>{page === "favorites" ? "Избранное" : selectedRun ? `Поиск #${selectedRun}` : "Хорошие находки"}<span className="heading-dot">.</span></h1><p>{page === "favorites" ? "Объявления, которые вы сохранили для себя." : "Объявления, которые заслуживают вашего внимания."}</p></div><div className="heading-actions"><Button variant="outline" onClick={() => watching ? stopWatch() : startWatch()} disabled={!watching && (running || !boot?.setup_completed)}>{watching ? <Square size={15} /> : <Radar size={17} />}{watching ? "Остановить" : "Следить"}</Button><Button onClick={() => startScan()} disabled={running || !boot?.setup_completed}>{running ? <LoaderCircle size={17} className="spin" /> : <Plus size={17} />}{running ? "Идёт поиск" : "Найти объявления"}</Button></div></div>
           {page === "listings" && <div className="search-overview">
             <div className="overview-main"><div className="overview-icon"><Search size={20} /></div><div>
@@ -263,6 +269,7 @@ function App() {
           <div className="toolbar">{(page === "favorites" || selectedRun !== null) && <div className="filter-tabs" aria-label="Фильтр объявлений">{([ ["all", "Все"], ["interesting", "Подходят"], ["clarify", "Уточнить"] ] as const).map(([value, label]) => <button key={value} className={filter === value ? "filter-active" : ""} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}</div>}<div className="toolbar-right"><label className="search-field price-field"><span className="sr-only">Цена от</span><input inputMode="numeric" value={priceMin} onChange={(e) => setPriceMin(e.target.value.replace(/\D/g, ""))} placeholder="Цена от" /></label><label className="search-field price-field"><span className="sr-only">Цена до</span><input inputMode="numeric" value={priceMax} onChange={(e) => setPriceMax(e.target.value.replace(/\D/g, ""))} placeholder="до" /></label><label className="search-field"><Search size={16} /><span className="sr-only">Поиск по результатам</span><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Найти в результатах" /></label><label className="sort-field"><ArrowDownUp size={15} /><span className="sr-only">Сортировка</span><select value={sort} onChange={(e) => setSort(e.target.value)}><option value="score">По оценке</option><option value="price">По цене</option><option value="recent">Сначала новые</option></select><ChevronDown size={14} /></label><div className="view-toggle" aria-label="Вид результатов"><button aria-label="Карточки" aria-pressed={view === "cards"} className={view === "cards" ? "view-active" : ""} onClick={() => setView("cards")}><Grid2X2 size={16} /></button><button aria-label="Таблица" aria-pressed={view === "table"} className={view === "table" ? "view-active" : ""} onClick={() => setView("table")}><List size={17} /></button></div>{(search || priceMin || priceMax) && <button className="filter-reset" onClick={() => { setSearch(""); setPriceMin(""); setPriceMax("") }}>Сбросить</button>}</div></div>
           {visible.length ? view === "cards" ? <ListingCards items={visible} select={setSelected} toggle={toggleFavorite} />
             : <ListingTable items={visible} select={setSelected} toggle={toggleFavorite} />
+            : listLoading && results?.path !== listPath ? <ListingSkeletons table={view === "table"} />
             : <div className="empty-state">
               <div className="empty-icon"><Search size={23} /></div>
               <h3>{viewingActiveRun && page === "listings" ? "Поиск и анализ выполняются"
