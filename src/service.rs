@@ -837,7 +837,7 @@ async fn process_one(
         let until = pause.until.lock().expect("pause mutex").clone();
         (message, until)
     };
-    let _ = db_call(db_path, move |connection| {
+    if let Err(error) = db_call(db_path, move |connection| {
         storage::finish_attempt(
             connection,
             attempt,
@@ -854,7 +854,25 @@ async fn process_one(
         )?;
         Ok(())
     })
-    .await;
+    .await
+    {
+        // The model call was already spent: never hide a failed write.
+        pause.pause(
+            "Не удалось сохранить результат анализа. Проверьте историю запуска.",
+            None,
+        );
+        let detail = format!("Не удалось сохранить результат анализа: {error}");
+        let _ = db_call(db_path, move |connection| {
+            connection.execute(
+                "UPDATE runs SET analysis_error=?,
+                    status=CASE WHEN status='completed' THEN 'partial' ELSE status END
+                 WHERE id=?",
+                rusqlite::params![detail, run_id],
+            )?;
+            Ok(())
+        })
+        .await;
+    }
 }
 
 /// Updates status and counters at the end of a scan.

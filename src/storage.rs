@@ -238,7 +238,18 @@ pub fn recover_runs(connection: &mut Connection, keep_id: Option<i64>) -> Storag
             [],
         )?;
     }
+    recover_reserved_attempts(&transaction)?;
     transaction.commit()?;
+    Ok(())
+}
+
+/// Marks attempts left reserved by a crash as ambiguous; they keep counting
+/// against the daily budget, matching the original behaviour.
+pub fn recover_reserved_attempts(connection: &Connection) -> StorageResult<()> {
+    connection.execute(
+        "UPDATE attempts SET outcome='ambiguous' WHERE outcome='reserved'",
+        [],
+    )?;
     Ok(())
 }
 
@@ -999,5 +1010,39 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn recovers_reserved_attempts_as_ambiguous() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let mut connection = connect(&path).unwrap();
+        let config =
+            Config::from_toml("query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n")
+                .unwrap();
+        let run_id = start_run(&mut connection, &config).unwrap();
+        let listing_id = save_item(
+            &mut connection,
+            run_id,
+            &listing(1),
+            None,
+            Some("{}"),
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let attempt = reserve_attempt(&mut connection, run_id, listing_id, "key", 10)
+            .unwrap()
+            .unwrap();
+        recover_runs(&mut connection, Some(run_id)).unwrap();
+        let outcome: String = connection
+            .query_row(
+                "SELECT outcome FROM attempts WHERE id=?",
+                [attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(outcome, "ambiguous");
     }
 }
