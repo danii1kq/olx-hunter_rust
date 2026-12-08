@@ -20,9 +20,10 @@ use crate::analysis::{
     Analyser, Analysis, AnalysisError, cache_key, llm_api_key, payload_for,
 };
 use crate::config::Config;
-use crate::listing::{Listing, filter_reason, read_listings};
+use crate::listing::{Listing, filter_reason, olx_id, read_listings};
 use crate::olx::{Collected, CollectOptions, Collector, SearchResult};
 use crate::storage::{self, RunSummary, StorageError};
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Error)]
 pub enum ServiceError {
@@ -261,6 +262,7 @@ pub async fn run_scan(
     };
 
     let mut processed = 0usize;
+    let mut fingerprints: HashSet<String> = HashSet::new();
     let mut metrics = serde_json::Map::new();
     let source: SearchResult = if let Some(input_path) = &input_path {
         let (listings, errors) = tokio::task::spawn_blocking({
@@ -271,6 +273,9 @@ pub async fn run_scan(
         .map_err(|error| ServiceError::Message(error.to_string()))?
         .map_err(ServiceError::Message)?;
         for listing in listings {
+            if !fingerprints.insert(listing_fingerprint(&listing)) {
+                continue;
+            }
             if let Some(listing_id) = store_listing(
                 &db_path,
                 run_id,
@@ -304,6 +309,9 @@ pub async fn run_scan(
         let collect_future = collector.collect(config.clone(), options, sink_tx);
         let collect_handle = tokio::spawn(collect_future);
         while let Some(collected) = sink_rx.recv().await {
+            if !fingerprints.insert(listing_fingerprint(&collected.listing)) {
+                continue;
+            }
             if let Some(listing_id) = store_listing(
                 &db_path,
                 run_id,
@@ -378,6 +386,12 @@ pub async fn run_scan(
         "model_seconds".into(),
         Value::from((analysis.model_seconds * 1000.0).round() / 1000.0),
     );
+    let stats_json = Value::Object(metrics.clone()).to_string();
+    db_call(&db_path, move |connection| {
+        storage::save_run_stats(connection, run_id, &stats_json)?;
+        Ok(())
+    })
+    .await?;
     let (partial, message) = finish_run(&db_path, run_id, analysis).await?;
     metrics.insert(
         "processed".into(),
@@ -445,8 +459,13 @@ async fn store_listing(
         if let Some(result) = match_result {
             cached = Some(result);
         } else if use_ai {
-            payload = Some(serde_json::to_string(&prepared).expect("payload is serializable"));
-            final_reason = Some("analysis_pending".into());
+            if listing.description.trim().is_empty() && listing.attributes.is_empty() {
+                // Nothing beyond the title and price: do not spend a model call.
+                final_reason = Some("empty_details".into());
+            } else {
+                payload = Some(serde_json::to_string(&prepared).expect("payload is serializable"));
+                final_reason = Some("analysis_pending".into());
+            }
         } else {
             final_reason = Some("not_analyzed".into());
         }
@@ -487,6 +506,20 @@ async fn store_listing(
 fn result_included(result: &str, config: &Config) -> Option<bool> {
     let analysis: Analysis = serde_json::from_str(result).ok()?;
     Some(analysis.score >= config.min_score && analysis.verdict == crate::analysis::Verdict::Inspect)
+}
+
+/// Within-run identity: the OLX id when present, otherwise a content hash.
+fn listing_fingerprint(listing: &Listing) -> String {
+    if let Some(id) = olx_id(&listing.url) {
+        return id;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(listing.title.to_lowercase().as_bytes());
+    hasher.update(b"|");
+    hasher.update(listing.price_kzt.unwrap_or_default().to_string().as_bytes());
+    hasher.update(b"|");
+    hasher.update(listing.city.as_deref().unwrap_or_default().to_lowercase().as_bytes());
+    hex::encode(hasher.finalize())
 }
 
 #[derive(Default)]
@@ -619,13 +652,20 @@ async fn process_one(
     analyser: &dyn Analyser,
     retry_failed: bool,
     pause: &PauseState,
-    budget: &Budget,
+    budget: &Arc<Budget>,
     model_seconds: &AtomicU64,
 ) {
     enum Prepared {
         Cached,
         Skip,
-        Ready { payload: Value, key: String, total: i64 },
+        BudgetExhausted,
+        DailyLimit,
+        Reserved {
+            payload: Value,
+            key: String,
+            attempt: i64,
+            total: i64,
+        },
     }
 
     if pause.is_paused() {
@@ -633,6 +673,7 @@ async fn process_one(
     }
     let model = config.ai.model.clone();
     let config_for_db = config.clone();
+    let budget_for_db = budget.clone();
     let prepared = match db_call(db_path, move |connection| {
         let Some(text) = storage::analysis_input(connection, run_id, listing_id)? else {
             return Ok(Prepared::Skip);
@@ -662,48 +703,61 @@ async fn process_one(
             )?;
             return Ok(Prepared::Skip);
         }
-        Ok(Prepared::Ready { payload, key, total })
+        if !budget_for_db.try_reserve(config_for_db.ai.max_per_run) {
+            return Ok(Prepared::BudgetExhausted);
+        }
+        match storage::reserve_attempt(
+            connection,
+            run_id,
+            listing_id,
+            &key,
+            config_for_db.ai.max_per_day,
+        ) {
+            Ok(Some(attempt)) => Ok(Prepared::Reserved {
+                payload,
+                key,
+                attempt,
+                total,
+            }),
+            Ok(None) => {
+                budget_for_db.release();
+                Ok(Prepared::DailyLimit)
+            }
+            Err(error) => {
+                budget_for_db.release();
+                Err(error.into())
+            }
+        }
     })
     .await
     {
         Ok(prepared) => prepared,
-        Err(_) => return,
-    };
-    let Prepared::Ready { payload, key, total } = prepared else {
-        return;
-    };
-
-    if !budget.try_reserve(config.ai.max_per_run) {
-        pause.pause("Достигнут лимит текущей сессии анализа.", None);
-        return;
-    }
-    let reservation = db_call(db_path, {
-        let key = key.clone();
-        let per_day = config.ai.max_per_day;
-        move |connection| {
-            Ok(storage::reserve_attempt(
-                connection,
-                run_id,
-                listing_id,
-                &key,
-                per_day,
-            )?)
+        Err(_) => {
+            pause.pause(
+                "Ошибка локальной базы данных. Проверьте историю запуска.",
+                None,
+            );
+            return;
         }
-    })
-    .await;
-    let attempt = match reservation {
-        Ok(Some(attempt)) => attempt,
-        Ok(None) => {
-            budget.release();
+    };
+    let (payload, key, attempt, total) = match prepared {
+        Prepared::Reserved {
+            payload,
+            key,
+            attempt,
+            total,
+        } => (payload, key, attempt, total),
+        Prepared::Cached | Prepared::Skip => return,
+        Prepared::BudgetExhausted => {
+            pause.pause("Достигнут лимит текущей сессии анализа.", None);
+            return;
+        }
+        Prepared::DailyLimit => {
             let tomorrow = Utc::now().date_naive() + chrono::Duration::days(1);
             let until = tomorrow
                 .and_hms_opt(0, 0, 0)
                 .map(|date| date.and_utc().to_rfc3339());
             pause.pause("Достигнут суточный лимит запросов к модели.", until);
-            return;
-        }
-        Err(_) => {
-            budget.release();
             return;
         }
     };
@@ -990,6 +1044,7 @@ mod tests {
                     price_kzt: Some(170_000),
                     city: Some("Алматы".into()),
                     published_at: Some(Utc::now()),
+                    description: "Рабочий ноутбук, 16 ГБ".into(),
                     ..Default::default()
                 },
                 reason: None,

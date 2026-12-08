@@ -21,7 +21,7 @@ use crate::listing::{Listing, filter_reason, matches_query, olx_id};
 
 const API_ROOT: &str = "https://www.olx.kz/api/v1/offers/";
 const PAGE_SIZE: usize = 40;
-const PREFETCH: usize = 3;
+const PREFETCH: usize = 4;
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
      (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -89,7 +89,11 @@ impl Collector for OlxCollector {
         sink: mpsc::UnboundedSender<Collected>,
     ) -> Pin<Box<dyn Future<Output = SearchResult> + Send>> {
         let client = self.client.clone();
-        Box::pin(async move { collect_with(&client, config, options, sink).await })
+        Box::pin(async move {
+            let pacer = Pacer::new(Duration::from_secs_f64(config.request_delay_seconds.max(0.05)));
+            let fetcher = HttpPageFetcher { client, pacer };
+            collect_with(&fetcher, config, options, sink).await
+        })
     }
 }
 
@@ -130,19 +134,60 @@ struct PageOutcome {
     error: Option<String>,
 }
 
+/// One search page source; a mock implementation drives pagination tests.
+trait PageFetcher: Send + Sync {
+    fn fetch<'a>(
+        &'a self,
+        query: &'a str,
+        offset: usize,
+    ) -> Pin<Box<dyn Future<Output = PageOutcome> + Send + 'a>>;
+}
+
+struct HttpPageFetcher {
+    client: reqwest::Client,
+    pacer: Pacer,
+}
+
+impl PageFetcher for HttpPageFetcher {
+    fn fetch<'a>(
+        &'a self,
+        query: &'a str,
+        offset: usize,
+    ) -> Pin<Box<dyn Future<Output = PageOutcome> + Send + 'a>> {
+        Box::pin(async move { fetch_page(&self.client, &self.pacer, query, offset).await })
+    }
+}
+
+fn backoff(attempt: u32) -> Duration {
+    let base_ms = 500u64 * 2u64.pow(attempt.min(4));
+    let jitter_ms = (uuid::Uuid::new_v4().as_u128() % 250) as u64;
+    Duration::from_millis(base_ms + jitter_ms)
+}
+
+/// Parses `Retry-After` as seconds, leaving HTTP-date parsing to the caller.
+fn retry_after_seconds(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(seconds);
+    }
+    let until = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    let delta = until.with_timezone(&chrono::Utc) - chrono::Utc::now();
+    Some(delta.num_seconds().max(0) as u64)
+}
+
 async fn fetch_page(
     client: &reqwest::Client,
     pacer: &Pacer,
     query: &str,
     offset: usize,
 ) -> PageOutcome {
-    pacer.wait().await;
     let mut last_error = None;
     for attempt in 0..3u32 {
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_secs(3 * u64::from(attempt))).await;
-            pacer.wait().await;
-        }
+        pacer.wait().await;
         let response = client
             .get(API_ROOT)
             .query(&[
@@ -156,9 +201,28 @@ async fn fetch_page(
         match response {
             Ok(response) => {
                 let status = response.status();
+                if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    let wait = retry_after_seconds(response.headers());
+                    if attempt < 2
+                        && let Some(seconds) = wait
+                        && seconds <= 15
+                    {
+                        tokio::time::sleep(Duration::from_secs(seconds)).await;
+                        last_error = Some(format!("OLX ограничил доступ (HTTP {status})."));
+                        continue;
+                    }
+                    return PageOutcome {
+                        offers: Vec::new(),
+                        error: Some(match wait {
+                            Some(seconds) => format!(
+                                "OLX ограничил доступ (HTTP {status}, повтор через {seconds} с)."
+                            ),
+                            None => format!("OLX ограничил доступ (HTTP {status})."),
+                        }),
+                    };
+                }
                 if status == reqwest::StatusCode::UNAUTHORIZED
                     || status == reqwest::StatusCode::FORBIDDEN
-                    || status == reqwest::StatusCode::TOO_MANY_REQUESTS
                 {
                     return PageOutcome {
                         offers: Vec::new(),
@@ -167,6 +231,7 @@ async fn fetch_page(
                 }
                 if status.is_server_error() && attempt < 2 {
                     last_error = Some(format!("OLX вернул HTTP {status}."));
+                    tokio::time::sleep(backoff(attempt)).await;
                     continue;
                 }
                 if !status.is_success() {
@@ -188,7 +253,10 @@ async fn fetch_page(
             }
             Err(error) => {
                 if error.is_timeout() || error.is_connect() {
-                    last_error = Some("Браузер не смог загрузить страницу OLX.".to_string());
+                    last_error = Some("Не удалось загрузить страницу OLX.".to_string());
+                    if attempt < 2 {
+                        tokio::time::sleep(backoff(attempt)).await;
+                    }
                     continue;
                 }
                 last_error = Some(format!("Ошибка сети при обращении к OLX: {error}"));
@@ -202,13 +270,12 @@ async fn fetch_page(
 }
 
 async fn collect_with(
-    client: &reqwest::Client,
+    fetcher: &dyn PageFetcher,
     config: Config,
     options: CollectOptions,
     sink: mpsc::UnboundedSender<Collected>,
 ) -> SearchResult {
     let mut result = SearchResult::default();
-    let pacer = Pacer::new(Duration::from_secs_f64(config.request_delay_seconds.max(0.05)));
     let started_at = chrono::Utc::now();
     let mut seen: HashSet<String> = HashSet::new();
     let mut pages = 0usize;
@@ -224,17 +291,9 @@ async fn collect_with(
             result.limited = true;
             break;
         }
-        let batch: Vec<usize> = (0..count).map(|index| offset + index * PAGE_SIZE).collect();
-        let requests = batch.iter().enumerate().map(|(index, request_offset)| {
-            let delay = Duration::from_secs_f64(config.request_delay_seconds.max(0.05)) * index as u32;
-            let client = client.clone();
-            let pacer = pacer.clone();
-            let query = config.query.clone();
-            let request_offset = *request_offset;
-            async move {
-                tokio::time::sleep(delay).await;
-                fetch_page(&client, &pacer, &query, request_offset).await
-            }
+        let requests = (0..count).map(|index| {
+            let request_offset = offset + index * PAGE_SIZE;
+            fetcher.fetch(config.query.as_str(), request_offset)
         });
         let responses = join_all(requests).await;
         navigations += responses.len();
@@ -245,6 +304,10 @@ async fn collect_with(
             pages += 1;
             if let Some(error) = response.error {
                 result.error = Some(error);
+                break 'outer;
+            }
+            if response.offers.is_empty() {
+                // The feed ended: do not jump over it to a speculative offset.
                 break 'outer;
             }
             let full_page = response.offers.len() >= PAGE_SIZE;
@@ -313,10 +376,13 @@ fn offer_to_listing(
         .and_then(Value::as_str)
         .map(|city| city.trim().to_string())
         .filter(|city| !city.is_empty());
+    // The visible card date on OLX is the last bump/refresh, not the creation
+    // date, so freshness filters must use the same source.
     let published_at = object
-        .get("created_time")
+        .get("pushup_time")
         .and_then(Value::as_str)
         .or_else(|| object.get("last_refresh_time").and_then(Value::as_str))
+        .or_else(|| object.get("created_time").and_then(Value::as_str))
         .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
         .map(|date| date.with_timezone(&chrono::Utc));
     let description = object
@@ -419,7 +485,116 @@ mod tests {
         assert_eq!(listing.city.as_deref(), Some("Алматы"));
         assert_eq!(listing.attributes.get("state").and_then(Value::as_str), Some("Б/у"));
         assert!(listing.image_url.as_deref().unwrap().ends_with(";s=400x300"));
-        assert_eq!(listing.published_at.unwrap().to_rfc3339(), "2026-10-06T14:00:19+00:00");
+        assert_eq!(listing.published_at.unwrap().to_rfc3339(), "2026-12-06T19:18:02+00:00");
+    }
+
+    struct CannedFetcher {
+        pages: std::sync::Mutex<Vec<Vec<Value>>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl PageFetcher for CannedFetcher {
+        fn fetch<'a>(
+            &'a self,
+            _query: &'a str,
+            offset: usize,
+        ) -> Pin<Box<dyn Future<Output = PageOutcome> + Send + 'a>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let page = self
+                .pages
+                .lock()
+                .unwrap()
+                .get(offset / PAGE_SIZE)
+                .cloned()
+                .unwrap_or_default();
+            Box::pin(async move {
+                PageOutcome {
+                    offers: page,
+                    error: None,
+                }
+            })
+        }
+    }
+
+    fn api_offer(index: usize) -> Value {
+        let now = chrono::Utc::now();
+        serde_json::json!({
+            "url": format!("https://www.olx.kz/d/obyavlenie/thinkpad-ID{index}.html"),
+            "title": format!("ThinkPad T14 {index}"),
+            "description": "Рабочий ноутбук",
+            "created_time": (now - chrono::Duration::hours(2)).to_rfc3339(),
+            "last_refresh_time": now.to_rfc3339(),
+            "params": [{"key": "price", "value": {"value": 100000}}],
+            "location": {"city": {"name": "Алматы"}},
+        })
+    }
+
+    fn page(range: std::ops::Range<usize>) -> Vec<Value> {
+        range.map(api_offer).collect()
+    }
+
+    async fn run_canned(
+        pages: Vec<Vec<Value>>,
+        max_pages: u32,
+        known: HashSet<String>,
+    ) -> (usize, SearchResult) {
+        let fetcher = CannedFetcher {
+            pages: std::sync::Mutex::new(pages),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let mut config = Config::from_toml(
+            "query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\nmax_age_hours = 168\nrequest_delay_seconds = 0\n",
+        )
+        .unwrap();
+        config.max_pages = max_pages;
+        let result = collect_with(
+            &fetcher,
+            config,
+            CollectOptions {
+                limit: None,
+                known,
+                stop: CancellationToken::new(),
+            },
+            sender,
+        )
+        .await;
+        let mut count = 0;
+        while receiver.try_recv().is_ok() {
+            count += 1;
+        }
+        (count, result)
+    }
+
+    #[tokio::test]
+    async fn walks_full_pages_until_a_partial_one() {
+        let (count, result) =
+            run_canned(vec![page(0..40), page(40..80), page(80..85)], 10, HashSet::new()).await;
+        assert_eq!(count, 85);
+        assert!(result.error.is_none());
+        assert!(!result.limited);
+    }
+
+    #[tokio::test]
+    async fn empty_page_ends_the_feed_without_skipping_ahead() {
+        let (count, result) =
+            run_canned(vec![page(0..40), Vec::new(), page(0..40)], 10, HashSet::new()).await;
+        assert_eq!(count, 40);
+        assert!(result.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn page_limit_marks_the_result_limited() {
+        let (count, result) = run_canned(vec![page(0..40), page(40..80)], 1, HashSet::new()).await;
+        assert_eq!(count, 40);
+        assert!(result.limited);
+    }
+
+    #[tokio::test]
+    async fn known_ids_are_not_emitted() {
+        let known = HashSet::from(["1".to_string()]);
+        let (count, _) = run_canned(vec![page(0..40)], 10, known).await;
+        assert_eq!(count, 39);
     }
 
     #[test]

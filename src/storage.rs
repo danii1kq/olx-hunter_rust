@@ -14,7 +14,7 @@ use thiserror::Error;
 use crate::config::Config;
 use crate::listing::{Listing, olx_id};
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const BASE_SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS listings (
@@ -143,6 +143,7 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
             ("collection_error", "TEXT"),
             ("analysis_error", "TEXT"),
             ("analysis_retry_at", "TEXT"),
+            ("stats_json", "TEXT"),
         ] {
             if !column_exists(&transaction, "runs", column)? {
                 transaction.execute(&format!("ALTER TABLE runs ADD COLUMN {column} {definition}"), [])?;
@@ -348,6 +349,7 @@ pub struct RunSummary {
     pub collection_error: Option<String>,
     pub analysis_error: Option<String>,
     pub analysis_retry_at: Option<String>,
+    pub stats: Option<Value>,
 }
 
 fn run_summary_from_row(row: &Row<'_>) -> rusqlite::Result<RunSummary> {
@@ -373,6 +375,9 @@ fn run_summary_from_row(row: &Row<'_>) -> rusqlite::Result<RunSummary> {
         pending: row.get(10)?,
         included: row.get(11)?,
         needs_retry: row.get(12)?,
+        stats: row
+            .get::<_, Option<String>>(13)?
+            .and_then(|text| serde_json::from_str(&text).ok()),
     })
 }
 
@@ -382,7 +387,8 @@ const SUMMARY_SELECT: &str = "
         count(i.listing_id) AS saved, count(i.result) AS analyzed,
         count(i.analysis_input) AS pending, coalesce(sum(i.included), 0) AS included,
         count(CASE WHEN i.analysis_input IS NOT NULL
-            AND i.reason='retry_requires_confirmation' THEN 1 END) AS needs_retry
+            AND i.reason='retry_requires_confirmation' THEN 1 END) AS needs_retry,
+        r.stats_json
     FROM (SELECT * FROM runs ";
 
 /// Returns run summaries, newest first. `run_id` narrows the result to one run.
@@ -574,6 +580,12 @@ pub fn set_collection_state(
         "UPDATE runs SET collection_finished=?, collection_error=? WHERE id=?",
         params![finished, error, run_id],
     )?;
+    Ok(())
+}
+
+/// Persists measured pipeline metrics for the history view.
+pub fn save_run_stats(connection: &Connection, run_id: i64, stats: &str) -> StorageResult<()> {
+    connection.execute("UPDATE runs SET stats_json=? WHERE id=?", params![stats, run_id])?;
     Ok(())
 }
 
