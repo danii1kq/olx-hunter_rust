@@ -82,6 +82,19 @@ max_per_day = 50
 workers = 6
 ```
 
+## Notifications
+
+New shortlisted listings can be delivered after a run:
+
+```text
+TELEGRAM_BOT_TOKEN=...
+TELEGRAM_CHAT_ID=...
+# or a generic JSON webhook
+OLX_HUNTER_WEBHOOK=https://example.com/hook
+```
+
+Telegram messages are plain text. The webhook receives `{"run_id": ..., "items": [...]}`. Items are marked as delivered only after a successful response.
+
 ## Documentation
 
 - [Specification](docs/SPEC.md)

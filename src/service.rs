@@ -378,6 +378,7 @@ pub async fn run_scan(
         None => AnalysisOutcome::default(),
     };
 
+    metrics.insert("processed".into(), Value::from(processed as u64));
     metrics.insert(
         "model_seconds".into(),
         Value::from((analysis.model_seconds * 1000.0).round() / 1000.0),
@@ -389,7 +390,9 @@ pub async fn run_scan(
     })
     .await?;
     let (partial, message) = finish_run(&db_path, run_id, analysis).await?;
-    metrics.insert("processed".into(), Value::from(processed as u64));
+    if let Err(error) = crate::notify::notify_new_items(&db_path, run_id).await {
+        eprintln!("Уведомление не отправлено: {error}");
+    }
     if keep_open {
         db_call(&db_path, move |connection| {
             storage::update_run_status(connection, run_id, "watching", None, None)?;
@@ -1009,6 +1012,9 @@ pub async fn resume_analysis(
     )
     .await;
     let (partial, message) = finish_run(&db_path, run_id, outcome).await?;
+    if let Err(error) = crate::notify::notify_new_items(&db_path, run_id).await {
+        eprintln!("Уведомление не отправлено: {error}");
+    }
     progress(Progress {
         phase: Some(if partial { "partial" } else { "completed" }.into()),
         run_id: Some(run_id),

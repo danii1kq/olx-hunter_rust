@@ -82,6 +82,19 @@ max_per_day = 50
 workers = 6
 ```
 
+## Уведомления
+
+Новые объявления из подборки можно получать после запуска:
+
+```text
+TELEGRAM_BOT_TOKEN=...
+TELEGRAM_CHAT_ID=...
+# или обычный JSON-webhook
+OLX_HUNTER_WEBHOOK=https://example.com/hook
+```
+
+Сообщения Telegram - простой текст. Webhook получает `{"run_id": ..., "items": [...]}`. Объявление помечается отправленным только после успешного ответа.
+
 ## Документация
 
 - [Спецификация](docs/SPEC.md)

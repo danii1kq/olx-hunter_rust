@@ -4,6 +4,7 @@ pub mod analysis;
 pub mod api;
 pub mod config;
 pub mod listing;
+pub mod notify;
 pub mod olx;
 pub mod service;
 pub mod storage;

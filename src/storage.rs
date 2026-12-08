@@ -14,7 +14,7 @@ use thiserror::Error;
 use crate::config::Config;
 use crate::listing::{Listing, olx_id};
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const BASE_SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS listings (
@@ -157,6 +157,12 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
                     [],
                 )?;
             }
+        }
+        if !column_exists(&transaction, "run_items", "notified")? {
+            transaction.execute(
+                "ALTER TABLE run_items ADD COLUMN notified INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
         }
         transaction.execute(
             "UPDATE runs SET collection_finished=1 WHERE status IN ('completed', 'partial')",
@@ -796,6 +802,69 @@ pub fn run_exists(connection: &Connection, run_id: i64) -> StorageResult<bool> {
         .query_row("SELECT 1 FROM runs WHERE id=?", [run_id], |_| Ok(()))
         .optional()?
         .is_some())
+}
+
+/// Shortlisted items of a run that have not been delivered yet.
+pub fn unnotified_items(
+    connection: &Connection,
+    run_id: i64,
+) -> StorageResult<Vec<(i64, crate::notify::NotifyItem)>> {
+    let mut statement = connection.prepare(
+        "SELECT listing_id, snapshot, result FROM run_items
+         WHERE run_id=? AND included=1 AND result IS NOT NULL AND notified=0 ORDER BY rowid",
+    )?;
+    let rows = statement.query_map([run_id], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut items = Vec::new();
+    for row in rows {
+        let (id, snapshot, result) = row?;
+        let snapshot: Value = serde_json::from_str(&snapshot).unwrap_or(Value::Null);
+        let result: Value = serde_json::from_str(&result).unwrap_or(Value::Null);
+        items.push((
+            id,
+            crate::notify::NotifyItem {
+                id,
+                title: snapshot
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                price_kzt: snapshot.get("price_kzt").and_then(Value::as_i64),
+                score: result.get("score").and_then(Value::as_u64).unwrap_or(0) as u8,
+                verdict: result
+                    .get("verdict")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                summary: result
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                url: snapshot
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            },
+        ));
+    }
+    Ok(items)
+}
+
+/// Marks delivered items so a later run does not repeat them.
+pub fn mark_notified(connection: &Connection, run_id: i64, ids: &[i64]) -> StorageResult<()> {
+    let mut statement =
+        connection.prepare("UPDATE run_items SET notified=1 WHERE run_id=? AND listing_id=?")?;
+    for id in ids {
+        statement.execute(params![run_id, id])?;
+    }
+    Ok(())
 }
 
 /// Path helper used by callers that only have the database file.
