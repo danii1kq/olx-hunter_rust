@@ -12,13 +12,13 @@ use url::Url;
 
 use crate::config::Config;
 
-static ID_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"-ID([A-Za-z0-9]+)\.html$").expect("valid regex"));
+static ID_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"-ID([A-Za-z0-9]+)\.html$").expect("valid regex"));
 static PRICE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)([\d\s\u{a0}\u{202f}]+)\s*(?:тг\.?|₸)").expect("valid regex"));
 static WORD_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[^\W_]+").expect("valid regex"));
-static TODAY_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(сегодня|вчера)\s+в\s+(\d{1,2}):(\d{2})").expect("valid regex")
-});
+static TODAY_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)(сегодня|вчера)\s+в\s+(\d{1,2}):(\d{2})").expect("valid regex"));
 static DAY_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)(\d{1,2})\s+([а-яё]+)\s+(\d{4})").expect("valid regex"));
 static CONTACT_RE: Lazy<Regex> = Lazy::new(|| {
@@ -39,7 +39,9 @@ fn olx_offset() -> FixedOffset {
 /// Extracts the stable OLX advertisement id from a listing URL path.
 pub fn olx_id(url: &str) -> Option<String> {
     let parsed = Url::parse(url).ok()?;
-    ID_RE.captures(parsed.path()).map(|captures| captures[1].to_string())
+    ID_RE
+        .captures(parsed.path())
+        .map(|captures| captures[1].to_string())
 }
 
 /// A normalized OLX advertisement.
@@ -98,7 +100,9 @@ impl Listing {
         let published_at = match object.get("published_at") {
             None | Some(Value::Null) => None,
             Some(value) => {
-                let text = value.as_str().ok_or("published_at должен быть строкой ISO 8601")?;
+                let text = value
+                    .as_str()
+                    .ok_or("published_at должен быть строкой ISO 8601")?;
                 Some(parse_rfc3339(text)?)
             }
         };
@@ -128,7 +132,9 @@ impl Listing {
         };
         let image_url = match object.get("image_url") {
             None | Some(Value::Null) => None,
-            Some(value) => canonical_image_url(value.as_str().ok_or("image_url должен быть строкой")?),
+            Some(value) => {
+                canonical_image_url(value.as_str().ok_or("image_url должен быть строкой")?)
+            }
         };
         Ok(Self {
             url,
@@ -197,7 +203,8 @@ pub fn read_listings(path: &Path) -> Result<(Vec<Listing>, usize), String> {
     }
     let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let data: Value = serde_json::from_str(text).map_err(|error| format!("Некорректный JSON: {error}"))?;
+    let data: Value =
+        serde_json::from_str(text).map_err(|error| format!("Некорректный JSON: {error}"))?;
     let items = data.as_array().ok_or("Ожидается JSON-массив объявлений")?;
     if items.len() > 50 {
         return Err("Ожидается JSON-массив не более чем из 50 объявлений".into());
@@ -419,14 +426,38 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(filter_reason(&listing, &config, now(), None, false), None);
-        let expensive = Listing { price_kzt: Some(250_000), ..listing.clone() };
-        assert_eq!(filter_reason(&expensive, &config, now(), None, false), Some("price_above_limit"));
-        let foreign = Listing { city: Some("Астана".into()), ..listing.clone() };
-        assert_eq!(filter_reason(&foreign, &config, now(), None, false), Some("wrong_city"));
-        let stale = Listing { published_at: Some(now() - Duration::hours(100)), ..listing.clone() };
-        assert_eq!(filter_reason(&stale, &config, now(), None, false), Some("outside_age_window"));
-        let unknown = Listing { price_kzt: None, ..listing };
-        assert_eq!(filter_reason(&unknown, &config, now(), None, false), Some("unknown_price"));
+        let expensive = Listing {
+            price_kzt: Some(250_000),
+            ..listing.clone()
+        };
+        assert_eq!(
+            filter_reason(&expensive, &config, now(), None, false),
+            Some("price_above_limit")
+        );
+        let foreign = Listing {
+            city: Some("Астана".into()),
+            ..listing.clone()
+        };
+        assert_eq!(
+            filter_reason(&foreign, &config, now(), None, false),
+            Some("wrong_city")
+        );
+        let stale = Listing {
+            published_at: Some(now() - Duration::hours(100)),
+            ..listing.clone()
+        };
+        assert_eq!(
+            filter_reason(&stale, &config, now(), None, false),
+            Some("outside_age_window")
+        );
+        let unknown = Listing {
+            price_kzt: None,
+            ..listing
+        };
+        assert_eq!(
+            filter_reason(&unknown, &config, now(), None, false),
+            Some("unknown_price")
+        );
         assert_eq!(filter_reason(&unknown, &config, now(), None, true), None);
     }
 
@@ -444,8 +475,16 @@ mod tests {
         assert_eq!(listing.title, "ThinkPad");
         assert_eq!(listing.city, None);
         assert_eq!(listing.attributes.len(), 3);
-        assert!(Listing::from_value(&serde_json::json!({"url": "https://example.org/x", "title": "x"})).is_err());
-        assert!(Listing::from_value(&serde_json::json!({"url": "https://www.olx.kz/d/x", "title": "x", "price_kzt": 0})).is_err());
+        assert!(
+            Listing::from_value(&serde_json::json!({"url": "https://example.org/x", "title": "x"}))
+                .is_err()
+        );
+        assert!(
+            Listing::from_value(
+                &serde_json::json!({"url": "https://www.olx.kz/d/x", "title": "x", "price_kzt": 0})
+            )
+            .is_err()
+        );
         assert!(Listing::from_value(&serde_json::json!({"url": "https://www.olx.kz/d/x", "title": "x", "published_at": "2026-12-01T10:00:00"})).is_err());
     }
 }

@@ -87,7 +87,8 @@ fn column_exists(connection: &Connection, table: &str, column: &str) -> StorageR
 /// Creates or migrates the database. Call under the scan lock.
 pub fn initialize(path: &Path) -> StorageResult<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| StorageError::Message(error.to_string()))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|error| StorageError::Message(error.to_string()))?;
     }
     let mut connection = connect(path)?;
     let version = schema_version(&connection)?;
@@ -103,7 +104,11 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
         .optional()?
         .unwrap_or(false);
     if had_listings {
-        let suffix = if version == 0 { ".pre-web.bak" } else { ".pre-queue.bak" };
+        let suffix = if version == 0 {
+            ".pre-web.bak"
+        } else {
+            ".pre-queue.bak"
+        };
         let backup_path = path.with_file_name(format!(
             "{}{}",
             path.file_name().unwrap_or_default().to_string_lossy(),
@@ -122,7 +127,8 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
     }
     connection.pragma_update(None, "journal_mode", "WAL")?;
     {
-        let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for statement in BASE_SCHEMA {
             transaction.execute(statement, [])?;
         }
@@ -146,7 +152,10 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
             ("stats_json", "TEXT"),
         ] {
             if !column_exists(&transaction, "runs", column)? {
-                transaction.execute(&format!("ALTER TABLE runs ADD COLUMN {column} {definition}"), [])?;
+                transaction.execute(
+                    &format!("ALTER TABLE runs ADD COLUMN {column} {definition}"),
+                    [],
+                )?;
             }
         }
         transaction.execute(
@@ -156,7 +165,9 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
         {
             let mut statement = transaction.prepare("SELECT id, url FROM listings")?;
             let rows = statement
-                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             for (id, url) in rows {
                 transaction.execute(
@@ -165,7 +176,10 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
                 )?;
             }
         }
-        transaction.execute("CREATE INDEX IF NOT EXISTS listings_olx_id ON listings(olx_id)", [])?;
+        transaction.execute(
+            "CREATE INDEX IF NOT EXISTS listings_olx_id ON listings(olx_id)",
+            [],
+        )?;
         transaction.execute(
             "UPDATE listings SET favorite=1 WHERE olx_id IN (
                 SELECT olx_id FROM listings WHERE favorite=1 AND olx_id IS NOT NULL
@@ -197,7 +211,8 @@ pub fn timestamp() -> String {
 
 /// Marks unfinished runs as interrupted after a crash.
 pub fn recover_runs(connection: &mut Connection, keep_id: Option<i64>) -> StorageResult<()> {
-    let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if let Some(keep) = keep_id {
         transaction.execute(
             "UPDATE runs SET status='interrupted',
@@ -223,7 +238,8 @@ pub fn recover_runs(connection: &mut Connection, keep_id: Option<i64>) -> Storag
 
 /// Inserts a new run row and returns its id.
 pub fn start_run(connection: &mut Connection, config: &Config) -> StorageResult<i64> {
-    let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     transaction.execute(
         "INSERT INTO runs(started_at,status,profile) VALUES (?, 'running', ?)",
         params![timestamp(), config.to_profile_json()],
@@ -259,7 +275,8 @@ pub fn save_item(
     let now = timestamp();
     let snapshot = snapshot_json(listing);
     let identity = olx_id(&listing.url);
-    let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut existing: Option<i64> = None;
     if let Some(identity) = &identity {
         existing = transaction
@@ -272,12 +289,19 @@ pub fn save_item(
     }
     if existing.is_none() {
         existing = transaction
-            .query_row("SELECT id FROM listings WHERE url=?", [&listing.url], |row| row.get(0))
+            .query_row(
+                "SELECT id FROM listings WHERE url=?",
+                [&listing.url],
+                |row| row.get(0),
+            )
             .optional()?;
     }
     let listing_id = match existing {
         Some(id) => {
-            transaction.execute("UPDATE listings SET last_seen=? WHERE id=?", params![now, id])?;
+            transaction.execute(
+                "UPDATE listings SET last_seen=? WHERE id=?",
+                params![now, id],
+            )?;
             id
         }
         None => {
@@ -291,7 +315,9 @@ pub fn save_item(
     transaction.execute(
         "INSERT INTO run_items(run_id,listing_id,snapshot,reason,result,included,analysis_input)
          VALUES (?,?,?,?,?,?,?) ON CONFLICT(run_id,listing_id) DO NOTHING",
-        params![run_id, listing_id, snapshot, reason, result, included, payload],
+        params![
+            run_id, listing_id, snapshot, reason, result, included, payload
+        ],
     )?;
     let inserted = transaction.changes() > 0;
     transaction.commit()?;
@@ -309,8 +335,11 @@ pub fn reserve_attempt(
     let now = Utc::now();
     let day = now.date_naive();
     let today = day.format("%Y-%m-%d").to_string();
-    let tomorrow = (day + chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
-    let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let tomorrow = (day + chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let daily: i64 = transaction.query_row(
         "SELECT count(*) FROM attempts WHERE started_at>=? AND started_at<?",
         params![today, tomorrow],
@@ -322,7 +351,11 @@ pub fn reserve_attempt(
     }
     transaction.execute(
         "INSERT INTO attempts(run_id,cache_key,started_at,outcome) VALUES (?,?,?,'reserved')",
-        params![run_id, cache_key, now.to_rfc3339_opts(SecondsFormat::Micros, false)],
+        params![
+            run_id,
+            cache_key,
+            now.to_rfc3339_opts(SecondsFormat::Micros, false)
+        ],
     )?;
     let id = transaction.last_insert_rowid();
     transaction.execute(
@@ -399,15 +432,19 @@ pub fn run_summaries(
 ) -> StorageResult<Vec<RunSummary>> {
     let (sql, params): (String, Vec<i64>) = match run_id {
         Some(id) => (
-            format!("{SUMMARY_SELECT}WHERE id=? ORDER BY id DESC LIMIT ?) r
+            format!(
+                "{SUMMARY_SELECT}WHERE id=? ORDER BY id DESC LIMIT ?) r
                 LEFT JOIN run_items i ON i.run_id=r.id
-                GROUP BY r.id ORDER BY r.id DESC"),
+                GROUP BY r.id ORDER BY r.id DESC"
+            ),
             vec![id, limit],
         ),
         None => (
-            format!("{SUMMARY_SELECT}ORDER BY id DESC LIMIT ?) r
+            format!(
+                "{SUMMARY_SELECT}ORDER BY id DESC LIMIT ?) r
                 LEFT JOIN run_items i ON i.run_id=r.id
-                GROUP BY r.id ORDER BY r.id DESC"),
+                GROUP BY r.id ORDER BY r.id DESC"
+            ),
             vec![limit],
         ),
     };
@@ -471,7 +508,11 @@ pub fn known_olx_ids(connection: &Connection) -> StorageResult<std::collections:
 
 pub fn cached_analysis(connection: &Connection, cache_key: &str) -> StorageResult<Option<String>> {
     Ok(connection
-        .query_row("SELECT result FROM analyses WHERE cache_key=?", [cache_key], |row| row.get(0))
+        .query_row(
+            "SELECT result FROM analyses WHERE cache_key=?",
+            [cache_key],
+            |row| row.get(0),
+        )
         .optional()?)
 }
 
@@ -485,7 +526,11 @@ pub fn attempt_counts(connection: &Connection, cache_key: &str) -> StorageResult
     )?)
 }
 
-pub fn analysis_input(connection: &Connection, run_id: i64, listing_id: i64) -> StorageResult<Option<String>> {
+pub fn analysis_input(
+    connection: &Connection,
+    run_id: i64,
+    listing_id: i64,
+) -> StorageResult<Option<String>> {
     Ok(connection
         .query_row(
             "SELECT analysis_input FROM run_items WHERE run_id=? AND listing_id=?",
@@ -532,8 +577,12 @@ pub fn finish_attempt(
     message: Option<&str>,
     retry_time: Option<&str>,
 ) -> StorageResult<()> {
-    let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    transaction.execute("UPDATE attempts SET outcome=? WHERE id=?", params![outcome, attempt_id])?;
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    transaction.execute(
+        "UPDATE attempts SET outcome=? WHERE id=?",
+        params![outcome, attempt_id],
+    )?;
     if let Some(result) = result {
         transaction.execute(
             "INSERT INTO analyses VALUES(?,?) ON CONFLICT DO NOTHING",
@@ -585,7 +634,10 @@ pub fn set_collection_state(
 
 /// Persists measured pipeline metrics for the history view.
 pub fn save_run_stats(connection: &Connection, run_id: i64, stats: &str) -> StorageResult<()> {
-    connection.execute("UPDATE runs SET stats_json=? WHERE id=?", params![stats, run_id])?;
+    connection.execute(
+        "UPDATE runs SET stats_json=? WHERE id=?",
+        params![stats, run_id],
+    )?;
     Ok(())
 }
 
@@ -610,7 +662,11 @@ pub fn finalize_counters(connection: &Connection, run_id: i64) -> StorageResult<
 
 pub fn setup_completed(connection: &Connection) -> StorageResult<bool> {
     Ok(connection
-        .query_row("SELECT 1 FROM app_settings WHERE key='setup_completed'", [], |_| Ok(()))
+        .query_row(
+            "SELECT 1 FROM app_settings WHERE key='setup_completed'",
+            [],
+            |_| Ok(()),
+        )
         .optional()?
         .is_some())
 }
@@ -655,9 +711,11 @@ pub fn listing_rows(
         )?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
-            let identity: String = row
-                .get::<_, Option<String>>(7)?
-                .unwrap_or_else(|| row.get::<_, i64>(0).map(|id| id.to_string()).unwrap_or_default());
+            let identity: String = row.get::<_, Option<String>>(7)?.unwrap_or_else(|| {
+                row.get::<_, i64>(0)
+                    .map(|id| id.to_string())
+                    .unwrap_or_default()
+            });
             if !seen.insert(identity) {
                 continue;
             }
@@ -668,7 +726,9 @@ pub fn listing_rows(
     let run_id = match run_id {
         Some(id) => id,
         None => connection
-            .query_row("SELECT max(id) FROM runs", [], |row| row.get::<_, Option<i64>>(0))?
+            .query_row("SELECT max(id) FROM runs", [], |row| {
+                row.get::<_, Option<i64>>(0)
+            })?
             .unwrap_or(0),
     };
     let mut statement = connection.prepare(
@@ -699,14 +759,22 @@ fn listing_row_from(row: &Row<'_>) -> rusqlite::Result<ListingRow> {
 
 /// Toggles the favorite flag for every listing sharing the OLX id.
 /// Returns the affected ids, or an empty vector when nothing matched.
-pub fn set_favorite(connection: &mut Connection, listing_id: i64, favorite: bool) -> StorageResult<Vec<i64>> {
-    let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+pub fn set_favorite(
+    connection: &mut Connection,
+    listing_id: i64,
+    favorite: bool,
+) -> StorageResult<Vec<i64>> {
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut statement = transaction.prepare(
         "UPDATE listings SET favorite=? WHERE id=? OR olx_id=(SELECT olx_id FROM listings WHERE id=?)
          RETURNING id",
     )?;
     let ids = statement
-        .query_map(params![i64::from(favorite), listing_id, listing_id], |row| row.get(0))?
+        .query_map(
+            params![i64::from(favorite), listing_id, listing_id],
+            |row| row.get(0),
+        )?
         .collect::<Result<Vec<i64>, _>>()?;
     drop(statement);
     transaction.commit()?;
@@ -715,8 +783,8 @@ pub fn set_favorite(connection: &mut Connection, listing_id: i64, favorite: bool
 
 /// Snapshot and result of every included item of a run, for CSV export.
 pub fn export_rows(connection: &Connection, run_id: i64) -> StorageResult<Vec<(String, String)>> {
-    let mut statement =
-        connection.prepare("SELECT snapshot, result FROM run_items WHERE run_id=? AND included=1")?;
+    let mut statement = connection
+        .prepare("SELECT snapshot, result FROM run_items WHERE run_id=? AND included=1")?;
     let rows = statement
         .query_map([run_id], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
@@ -800,15 +868,31 @@ mod tests {
         let (_dir, path) = temp_db();
         initialize(&path).unwrap();
         let mut connection = connect(&path).unwrap();
-        let config = Config::from_toml(
-            "query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n",
+        let config =
+            Config::from_toml("query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n")
+                .unwrap();
+        let run_id = start_run(&mut connection, &config).unwrap();
+        let first = save_item(
+            &mut connection,
+            run_id,
+            &listing(1),
+            None,
+            Some("{\"a\":1}"),
+            None,
+            false,
         )
         .unwrap();
-        let run_id = start_run(&mut connection, &config).unwrap();
-        let first = save_item(&mut connection, run_id, &listing(1), None, Some("{\"a\":1}"), None, false)
-            .unwrap();
         assert!(first.is_some());
-        let again = save_item(&mut connection, run_id, &listing(1), None, None, None, false).unwrap();
+        let again = save_item(
+            &mut connection,
+            run_id,
+            &listing(1),
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
         assert_eq!(again, None);
         let summaries = run_summaries(&connection, Some(run_id), 1).unwrap();
         assert_eq!(summaries[0].saved, 1);
@@ -821,15 +905,30 @@ mod tests {
         let (_dir, path) = temp_db();
         initialize(&path).unwrap();
         let mut connection = connect(&path).unwrap();
-        let config = Config::from_toml(
-            "query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n",
-        )
-        .unwrap();
+        let config =
+            Config::from_toml("query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n")
+                .unwrap();
         let run_id = start_run(&mut connection, &config).unwrap();
-        let listing_id = save_item(&mut connection, run_id, &listing(1), None, Some("{}"), None, false)
-            .unwrap()
-            .unwrap();
-        assert!(reserve_attempt(&mut connection, run_id, listing_id, "key", 1).unwrap().is_some());
-        assert!(reserve_attempt(&mut connection, run_id, listing_id, "key", 1).unwrap().is_none());
+        let listing_id = save_item(
+            &mut connection,
+            run_id,
+            &listing(1),
+            None,
+            Some("{}"),
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            reserve_attempt(&mut connection, run_id, listing_id, "key", 1)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            reserve_attempt(&mut connection, run_id, listing_id, "key", 1)
+                .unwrap()
+                .is_none()
+        );
     }
 }

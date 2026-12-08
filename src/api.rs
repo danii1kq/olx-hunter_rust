@@ -124,7 +124,9 @@ impl From<ServiceError> for ApiError {
             ServiceError::Busy => Self::conflict("Уже выполняется другое сканирование."),
             ServiceError::Message(message) => Self::bad_request(message),
             ServiceError::Storage(error) => Self::from(error),
-            ServiceError::Sqlite(error) => Self::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+            ServiceError::Sqlite(error) => {
+                Self::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+            }
         }
     }
 }
@@ -219,7 +221,10 @@ pub fn create_app(options: AppOptions) -> Router {
         .route("/api/watch/stop", post(stop_watch))
         .route("/", get(index))
         .route("/assets/{*asset}", get(asset))
-        .layer(middleware::from_fn_with_state(state.clone(), local_security))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            local_security,
+        ))
         .with_state(state)
 }
 
@@ -249,7 +254,11 @@ async fn local_security(State(state): State<AppState>, request: Request, next: N
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
-    if !host_ok || origin.as_deref().is_some_and(|origin| origin != expected_origin) {
+    if !host_ok
+        || origin
+            .as_deref()
+            .is_some_and(|origin| origin != expected_origin)
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
     if !matches!(request.method(), &Method::GET | &Method::HEAD) {
@@ -264,8 +273,14 @@ async fn local_security(State(state): State<AppState>, request: Request, next: N
     }
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(
@@ -337,7 +352,9 @@ async fn update_settings(
         Ok(())
     })
     .await?;
-    Ok(Json(json!({"ok": true, "has_key": key_present(&state.env_path)})))
+    Ok(Json(
+        json!({"ok": true, "has_key": key_present(&state.env_path)}),
+    ))
 }
 
 fn progress_updater(job: Arc<Mutex<Job>>) -> ProgressFn {
@@ -429,7 +446,10 @@ async fn start_watch(
     let config = Config::load(&state.config_path).map_err(ApiError::bad_request)?;
     begin_job(&state, None, true)?;
     let stop = CancellationToken::new();
-    *state.watch_stop.lock().expect("watch mutex is not poisoned") = Some(stop.clone());
+    *state
+        .watch_stop
+        .lock()
+        .expect("watch mutex is not poisoned") = Some(stop.clone());
     let job = state.job.clone();
     let progress = progress_updater(job.clone());
     let collector = state.collector.clone();
@@ -521,11 +541,18 @@ async fn favorite(
     Json(update): Json<FavoriteUpdate>,
 ) -> Result<Json<Value>, ApiError> {
     let ids = service::db_call(&state.db_path, move |connection| {
-        Ok(storage::set_favorite(connection, listing_id, update.favorite)?)
+        Ok(storage::set_favorite(
+            connection,
+            listing_id,
+            update.favorite,
+        )?)
     })
     .await?;
     if ids.is_empty() {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "Объявление не найдено"));
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Объявление не найдено",
+        ));
     }
     Ok(Json(json!({"favorite": update.favorite, "ids": ids})))
 }
@@ -546,7 +573,9 @@ async fn resume_analysis(
         return Err(ApiError::conflict("В очереди этого запуска нет объявлений"));
     }
     if run.pending == run.needs_retry && !options.retry_failed {
-        return Err(ApiError::conflict("Оставшиеся карточки требуют явного повтора"));
+        return Err(ApiError::conflict(
+            "Оставшиеся карточки требуют явного повтора",
+        ));
     }
     if let Some(retry_at) = &run.analysis_retry_at
         && let Ok(until) = chrono::DateTime::parse_from_rfc3339(retry_at)
@@ -560,12 +589,22 @@ async fn resume_analysis(
     let analyser = state.analyser.clone();
     let db_path = state.db_path.clone();
     tokio::spawn(async move {
-        match service::resume_analysis(db_path, run_id, options.retry_failed, analyser, Some(progress))
-            .await
+        match service::resume_analysis(
+            db_path,
+            run_id,
+            options.retry_failed,
+            analyser,
+            Some(progress),
+        )
+        .await
         {
             Ok((partial, message)) => {
                 let mut job = job.lock().expect("job mutex is not poisoned");
-                job.phase = if partial { "partial".into() } else { "completed".into() };
+                job.phase = if partial {
+                    "partial".into()
+                } else {
+                    "completed".into()
+                };
                 job.error = message;
             }
             Err(error) => fail_job(&job, &error.to_string()),
@@ -609,7 +648,16 @@ pub fn export_csv(rows: &[(String, String)]) -> Result<String, String> {
         .quote_style(csv::QuoteStyle::Always)
         .from_writer(Vec::new());
     writer
-        .write_record(["score", "price_kzt", "title", "city", "verdict", "summary", "risks", "url"])
+        .write_record([
+            "score",
+            "price_kzt",
+            "title",
+            "city",
+            "verdict",
+            "summary",
+            "risks",
+            "url",
+        ])
         .map_err(|error| error.to_string())?;
     for (snapshot, result) in rows {
         let item: Value = serde_json::from_str(snapshot).unwrap_or(Value::Null);
@@ -639,7 +687,9 @@ pub fn export_csv(rows: &[(String, String)]) -> Result<String, String> {
             .write_record(values.iter().map(|value| sanitize_csv(value)))
             .map_err(|error| error.to_string())?;
     }
-    let bytes = writer.into_inner().map_err(|error| error.into_error().to_string())?;
+    let bytes = writer
+        .into_inner()
+        .map_err(|error| error.into_error().to_string())?;
     Ok(format!("\u{feff}{}", String::from_utf8_lossy(&bytes)))
 }
 
@@ -675,10 +725,7 @@ async fn index(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn asset(
-    State(state): State<AppState>,
-    AxumPath(asset): AxumPath<String>,
-) -> Response {
+async fn asset(State(state): State<AppState>, AxumPath(asset): AxumPath<String>) -> Response {
     let base = state.dist.join("assets");
     let Ok(base) = base.canonicalize() else {
         return StatusCode::NOT_FOUND.into_response();
@@ -790,7 +837,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let token = body_json(bootstrap).await["token"].as_str().unwrap().to_string();
+        let token = body_json(bootstrap).await["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let payload = json!({
             "config": {
                 "query": "ThinkPad", "city": "Алматы", "max_price_kzt": 200000,
@@ -833,7 +883,11 @@ mod tests {
             .unwrap();
         assert_eq!(authorized.status(), StatusCode::OK);
         assert!(dir.path().join("config.local.toml").exists());
-        assert!(std::fs::read_to_string(dir.path().join(".env")).unwrap().contains("synthetic-secret"));
+        assert!(
+            std::fs::read_to_string(dir.path().join(".env"))
+                .unwrap()
+                .contains("synthetic-secret")
+        );
         let saved = Config::load(&dir.path().join("config.local.toml")).unwrap();
         assert_eq!(saved.query, "ThinkPad");
     }

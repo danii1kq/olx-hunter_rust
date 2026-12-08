@@ -129,7 +129,13 @@ fn validate_text(text: &str, max_chars: usize) -> Result<(), String> {
 pub fn clean_model_text(text: &str) -> String {
     let cleaned: String = text
         .chars()
-        .map(|character| if is_disallowed_char(character) { ' ' } else { character })
+        .map(|character| {
+            if is_disallowed_char(character) {
+                ' '
+            } else {
+                character
+            }
+        })
         .collect();
     redact(&cleaned)
         .split_whitespace()
@@ -160,7 +166,9 @@ fn capped_attributes(source: &std::collections::BTreeMap<String, Value>) -> Map<
             .take(MAX_ATTRIBUTE_VALUE)
             .collect();
         attributes.insert(key.clone(), Value::String(text));
-        if serde_json::to_string(&attributes).map(|json| json.len()).unwrap_or(0)
+        if serde_json::to_string(&attributes)
+            .map(|json| json.len())
+            .unwrap_or(0)
             > MAX_ATTRIBUTES_BYTES
         {
             attributes.remove(key);
@@ -274,7 +282,11 @@ pub fn llm_api_key() -> Option<String> {
     std::env::var("LLM_API_KEY")
         .ok()
         .filter(|key| !key.trim().is_empty())
-        .or_else(|| std::env::var("OPENCODE_API_KEY").ok().filter(|key| !key.trim().is_empty()))
+        .or_else(|| {
+            std::env::var("OPENCODE_API_KEY")
+                .ok()
+                .filter(|key| !key.trim().is_empty())
+        })
 }
 
 /// Replaces the key for the current process without touching the environment.
@@ -363,7 +375,9 @@ async fn ask_model(
         })?;
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(AnalysisError::AuthRejected { status: status.as_u16() });
+        return Err(AnalysisError::AuthRejected {
+            status: status.as_u16(),
+        });
     }
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         return Err(AnalysisError::RateLimited {
@@ -374,7 +388,9 @@ async fn ask_model(
         return Err(AnalysisError::Unavailable);
     }
     if !status.is_success() {
-        return Err(AnalysisError::Provider { status: status.as_u16() });
+        return Err(AnalysisError::Provider {
+            status: status.as_u16(),
+        });
     }
     let mut body = Vec::new();
     while let Some(chunk) = response
@@ -413,21 +429,33 @@ pub fn parse_chat_response(text: &str, payload: &Value) -> Result<Analysis, Anal
             "ответ модели слишком большой".into(),
         ));
     }
-    let response: ChatResponse = serde_json::from_str(text)
-        .map_err(|error| AnalysisError::InvalidResponse(format!("ответ не является JSON: {error}")))?;
+    let response: ChatResponse = serde_json::from_str(text).map_err(|error| {
+        AnalysisError::InvalidResponse(format!("ответ не является JSON: {error}"))
+    })?;
     let choice = response
         .choices
         .into_iter()
         .next()
         .ok_or_else(|| AnalysisError::InvalidResponse("пустой ответ".into()))?;
     if choice.finish_reason.as_deref() != Some("stop") {
-        return Err(AnalysisError::InvalidResponse("Ответ модели не завершён".into()));
+        return Err(AnalysisError::InvalidResponse(
+            "Ответ модели не завершён".into(),
+        ));
     }
-    let mut content = choice.message.content.unwrap_or_default().trim().to_string();
+    let mut content = choice
+        .message
+        .content
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     if content.starts_with("```") && content.ends_with("```") {
         content = content
             .split_once('\n')
-            .map(|(_, rest)| rest.rsplit_once("```").map(|(body, _)| body).unwrap_or(rest))
+            .map(|(_, rest)| {
+                rest.rsplit_once("```")
+                    .map(|(body, _)| body)
+                    .unwrap_or(rest)
+            })
             .unwrap_or("")
             .trim()
             .to_string();
@@ -500,14 +528,20 @@ mod tests {
         let mut higher_threshold = config.clone();
         higher_threshold.min_score = 9;
         assert_eq!(
-            cache_key(&payload_for(&listing, &higher_threshold), &higher_threshold.ai.model),
+            cache_key(
+                &payload_for(&listing, &higher_threshold),
+                &higher_threshold.ai.model
+            ),
             key
         );
         let cheaper = Listing {
             price_kzt: Some(160_000),
             ..listing
         };
-        assert_ne!(cache_key(&payload_for(&cheaper, &config), &config.ai.model), key);
+        assert_ne!(
+            cache_key(&payload_for(&cheaper, &config), &config.ai.model),
+            key
+        );
     }
 
     #[test]

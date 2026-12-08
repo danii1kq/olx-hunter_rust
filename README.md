@@ -18,9 +18,9 @@ Local card processing: 20,000 synthetic listings through validation, local filte
 | Runtime | Time | Cards per second |
 | --- | --- | --- |
 | Python 3.12 (original, pydantic v2) | 1.84 s | ~10,900 |
-| Rust (release build) | 0.18 s | ~113,700 |
+| Rust (release build) | 0.20 s | ~101,000 |
 
-The Rust pipeline is about **10x faster** on this workload. Collection is faster for a different reason: the JSON API returns complete cards, so one run can cover up to 2,000 listings (`max_pages = 50` x 40 per page) without opening a browser.
+The Rust pipeline is about **9x faster** on this workload. Collection is faster for a different reason: the JSON API returns complete cards, so one run can cover up to 2,000 listings (`max_pages = 50` x 40 per page) without opening a browser.
 
 Reproduce with `cargo run --release --example bench`; the Python counterpart is `bench/bench_python.py`, run inside the original project's virtualenv.
 

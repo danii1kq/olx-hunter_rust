@@ -33,6 +33,8 @@ function App() {
   const [view, setView] = useState<"cards" | "table">("cards")
   const [sort, setSort] = useState("score")
   const [search, setSearch] = useState("")
+  const [priceMin, setPriceMin] = useState("")
+  const [priceMax, setPriceMax] = useState("")
   const [selected, setSelected] = useState<Listing | null>(null)
   const [selectedRun, setSelectedRun] = useState<number | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -177,14 +179,19 @@ function App() {
   }
 
   const visible = useMemo(() => {
+    const minimum = priceMin ? Number(priceMin) : null
+    const maximum = priceMax ? Number(priceMax) : null
     const selectedItems = items.filter((item) => {
       if (page === "favorites" && !item.favorite) return false
       if (filter === "interesting" && !item.included) return false
       if (filter === "clarify" && item.analysis?.verdict !== "clarify") return false
+      const price = item.listing.price_kzt
+      if (minimum !== null && (price === null || price < minimum)) return false
+      if (maximum !== null && (price === null || price > maximum)) return false
       return item.listing.title.toLocaleLowerCase("ru").includes(search.toLocaleLowerCase("ru"))
     })
     return [...selectedItems].sort((a, b) => sort === "price" ? (a.listing.price_kzt ?? Infinity) - (b.listing.price_kzt ?? Infinity) : sort === "recent" ? (b.listing.published_at ?? "").localeCompare(a.listing.published_at ?? "") : (b.analysis?.score ?? 0) - (a.analysis?.score ?? 0))
-  }, [items, page, filter, search, sort])
+  }, [items, page, filter, search, sort, priceMin, priceMax])
 
   const profile = viewingRun?.profile ?? boot?.config
   const canContinue = !running && !!viewingRun?.pending
@@ -250,7 +257,7 @@ function App() {
           {page === "listings" && selectedRun === null && viewingRun && !viewingActiveRun &&
             <Button variant="outline" size="small" onClick={() => { setSelectedRun(viewingRun.id); setFilter("all") }}>Все сохранённые</Button>}
           </div>
-          <div className="toolbar">{(page === "favorites" || selectedRun !== null) && <div className="filter-tabs" aria-label="Фильтр объявлений">{([ ["all", "Все"], ["interesting", "Подходят"], ["clarify", "Уточнить"] ] as const).map(([value, label]) => <button key={value} className={filter === value ? "filter-active" : ""} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}</div>}<div className="toolbar-right"><label className="search-field"><Search size={16} /><span className="sr-only">Поиск по результатам</span><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Найти в результатах" /></label><label className="sort-field"><ArrowDownUp size={15} /><span className="sr-only">Сортировка</span><select value={sort} onChange={(e) => setSort(e.target.value)}><option value="score">По оценке</option><option value="price">По цене</option><option value="recent">Сначала новые</option></select><ChevronDown size={14} /></label><div className="view-toggle" aria-label="Вид результатов"><button aria-label="Карточки" aria-pressed={view === "cards"} className={view === "cards" ? "view-active" : ""} onClick={() => setView("cards")}><Grid2X2 size={16} /></button><button aria-label="Таблица" aria-pressed={view === "table"} className={view === "table" ? "view-active" : ""} onClick={() => setView("table")}><List size={17} /></button></div></div></div>
+          <div className="toolbar">{(page === "favorites" || selectedRun !== null) && <div className="filter-tabs" aria-label="Фильтр объявлений">{([ ["all", "Все"], ["interesting", "Подходят"], ["clarify", "Уточнить"] ] as const).map(([value, label]) => <button key={value} className={filter === value ? "filter-active" : ""} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}</div>}<div className="toolbar-right"><label className="search-field price-field"><span className="sr-only">Цена от</span><input inputMode="numeric" value={priceMin} onChange={(e) => setPriceMin(e.target.value.replace(/\D/g, ""))} placeholder="Цена от" /></label><label className="search-field price-field"><span className="sr-only">Цена до</span><input inputMode="numeric" value={priceMax} onChange={(e) => setPriceMax(e.target.value.replace(/\D/g, ""))} placeholder="до" /></label><label className="search-field"><Search size={16} /><span className="sr-only">Поиск по результатам</span><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Найти в результатах" /></label><label className="sort-field"><ArrowDownUp size={15} /><span className="sr-only">Сортировка</span><select value={sort} onChange={(e) => setSort(e.target.value)}><option value="score">По оценке</option><option value="price">По цене</option><option value="recent">Сначала новые</option></select><ChevronDown size={14} /></label><div className="view-toggle" aria-label="Вид результатов"><button aria-label="Карточки" aria-pressed={view === "cards"} className={view === "cards" ? "view-active" : ""} onClick={() => setView("cards")}><Grid2X2 size={16} /></button><button aria-label="Таблица" aria-pressed={view === "table"} className={view === "table" ? "view-active" : ""} onClick={() => setView("table")}><List size={17} /></button></div></div></div>
           {visible.length ? view === "cards" ? <ListingCards items={visible} select={setSelected} toggle={toggleFavorite} />
             : <ListingTable items={visible} select={setSelected} toggle={toggleFavorite} />
             : <div className="empty-state">

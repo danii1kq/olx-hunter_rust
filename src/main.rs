@@ -230,11 +230,18 @@ async fn print_run(db: &std::path::Path, run_id: i64, only_top: bool) -> Result<
         run.status, run.saved, run.analyzed, run.included, run.pending
     );
     let rows = service::db_call(db, move |connection| {
-        Ok(storage::listing_rows(connection, Some(run_id), false, only_top)?)
+        Ok(storage::listing_rows(
+            connection,
+            Some(run_id),
+            false,
+            only_top,
+        )?)
     })
     .await?;
     if rows.is_empty() {
-        println!("Подходящих оценённых объявлений нет. Причины отбора видны в history без фильтра.");
+        println!(
+            "Подходящих оценённых объявлений нет. Причины отбора видны в history без фильтра."
+        );
         return Ok(());
     }
     for row in rows {

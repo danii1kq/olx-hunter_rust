@@ -90,7 +90,9 @@ impl Collector for OlxCollector {
     ) -> Pin<Box<dyn Future<Output = SearchResult> + Send>> {
         let client = self.client.clone();
         Box::pin(async move {
-            let pacer = Pacer::new(Duration::from_secs_f64(config.request_delay_seconds.max(0.05)));
+            let pacer = Pacer::new(Duration::from_secs_f64(
+                config.request_delay_seconds.max(0.05),
+            ));
             let fetcher = HttpPageFetcher { client, pacer };
             collect_with(&fetcher, config, options, sink).await
         })
@@ -321,12 +323,24 @@ async fn collect_with(
                         if !seen.insert(identity.clone()) || options.known.contains(&identity) {
                             continue;
                         }
-                        if filter_reason(&listing, &config, chrono::Utc::now(), Some(started_at), false)
-                            .is_some()
+                        if filter_reason(
+                            &listing,
+                            &config,
+                            chrono::Utc::now(),
+                            Some(started_at),
+                            false,
+                        )
+                        .is_some()
                         {
                             continue;
                         }
-                        if sink.send(Collected { listing, reason: None }).is_err() {
+                        if sink
+                            .send(Collected {
+                                listing,
+                                reason: None,
+                            })
+                            .is_err()
+                        {
                             break 'outer;
                         }
                         selected += 1;
@@ -363,8 +377,15 @@ fn offer_to_listing(
     _observed_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<Listing>, String> {
     let object = offer.as_object().ok_or("ожидается объект объявления")?;
-    let url = object.get("url").and_then(Value::as_str).unwrap_or_default();
-    let title = object.get("title").and_then(Value::as_str).unwrap_or_default().trim();
+    let url = object
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let title = object
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
     if url.is_empty() || title.is_empty() || !matches_query(title, query) {
         return Ok(None);
     }
@@ -483,9 +504,21 @@ mod tests {
             .unwrap();
         assert_eq!(listing.price_kzt, Some(450_000));
         assert_eq!(listing.city.as_deref(), Some("Алматы"));
-        assert_eq!(listing.attributes.get("state").and_then(Value::as_str), Some("Б/у"));
-        assert!(listing.image_url.as_deref().unwrap().ends_with(";s=400x300"));
-        assert_eq!(listing.published_at.unwrap().to_rfc3339(), "2026-12-06T19:18:02+00:00");
+        assert_eq!(
+            listing.attributes.get("state").and_then(Value::as_str),
+            Some("Б/у")
+        );
+        assert!(
+            listing
+                .image_url
+                .as_deref()
+                .unwrap()
+                .ends_with(";s=400x300")
+        );
+        assert_eq!(
+            listing.published_at.unwrap().to_rfc3339(),
+            "2026-12-06T19:18:02+00:00"
+        );
     }
 
     struct CannedFetcher {
@@ -568,8 +601,12 @@ mod tests {
 
     #[tokio::test]
     async fn walks_full_pages_until_a_partial_one() {
-        let (count, result) =
-            run_canned(vec![page(0..40), page(40..80), page(80..85)], 10, HashSet::new()).await;
+        let (count, result) = run_canned(
+            vec![page(0..40), page(40..80), page(80..85)],
+            10,
+            HashSet::new(),
+        )
+        .await;
         assert_eq!(count, 85);
         assert!(result.error.is_none());
         assert!(!result.limited);
@@ -577,8 +614,12 @@ mod tests {
 
     #[tokio::test]
     async fn empty_page_ends_the_feed_without_skipping_ahead() {
-        let (count, result) =
-            run_canned(vec![page(0..40), Vec::new(), page(0..40)], 10, HashSet::new()).await;
+        let (count, result) = run_canned(
+            vec![page(0..40), Vec::new(), page(0..40)],
+            10,
+            HashSet::new(),
+        )
+        .await;
         assert_eq!(count, 40);
         assert!(result.error.is_none());
     }
@@ -599,7 +640,11 @@ mod tests {
 
     #[test]
     fn skips_cards_that_do_not_match_the_query() {
-        assert!(offer_to_listing(&offer(), "macbook", chrono::Utc::now()).unwrap().is_none());
+        assert!(
+            offer_to_listing(&offer(), "macbook", chrono::Utc::now())
+                .unwrap()
+                .is_none()
+        );
         let mut broken = offer();
         broken["url"] = Value::String("https://example.org/d/x".into());
         assert!(offer_to_listing(&broken, "thinkpad x1", chrono::Utc::now()).is_err());

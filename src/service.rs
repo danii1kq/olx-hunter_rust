@@ -16,12 +16,10 @@ use thiserror::Error;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::analysis::{
-    Analyser, Analysis, AnalysisError, cache_key, llm_api_key, payload_for,
-};
+use crate::analysis::{Analyser, Analysis, AnalysisError, cache_key, llm_api_key, payload_for};
 use crate::config::Config;
 use crate::listing::{Listing, filter_reason, olx_id, read_listings};
-use crate::olx::{Collected, CollectOptions, Collector, SearchResult};
+use crate::olx::{CollectOptions, Collected, Collector, SearchResult};
 use crate::storage::{self, RunSummary, StorageError};
 use sha2::{Digest, Sha256};
 
@@ -235,7 +233,10 @@ pub async fn run_scan(
     });
 
     let known: HashSet<String> = if skip_known {
-        db_call(&db_path, |connection| Ok(storage::known_olx_ids(connection)?)).await?
+        db_call(&db_path, |connection| {
+            Ok(storage::known_olx_ids(connection)?)
+        })
+        .await?
     } else {
         HashSet::new()
     };
@@ -357,12 +358,7 @@ pub async fn run_scan(
                     rusqlite::params![source_error, run_id],
                 )?;
             } else {
-                storage::set_collection_state(
-                    connection,
-                    run_id,
-                    clean,
-                    source_error.as_deref(),
-                )?;
+                storage::set_collection_state(connection, run_id, clean, source_error.as_deref())?;
             }
             Ok(())
         }
@@ -393,10 +389,7 @@ pub async fn run_scan(
     })
     .await?;
     let (partial, message) = finish_run(&db_path, run_id, analysis).await?;
-    metrics.insert(
-        "processed".into(),
-        Value::from(processed as u64),
-    );
+    metrics.insert("processed".into(), Value::from(processed as u64));
     if keep_open {
         db_call(&db_path, move |connection| {
             storage::update_run_status(connection, run_id, "watching", None, None)?;
@@ -491,9 +484,9 @@ async fn store_listing(
     })
     .await?;
     if listing_id.is_some() {
-        metrics
-            .entry("first_saved_seconds")
-            .or_insert_with(|| Value::from((started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0));
+        metrics.entry("first_saved_seconds").or_insert_with(|| {
+            Value::from((started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0)
+        });
     }
     if payload.is_some()
         && let Some(id) = listing_id
@@ -505,7 +498,9 @@ async fn store_listing(
 
 fn result_included(result: &str, config: &Config) -> Option<bool> {
     let analysis: Analysis = serde_json::from_str(result).ok()?;
-    Some(analysis.score >= config.min_score && analysis.verdict == crate::analysis::Verdict::Inspect)
+    Some(
+        analysis.score >= config.min_score && analysis.verdict == crate::analysis::Verdict::Inspect,
+    )
 }
 
 /// Within-run identity: the OLX id when present, otherwise a content hash.
@@ -518,7 +513,14 @@ fn listing_fingerprint(listing: &Listing) -> String {
     hasher.update(b"|");
     hasher.update(listing.price_kzt.unwrap_or_default().to_string().as_bytes());
     hasher.update(b"|");
-    hasher.update(listing.city.as_deref().unwrap_or_default().to_lowercase().as_bytes());
+    hasher.update(
+        listing
+            .city
+            .as_deref()
+            .unwrap_or_default()
+            .to_lowercase()
+            .as_bytes(),
+    );
     hex::encode(hasher.finalize())
 }
 
@@ -562,8 +564,12 @@ impl Budget {
             if current >= limit {
                 return false;
             }
-            match self.used.compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
-            {
+            match self.used.compare_exchange(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
                 Ok(_) => return true,
                 Err(value) => current = value,
             }
@@ -683,12 +689,28 @@ async fn process_one(
         let key = cache_key(&payload, &config_for_db.ai.model);
         if let Some(result) = storage::cached_analysis(connection, &key)? {
             let included = result_included(&result, &config_for_db).unwrap_or(false);
-            storage::set_item(connection, run_id, listing_id, None, Some(&result), included, false)?;
+            storage::set_item(
+                connection,
+                run_id,
+                listing_id,
+                None,
+                Some(&result),
+                included,
+                false,
+            )?;
             return Ok(Prepared::Cached);
         }
         let (total, legacy) = storage::attempt_counts(connection, &key)?;
         if total >= 2 && total != legacy {
-            storage::set_item(connection, run_id, listing_id, Some("retry_limit"), None, false, false)?;
+            storage::set_item(
+                connection,
+                run_id,
+                listing_id,
+                Some("retry_limit"),
+                None,
+                false,
+                false,
+            )?;
             return Ok(Prepared::Skip);
         }
         if total > 0 && !retry_failed {
@@ -767,11 +789,16 @@ async fn process_one(
     model_seconds.fetch_add(started.elapsed().as_millis() as u64, Ordering::SeqCst);
 
     let (outcome, mut reason, result): (&str, Option<&str>, Option<String>) = match &response {
-        Ok(analysis) => ("success", None, Some(
-            serde_json::to_string(analysis).expect("analysis is serializable"),
-        )),
+        Ok(analysis) => (
+            "success",
+            None,
+            Some(serde_json::to_string(analysis).expect("analysis is serializable")),
+        ),
         Err(AnalysisError::AuthRejected { .. }) | Err(AnalysisError::MissingKey) => {
-            pause.pause("Модель отклонила ключ или доступ. Проверьте настройки.", None);
+            pause.pause(
+                "Модель отклонила ключ или доступ. Проверьте настройки.",
+                None,
+            );
             ("auth_rejected", Some("analysis_pending"), None)
         }
         Err(AnalysisError::RateLimited { retry_at }) => {
@@ -788,9 +815,11 @@ async fn process_one(
             );
             ("ambiguous", Some("retry_requires_confirmation"), None)
         }
-        Err(AnalysisError::InvalidResponse(_)) => {
-            ("invalid_response", Some("retry_requires_confirmation"), None)
-        }
+        Err(AnalysisError::InvalidResponse(_)) => (
+            "invalid_response",
+            Some("retry_requires_confirmation"),
+            None,
+        ),
     };
     if matches!(outcome, "ambiguous" | "invalid_response") && total > 0 {
         reason = Some("retry_limit");
@@ -879,7 +908,14 @@ pub async fn run_watch(
         request.keep_open = true;
         request.skip_known = true;
         request.stop = stop.clone();
-        match run_scan(request, collector.clone(), analyser.clone(), Some(progress.clone())).await {
+        match run_scan(
+            request,
+            collector.clone(),
+            analyser.clone(),
+            Some(progress.clone()),
+        )
+        .await
+        {
             Ok(outcome) => run_id = Some(outcome.run_id),
             Err(ServiceError::Busy) => progress(Progress {
                 phase: Some("watching".into()),
@@ -931,11 +967,15 @@ pub async fn resume_analysis(
             && let Ok(retry_at) = DateTime::parse_from_rfc3339(retry_at)
             && retry_at.with_timezone(&Utc) > Utc::now()
         {
-            return Err(ServiceError::Message("Сервис модели ещё ограничивает запросы".into()));
+            return Err(ServiceError::Message(
+                "Сервис модели ещё ограничивает запросы".into(),
+            ));
         }
         let ids = storage::pending_listing_ids(connection, run_id)?;
         if ids.is_empty() {
-            return Err(ServiceError::Message("В очереди этого запуска нет объявлений".into()));
+            return Err(ServiceError::Message(
+                "В очереди этого запуска нет объявлений".into(),
+            ));
         }
         storage::reset_run_for_resume(connection, run_id)?;
         Ok((config, ids))
@@ -978,8 +1018,15 @@ pub async fn resume_analysis(
 }
 
 /// Reads run summaries for the CLI and API.
-pub async fn summaries(db_path: &Path, run_id: Option<i64>, limit: i64) -> Result<Vec<RunSummary>, ServiceError> {
-    db_call(db_path, move |connection| Ok(storage::run_summaries(connection, run_id, limit)?)).await
+pub async fn summaries(
+    db_path: &Path,
+    run_id: Option<i64>,
+    limit: i64,
+) -> Result<Vec<RunSummary>, ServiceError> {
+    db_call(db_path, move |connection| {
+        Ok(storage::run_summaries(connection, run_id, limit)?)
+    })
+    .await
 }
 
 /// True when an API key is configured in the environment or `.env`.
@@ -993,7 +1040,8 @@ pub fn key_present(env_path: &Path) -> bool {
     dotenvy::from_path_iter(env_path)
         .map(|values| {
             values.filter_map(Result::ok).any(|(key, value)| {
-                matches!(key.as_str(), "LLM_API_KEY" | "OPENCODE_API_KEY") && !value.trim().is_empty()
+                matches!(key.as_str(), "LLM_API_KEY" | "OPENCODE_API_KEY")
+                    && !value.trim().is_empty()
             })
         })
         .unwrap_or(false)
@@ -1002,7 +1050,9 @@ pub fn key_present(env_path: &Path) -> bool {
 /// Stores a new API key in `.env` and the current process environment.
 pub fn save_api_key(env_path: &Path, key: &str) -> Result<(), ServiceError> {
     if key.contains(['\r', '\n', '\0']) {
-        return Err(ServiceError::Message("Ключ должен занимать одну строку".into()));
+        return Err(ServiceError::Message(
+            "Ключ должен занимать одну строку".into(),
+        ));
     }
     let mut lines: Vec<String> = std::fs::read_to_string(env_path)
         .unwrap_or_default()
@@ -1139,7 +1189,9 @@ mod tests {
         assert!(second.partial);
         assert_eq!(analyser.calls.load(Ordering::SeqCst), 1);
         request.retry_failed = true;
-        let _ = run_scan(request, collector, analyser.clone(), None).await.unwrap();
+        let _ = run_scan(request, collector, analyser.clone(), None)
+            .await
+            .unwrap();
         assert_eq!(analyser.calls.load(Ordering::SeqCst), 2);
     }
 
