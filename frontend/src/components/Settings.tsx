@@ -59,6 +59,13 @@ export function Settings({ open, required, config, hasKey, onClose, onSave }: Pr
             <label className="field">Желаемые параметры <span>по одному в строке</span><textarea rows={3} value={desired} onChange={(e) => setDesired(e.target.value)} placeholder={"16 ГБ оперативной памяти\nSSD от 512 ГБ"} /></label>
             <label className="field">Красные флаги <span>по одному в строке</span><textarea rows={3} value={flags} onChange={(e) => setFlags(e.target.value)} placeholder={"После ремонта\nДефекты экрана"} /></label>
           </div>
+          <div className="form-section-label">СКОРОСТЬ И ОБЪЁМ</div>
+          <div className="form-grid">
+            <label className="field">Пауза между запросами, с<input type="number" min="0" max="10" step="0.1" value={draft.request_delay_seconds} onChange={(e) => set("request_delay_seconds", Number(e.target.value))} /></label>
+            <label className="field">Страниц выдачи <span>40 карточек на страницу</span><input type="number" min="1" max="100" value={draft.max_pages} onChange={(e) => set("max_pages", Number(e.target.value))} /></label>
+            <label className="field">Предел переходов<input type="number" min="1" max="500" value={draft.max_navigations} onChange={(e) => set("max_navigations", Number(e.target.value))} /></label>
+            <label className="field">Параллельных запросов к модели<input type="number" min="1" max="8" value={draft.ai.workers} onChange={(e) => setDraft((current) => ({ ...current, ai: { ...current.ai, workers: Number(e.target.value) } }))} /></label>
+          </div>
           <div className="form-section-label">ПОДКЛЮЧЕНИЕ МОДЕЛИ</div>
           <label className="field">Ключ API {hasKey && <span className="key-status"><Check size={13} /> ключ сохранён</span>}<input type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)} placeholder={hasKey ? "Оставьте пустым, чтобы сохранить текущий" : "Вставьте ключ"} /></label>
           <p className="privacy-note"><LockKeyhole size={14} /> Ключ хранится локально и не отображается после сохранения.</p>
