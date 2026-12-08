@@ -708,17 +708,81 @@ pub struct ListingRow {
     pub favorite: bool,
 }
 
-/// Reads run items for the UI. `favorites` ignores `run_id` and returns the
-/// latest item of every favorite listing.
+/// Ordering options for the listing feed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ListingSort {
+    #[default]
+    Newest,
+    Score,
+    PriceAsc,
+    PriceDesc,
+    Recent,
+}
+
+impl ListingSort {
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "newest" => Self::Newest,
+            "score" => Self::Score,
+            "price" => Self::PriceAsc,
+            "price_desc" => Self::PriceDesc,
+            "recent" => Self::Recent,
+            _ => return None,
+        })
+    }
+
+    fn order_by(self) -> &'static str {
+        match self {
+            Self::Newest => "i.listing_id DESC",
+            Self::Score => {
+                "(i.result IS NULL) ASC, json_extract(i.result, '$.score') DESC, i.listing_id DESC"
+            }
+            Self::PriceAsc => {
+                "(json_extract(i.snapshot, '$.price_kzt') IS NULL) ASC, json_extract(i.snapshot, '$.price_kzt') ASC, i.listing_id DESC"
+            }
+            Self::PriceDesc => {
+                "(json_extract(i.snapshot, '$.price_kzt') IS NULL) ASC, json_extract(i.snapshot, '$.price_kzt') DESC, i.listing_id DESC"
+            }
+            Self::Recent => {
+                "(json_extract(i.snapshot, '$.published_at') IS NULL) ASC, json_extract(i.snapshot, '$.published_at') DESC, i.listing_id DESC"
+            }
+        }
+    }
+}
+
+/// One page request for the listing feed.
+#[derive(Debug, Clone)]
+pub struct ListingQuery {
+    pub run_id: Option<i64>,
+    pub favorites: bool,
+    pub included_only: bool,
+    pub limit: i64,
+    pub offset: i64,
+    pub sort: ListingSort,
+}
+
+impl Default for ListingQuery {
+    fn default() -> Self {
+        Self {
+            run_id: None,
+            favorites: false,
+            included_only: false,
+            limit: 200,
+            offset: 0,
+            sort: ListingSort::default(),
+        }
+    }
+}
+
+/// Reads a page of run items for the UI. `favorites` ignores `run_id` and
+/// returns the latest item of every favorite listing.
 pub fn listing_rows(
     connection: &Connection,
-    run_id: Option<i64>,
-    favorites: bool,
-    included_only: bool,
+    query: &ListingQuery,
 ) -> StorageResult<Vec<ListingRow>> {
-    let mut result = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    if favorites {
+    let limit = query.limit.clamp(1, 500);
+    let offset = query.offset.max(0);
+    if query.favorites {
         let mut statement = connection.prepare(
             "SELECT i.listing_id, i.run_id, i.snapshot, i.result, i.reason, i.included, l.favorite, l.olx_id
              FROM listings l JOIN run_items i ON l.id=i.listing_id
@@ -727,6 +791,8 @@ pub fn listing_rows(
              ) ORDER BY i.run_id DESC, i.listing_id DESC",
         )?;
         let mut rows = statement.query([])?;
+        let mut result = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         while let Some(row) = rows.next()? {
             let identity: String = row.get::<_, Option<String>>(7)?.unwrap_or_else(|| {
                 row.get::<_, i64>(0)
@@ -738,9 +804,13 @@ pub fn listing_rows(
             }
             result.push(listing_row_from(row)?);
         }
-        return Ok(result);
+        return Ok(result
+            .into_iter()
+            .skip(offset as usize)
+            .take(limit as usize)
+            .collect());
     }
-    let run_id = match run_id {
+    let run_id = match query.run_id {
         Some(id) => id,
         None => connection
             .query_row("SELECT max(id) FROM runs", [], |row| {
@@ -748,12 +818,15 @@ pub fn listing_rows(
             })?
             .unwrap_or(0),
     };
-    let mut statement = connection.prepare(
+    let sql = format!(
         "SELECT i.listing_id, i.run_id, i.snapshot, i.result, i.reason, i.included, l.favorite, l.olx_id
          FROM run_items i JOIN listings l ON l.id=i.listing_id
-         WHERE i.run_id=? AND (?=0 OR i.included=1) ORDER BY i.listing_id DESC",
-    )?;
-    let mut rows = statement.query(params![run_id, included_only])?;
+         WHERE i.run_id=? AND (?=0 OR i.included=1) ORDER BY {} LIMIT ? OFFSET ?",
+        query.sort.order_by()
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let mut rows = statement.query(params![run_id, query.included_only, limit, offset])?;
+    let mut result = Vec::new();
     while let Some(row) = rows.next()? {
         result.push(listing_row_from(row)?);
     }
@@ -1044,5 +1117,68 @@ mod tests {
             )
             .unwrap();
         assert_eq!(outcome, "ambiguous");
+    }
+
+    #[test]
+    fn lists_items_with_pagination_and_sorting() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let mut connection = connect(&path).unwrap();
+        let config =
+            Config::from_toml("query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n")
+                .unwrap();
+        let run_id = start_run(&mut connection, &config).unwrap();
+        for index in 1..=3 {
+            let item = Listing {
+                price_kzt: Some(index * 100),
+                ..listing(index)
+            };
+            let result = format!(
+                r#"{{"score": {index}, "summary": "ok", "pros": [], "risks": [], "verdict": "inspect"}}"#
+            );
+            save_item(
+                &mut connection,
+                run_id,
+                &item,
+                None,
+                None,
+                Some(&result),
+                index == 3,
+            )
+            .unwrap();
+        }
+        let newest = listing_rows(
+            &connection,
+            &ListingQuery {
+                run_id: Some(run_id),
+                limit: 2,
+                sort: ListingSort::Newest,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(newest.len(), 2);
+        assert_eq!(newest[0].listing["price_kzt"], 300);
+        let by_score = listing_rows(
+            &connection,
+            &ListingQuery {
+                run_id: Some(run_id),
+                sort: ListingSort::Score,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(by_score[0].analysis.as_ref().unwrap()["score"], 3);
+        let included = listing_rows(
+            &connection,
+            &ListingQuery {
+                run_id: Some(run_id),
+                included_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(included.len(), 1);
+        assert_eq!(included[0].listing["price_kzt"], 300);
     }
 }

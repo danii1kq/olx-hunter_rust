@@ -35,6 +35,8 @@ function App() {
   const [search, setSearch] = useState("")
   const [priceMin, setPriceMin] = useState("")
   const [priceMax, setPriceMax] = useState("")
+  const [pageLimit, setPageLimit] = useState(60)
+  const [refreshTick, setRefreshTick] = useState(0)
   const [selected, setSelected] = useState<Listing | null>(null)
   const [selectedRun, setSelectedRun] = useState<number | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -64,9 +66,9 @@ function App() {
   const viewingActiveRun = running && (selectedRun === null
     ? job.run_id === null || job.run_id === latestRun?.id
     : selectedRun === job.run_id)
-  const listPath = page === "favorites" ? "/api/listings?favorites=true"
-    : page === "history" || viewingActiveRun || !viewingRun ? null
-      : `/api/listings?run_id=${viewingRun.id}${selectedRun === null ? "&included=true" : ""}`
+  const listPath = page === "favorites" ? `/api/listings?favorites=true&limit=${pageLimit}`
+    : page === "history" || !viewingRun ? null
+      : `/api/listings?run_id=${viewingRun.id}${selectedRun === null ? "&included=true" : ""}&limit=${pageLimit}`
   const items = results?.path === listPath ? results.items : []
   const historyPhase = running ? "active" : job.phase
 
@@ -79,6 +81,7 @@ function App() {
         const current = await request<Job>("/api/scans/current", "", { signal: controller.signal })
         if (!controller.signal.aborted) {
           setJob(current)
+          setRefreshTick((value) => value + 1)
           if (activePhases.has(current.phase)) timer = window.setTimeout(check, 2000)
         }
       } catch {
@@ -111,7 +114,7 @@ function App() {
       .then((value) => { if (!controller.signal.aborted) setResults({ path: listPath, items: value }) })
       .catch(() => { if (!controller.signal.aborted) setError("Не удалось загрузить объявления.") })
     return () => controller.abort()
-  }, [token, listPath, historyPhase])
+  }, [token, listPath, historyPhase, refreshTick])
 
   async function saveSettings(config: Config, key: string) {
     if (!boot) return
@@ -229,12 +232,12 @@ function App() {
             <div className="overview-stat"><span>СТОИТ ПРОВЕРИТЬ</span><strong>{viewingRun?.included ?? 0}</strong></div>
             <div className="overview-action"><Button variant="ghost" size="small" onClick={() => setSettingsOpen(true)}>Настройки <ArrowRight size={15} /></Button></div>
           </div>}
-          {page === "listings" && viewingActiveRun && <div className="job-line job-running" role="status">
+          {page === "listings" && viewingActiveRun && <div className="job-line job-running" role="status" aria-live="polite">
             <LoaderCircle size={15} className="spin" />
             <span>{phaseLabel(job.phase)}</span>
             {viewingRun && <span className="job-count">В очереди {viewingRun.pending}</span>}
           </div>}
-          {page === "listings" && viewingRun && !viewingActiveRun && <div className="job-line" role="status">
+          {page === "listings" && viewingRun && !viewingActiveRun && <div className="job-line" role="status" aria-live="polite">
             {viewingRun.status === "completed" ? <CheckCircle2 size={15} /> : <CircleAlert size={15} />}
             <span>{phaseLabel(viewingRun.status)}</span>
             {viewingRun.pending > 0 && <span className="job-count">В очереди {viewingRun.pending}</span>}
@@ -257,7 +260,7 @@ function App() {
           {page === "listings" && selectedRun === null && viewingRun && !viewingActiveRun &&
             <Button variant="outline" size="small" onClick={() => { setSelectedRun(viewingRun.id); setFilter("all") }}>Все сохранённые</Button>}
           </div>
-          <div className="toolbar">{(page === "favorites" || selectedRun !== null) && <div className="filter-tabs" aria-label="Фильтр объявлений">{([ ["all", "Все"], ["interesting", "Подходят"], ["clarify", "Уточнить"] ] as const).map(([value, label]) => <button key={value} className={filter === value ? "filter-active" : ""} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}</div>}<div className="toolbar-right"><label className="search-field price-field"><span className="sr-only">Цена от</span><input inputMode="numeric" value={priceMin} onChange={(e) => setPriceMin(e.target.value.replace(/\D/g, ""))} placeholder="Цена от" /></label><label className="search-field price-field"><span className="sr-only">Цена до</span><input inputMode="numeric" value={priceMax} onChange={(e) => setPriceMax(e.target.value.replace(/\D/g, ""))} placeholder="до" /></label><label className="search-field"><Search size={16} /><span className="sr-only">Поиск по результатам</span><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Найти в результатах" /></label><label className="sort-field"><ArrowDownUp size={15} /><span className="sr-only">Сортировка</span><select value={sort} onChange={(e) => setSort(e.target.value)}><option value="score">По оценке</option><option value="price">По цене</option><option value="recent">Сначала новые</option></select><ChevronDown size={14} /></label><div className="view-toggle" aria-label="Вид результатов"><button aria-label="Карточки" aria-pressed={view === "cards"} className={view === "cards" ? "view-active" : ""} onClick={() => setView("cards")}><Grid2X2 size={16} /></button><button aria-label="Таблица" aria-pressed={view === "table"} className={view === "table" ? "view-active" : ""} onClick={() => setView("table")}><List size={17} /></button></div></div></div>
+          <div className="toolbar">{(page === "favorites" || selectedRun !== null) && <div className="filter-tabs" aria-label="Фильтр объявлений">{([ ["all", "Все"], ["interesting", "Подходят"], ["clarify", "Уточнить"] ] as const).map(([value, label]) => <button key={value} className={filter === value ? "filter-active" : ""} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}</div>}<div className="toolbar-right"><label className="search-field price-field"><span className="sr-only">Цена от</span><input inputMode="numeric" value={priceMin} onChange={(e) => setPriceMin(e.target.value.replace(/\D/g, ""))} placeholder="Цена от" /></label><label className="search-field price-field"><span className="sr-only">Цена до</span><input inputMode="numeric" value={priceMax} onChange={(e) => setPriceMax(e.target.value.replace(/\D/g, ""))} placeholder="до" /></label><label className="search-field"><Search size={16} /><span className="sr-only">Поиск по результатам</span><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Найти в результатах" /></label><label className="sort-field"><ArrowDownUp size={15} /><span className="sr-only">Сортировка</span><select value={sort} onChange={(e) => setSort(e.target.value)}><option value="score">По оценке</option><option value="price">По цене</option><option value="recent">Сначала новые</option></select><ChevronDown size={14} /></label><div className="view-toggle" aria-label="Вид результатов"><button aria-label="Карточки" aria-pressed={view === "cards"} className={view === "cards" ? "view-active" : ""} onClick={() => setView("cards")}><Grid2X2 size={16} /></button><button aria-label="Таблица" aria-pressed={view === "table"} className={view === "table" ? "view-active" : ""} onClick={() => setView("table")}><List size={17} /></button></div>{(search || priceMin || priceMax) && <button className="filter-reset" onClick={() => { setSearch(""); setPriceMin(""); setPriceMax("") }}>Сбросить</button>}</div></div>
           {visible.length ? view === "cards" ? <ListingCards items={visible} select={setSelected} toggle={toggleFavorite} />
             : <ListingTable items={visible} select={setSelected} toggle={toggleFavorite} />
             : <div className="empty-state">
@@ -267,8 +270,9 @@ function App() {
                   : !viewingRun ? "Начните с поиска"
                     : items.length ? "Объявления не прошли фильтры"
                       : viewingRun.saved ? "Подходящих оценок пока нет" : "В этом запуске объявлений нет"}</h3>
-              {viewingActiveRun && page === "listings" && <p>Подборка появится после завершения или паузы.</p>}
+              {viewingActiveRun && page === "listings" && <p>Результаты появляются по мере обработки.</p>}
             </div>}
+          {items.length >= pageLimit && visible.length > 0 && <div className="load-more"><Button variant="outline" onClick={() => setPageLimit((value) => value + 60)}>Показать ещё</Button></div>}
         </>}
         <div className="page-foot"><Sparkles size={14} /> Оценка помогает выбрать объявление для проверки. Решение остаётся за вами.</div>
       </div>

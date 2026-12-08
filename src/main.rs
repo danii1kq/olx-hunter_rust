@@ -232,9 +232,12 @@ async fn print_run(db: &std::path::Path, run_id: i64, only_top: bool) -> Result<
     let rows = service::db_call(db, move |connection| {
         Ok(storage::listing_rows(
             connection,
-            Some(run_id),
-            false,
-            only_top,
+            &storage::ListingQuery {
+                run_id: Some(run_id),
+                included_only: only_top,
+                limit: 500,
+                ..Default::default()
+            },
         )?)
     })
     .await?;

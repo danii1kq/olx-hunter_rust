@@ -80,6 +80,9 @@ h1 { font-size: clamp(27px, 3vw, 37px); letter-spacing: -1.55px; line-height: 1.
 .search-field, .sort-field { display: flex; gap: 8px; align-items: center; min-height: 40px; border: 1px solid #e8ece6; border-radius: 8px; background: #fff; color: #a1aca2; padding: 0 11px; }
 .search-field input { border: 0; outline: none; color: #3b4a40; width: 145px; font-size: 11px; }
 .price-field input { width: 74px; }
+.filter-reset { border: 0; background: none; color: #7a8f7d; font-size: 11px; font-weight: 650; padding: 6px 8px; }
+.filter-reset:hover { color: #315f43; text-decoration: underline; }
+.load-more { display: flex; justify-content: center; margin-top: 18px; }
 .search-field input::placeholder { color: #aab4ab; }
 .sort-field select { border: 0; outline: none; appearance: none; background: none; color: #6d7d72; font-size: 11px; cursor: pointer; }
 .view-toggle button { width: 34px; padding: 0; display: grid; place-items: center; }

@@ -180,6 +180,9 @@ struct ListingsQuery {
     favorites: bool,
     #[serde(default)]
     included: bool,
+    limit: Option<i64>,
+    offset: Option<i64>,
+    sort: Option<String>,
 }
 
 /// Builds the router with all API and static routes.
@@ -523,13 +526,20 @@ async fn listings(
     State(state): State<AppState>,
     Query(query): Query<ListingsQuery>,
 ) -> Result<Json<Vec<storage::ListingRow>>, ApiError> {
+    let request = storage::ListingQuery {
+        run_id: query.run_id,
+        favorites: query.favorites,
+        included_only: query.included,
+        limit: query.limit.unwrap_or(200).clamp(1, 500),
+        offset: query.offset.unwrap_or(0).max(0),
+        sort: query
+            .sort
+            .as_deref()
+            .and_then(storage::ListingSort::parse)
+            .unwrap_or_default(),
+    };
     let rows = service::db_call(&state.db_path, move |connection| {
-        Ok(storage::listing_rows(
-            connection,
-            query.run_id,
-            query.favorites,
-            query.included,
-        )?)
+        Ok(storage::listing_rows(connection, &request)?)
     })
     .await?;
     Ok(Json(rows))
