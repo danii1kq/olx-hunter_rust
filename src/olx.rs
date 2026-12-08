@@ -69,6 +69,7 @@ impl OlxCollector {
         let client = reqwest::Client::builder()
             .user_agent(BROWSER_USER_AGENT)
             .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("the default reqwest client configuration is valid");
         Self { client }

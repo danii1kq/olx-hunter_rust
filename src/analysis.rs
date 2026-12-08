@@ -239,9 +239,17 @@ pub fn payload_for(listing: &Listing, config: &Config) -> Value {
     }
 }
 
+/// Bump whenever the system prompt or the answer contract changes meaning,
+/// so cached scores from an older contract are not reused.
+pub const ANALYSIS_REVISION: u32 = 2;
+
 /// Stable SHA-256 over the canonical payload and model id.
 pub fn cache_key(payload: &Value, model: &str) -> String {
-    let canonical = json!({"revision": 1, "model": model, "payload": payload});
+    cache_key_with_revision(payload, model, ANALYSIS_REVISION)
+}
+
+fn cache_key_with_revision(payload: &Value, model: &str, revision: u32) -> String {
+    let canonical = json!({"revision": revision, "model": model, "payload": payload});
     let text = serde_json::to_string(&canonical).expect("payload is always serializable");
     hex::encode(Sha256::digest(text.as_bytes()))
 }
@@ -541,6 +549,15 @@ mod tests {
         assert_ne!(
             cache_key(&payload_for(&cheaper, &config), &config.ai.model),
             key
+        );
+    }
+
+    #[test]
+    fn cache_key_depends_on_contract_revision() {
+        let payload = json!({"listing": {"title": "ThinkPad"}});
+        assert_ne!(
+            cache_key_with_revision(&payload, "model", 1),
+            cache_key_with_revision(&payload, "model", 2)
         );
     }
 
