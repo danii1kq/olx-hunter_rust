@@ -299,6 +299,8 @@ async fn collect_with(
         });
         let responses = join_all(requests).await;
         navigations += responses.len();
+        let mut batch_has_offers = false;
+        let mut end_of_feed = false;
         for response in responses {
             if options.stop.is_cancelled() {
                 break 'outer;
@@ -309,9 +311,11 @@ async fn collect_with(
                 break 'outer;
             }
             if response.offers.is_empty() {
-                // The feed ended: do not jump over it to a speculative offset.
-                break 'outer;
+                // OLX can answer an offset with an empty page in the middle of
+                // the feed, so one empty page does not end the walk.
+                continue;
             }
+            batch_has_offers = true;
             let full_page = response.offers.len() >= PAGE_SIZE;
             for offer in response.offers {
                 if options.stop.is_cancelled() {
@@ -356,10 +360,14 @@ async fn collect_with(
                 }
             }
             if !full_page {
-                break 'outer;
+                end_of_feed = true;
+                break;
             }
         }
         offset += count * PAGE_SIZE;
+        if end_of_feed || !batch_has_offers {
+            break;
+        }
         if pages >= max_pages {
             result.limited = true;
             break;
@@ -613,14 +621,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_page_ends_the_feed_without_skipping_ahead() {
+    async fn empty_page_does_not_hide_later_pages() {
         let (count, result) = run_canned(
-            vec![page(0..40), Vec::new(), page(0..40)],
+            vec![page(0..40), Vec::new(), page(40..80)],
             10,
             HashSet::new(),
         )
         .await;
-        assert_eq!(count, 40);
+        assert_eq!(count, 80);
+        assert!(result.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn all_empty_pages_end_the_feed() {
+        let (count, result) = run_canned(vec![Vec::new(), Vec::new()], 10, HashSet::new()).await;
+        assert_eq!(count, 0);
         assert!(result.error.is_none());
     }
 
