@@ -38,6 +38,7 @@ export type Run = {
   collection_error: string | null
   analysis_error: string | null
   analysis_retry_at: string | null
+  stats?: { collection_seconds?: number; model_seconds?: number; processed?: number } | null
 }
 export type Job = { phase: string; run_id: number | null; run: Run | null; processed: number; error: string | null; watch?: boolean }
 export type Bootstrap = { token: string; setup_completed: boolean; has_key: boolean; config: Config | null }

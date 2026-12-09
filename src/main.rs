@@ -237,6 +237,24 @@ async fn print_run(db: &std::path::Path, run_id: i64, only_top: bool) -> Result<
         "Запуск {run_id} ({}). Сохранено: {}, оценено: {}, в подборке: {}, в очереди: {}.",
         run.status, run.saved, run.analyzed, run.included, run.pending
     );
+    let stats_line = run
+        .stats
+        .as_ref()
+        .map(|stats| {
+            let collection = stats
+                .get("collection_seconds")
+                .and_then(|value| value.as_f64())
+                .unwrap_or_default();
+            let model = stats
+                .get("model_seconds")
+                .and_then(|value| value.as_f64())
+                .unwrap_or_default();
+            format!("Время: сбор {collection:.1} с, модель {model:.1} с.")
+        })
+        .unwrap_or_default();
+    if !stats_line.is_empty() {
+        println!("{stats_line}");
+    }
     let rows = service::db_call(db, move |connection| {
         Ok(storage::listing_rows(
             connection,
@@ -244,6 +262,11 @@ async fn print_run(db: &std::path::Path, run_id: i64, only_top: bool) -> Result<
                 run_id: Some(run_id),
                 included_only: only_top,
                 limit: 500,
+                sort: if only_top {
+                    storage::ListingSort::Score
+                } else {
+                    storage::ListingSort::Newest
+                },
                 ..Default::default()
             },
         )?)

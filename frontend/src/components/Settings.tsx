@@ -24,6 +24,15 @@ export function Settings({ open, required, config, hasKey, onClose, onSave }: Pr
       setError("Укажите запрос, город, бюджет и ключ модели.")
       return
     }
+    if (
+      draft.max_pages < 1 || draft.max_pages > 100 ||
+      draft.max_navigations < 1 || draft.max_navigations > 500 ||
+      draft.request_delay_seconds < 0 || draft.request_delay_seconds > 10 ||
+      draft.ai.workers < 1 || draft.ai.workers > 8
+    ) {
+      setError("Проверьте скорость и объём: страницы 1-100, переходы 1-500, пауза 0-10 с, воркеры 1-8.")
+      return
+    }
     setSaving(true)
     try {
       await onSave({ ...draft, desired: desired.split("\n").map((s) => s.trim()).filter(Boolean), red_flags: flags.split("\n").map((s) => s.trim()).filter(Boolean) }, key.trim())

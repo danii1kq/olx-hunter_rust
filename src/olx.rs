@@ -243,16 +243,7 @@ async fn fetch_page(
                         error: Some(format!("OLX вернул HTTP {status}.")),
                     };
                 }
-                return match response.json::<OffersPage>().await {
-                    Ok(page) => PageOutcome {
-                        offers: page.data,
-                        error: None,
-                    },
-                    Err(_) => PageOutcome {
-                        offers: Vec::new(),
-                        error: Some("OLX вернул неожиданный ответ.".into()),
-                    },
-                };
+                return read_offers_page(response).await;
             }
             Err(error) => {
                 if error.is_timeout() || error.is_connect() {
@@ -269,6 +260,43 @@ async fn fetch_page(
     PageOutcome {
         offers: Vec::new(),
         error: last_error,
+    }
+}
+
+/// Upper bound for one OLX page body; a normal page is far below this.
+const MAX_PAGE_BYTES: usize = 16 * 1024 * 1024;
+
+async fn read_offers_page(mut response: reqwest::Response) -> PageOutcome {
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len() + chunk.len() > MAX_PAGE_BYTES {
+                    return PageOutcome {
+                        offers: Vec::new(),
+                        error: Some("OLX вернул слишком большой ответ.".into()),
+                    };
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => {
+                return PageOutcome {
+                    offers: Vec::new(),
+                    error: Some("OLX вернул неожиданный ответ.".into()),
+                };
+            }
+        }
+    }
+    match serde_json::from_slice::<OffersPage>(&bytes) {
+        Ok(page) => PageOutcome {
+            offers: page.data,
+            error: None,
+        },
+        Err(_) => PageOutcome {
+            offers: Vec::new(),
+            error: Some("OLX вернул неожиданный ответ.".into()),
+        },
     }
 }
 
