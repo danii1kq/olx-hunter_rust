@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { ArrowDownUp, ArrowRight, Bookmark, CheckCircle2, ChevronDown, CircleAlert, Clock3, Download, Grid2X2, LayoutDashboard, List, LoaderCircle, Moon, Plus, Radar, Search, Settings2, SlidersHorizontal, Sparkles, Square, Sun } from "lucide-react"
 import { Button } from "./components/ui/button"
+import { initTelegram, telegramInitData, telegramMainButton } from "./telegram"
 import { ListingCards, ListingDetail, ListingSkeletons, ListingTable, HistorySkeleton } from "./components/Listings"
 import { Settings } from "./components/Settings"
-import type { Bootstrap, Config, Job, Listing, Run } from "./types"
+import type { Bootstrap, Config, Job, Listing, Run, TelegramAuth } from "./types"
 
 type Page = "listings" | "favorites" | "history"
 type Filter = "all" | "interesting" | "clarify"
@@ -11,7 +12,7 @@ const activePhases = new Set(["starting", "searching", "analyzing", "watching"])
 const idleJob: Job = { phase: "idle", run_id: null, run: null, processed: 0, error: null, watch: false }
 
 async function request<T>(path: string, token: string, options: RequestInit = {}): Promise<T> {
-  const response = await fetch(path, { ...options, headers: { ...(options.body ? { "Content-Type": "application/json" } : {}), ...(options.method && options.method !== "GET" ? { "X-Local-Token": token } : {}), ...options.headers } })
+  const response = await fetch(path, { ...options, headers: { ...(options.body ? { "Content-Type": "application/json" } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(options.method && options.method !== "GET" ? { "X-Local-Token": token } : {}), ...options.headers } })
   if (!response.ok) {
     const data = await response.json().catch(() => ({}))
     throw new Error(typeof data.detail === "string" ? data.detail : "Не удалось выполнить запрос")
@@ -25,6 +26,9 @@ function phaseLabel(phase: string) {
 
 function App() {
   const [boot, setBoot] = useState<Bootstrap | null>(null)
+  const [authToken, setAuthToken] = useState<string | null>(null)
+  const [tgUser, setTgUser] = useState<{ user_id: number; access: boolean } | null>(null)
+  const startScanRef = useRef<(() => Promise<void>) | null>(null)
   const [results, setResults] = useState<{ path: string; items: Listing[] } | null>(null)
   const [runs, setRuns] = useState<Run[]>([])
   const [job, setJob] = useState<Job>(idleJob)
@@ -55,10 +59,35 @@ function App() {
   }, [theme])
 
   useEffect(() => {
-    request<Bootstrap>("/api/bootstrap", "").then((value) => { setBoot(value); setSettingsOpen(!value.setup_completed) }).catch(() => setError("Не удалось подключиться к локальному сервису."))
+    let cancelled = false
+    async function load() {
+      initTelegram()
+      try {
+        let bearer = ""
+        const initData = telegramInitData()
+        if (initData) {
+          const auth = await request<TelegramAuth>("/api/telegram/auth", "", {
+            method: "POST",
+            body: JSON.stringify({ init_data: initData }),
+          })
+          if (cancelled) return
+          setAuthToken(auth.token)
+          setTgUser({ user_id: auth.user_id, access: auth.access })
+          bearer = auth.token
+        }
+        const value = await request<Bootstrap>("/api/bootstrap", bearer)
+        if (cancelled) return
+        setBoot(value)
+        setSettingsOpen(!value.setup_completed)
+      } catch {
+        if (!cancelled) setError("Не удалось подключиться к локальному сервису.")
+      }
+    }
+    void load()
+    return () => { cancelled = true }
   }, [])
 
-  const token = boot?.token
+  const token = tgUser && !tgUser.access ? undefined : (authToken ?? boot?.token)
   const running = activePhases.has(job.phase)
   const watching = !!job.watch
   const latestRun = (job.run?.id ?? 0) >= (runs[0]?.id ?? 0) ? job.run : runs[0]
@@ -124,7 +153,7 @@ function App() {
 
   async function saveSettings(config: Config, key: string) {
     if (!boot) return
-    await request("/api/settings", boot.token, { method: "PUT", body: JSON.stringify({ config, api_key: key || null }) })
+    await request("/api/settings", (token ?? ""), { method: "PUT", body: JSON.stringify({ config, api_key: key || null }) })
     setBoot({ ...boot, config, has_key: true, setup_completed: true })
     setSettingsOpen(false)
   }
@@ -135,7 +164,7 @@ function App() {
     setSelectedRun(null)
     setFilter("all")
     try {
-      await request("/api/scans", boot.token, { method: "POST", body: "{}" })
+      await request("/api/scans", (token ?? ""), { method: "POST", body: "{}" })
       setJob({ ...idleJob, phase: "starting" })
       setPage("listings")
     } catch (err) { setError(err instanceof Error ? err.message : "Не удалось запустить поиск") }
@@ -147,7 +176,7 @@ function App() {
     setSelectedRun(null)
     setFilter("all")
     try {
-      await request("/api/watch", boot.token, { method: "POST", body: "{}" })
+      await request("/api/watch", (token ?? ""), { method: "POST", body: "{}" })
       setJob({ ...idleJob, phase: "starting", watch: true })
       setPage("listings")
     } catch (err) { setError(err instanceof Error ? err.message : "Не удалось запустить фоновый поиск") }
@@ -156,7 +185,7 @@ function App() {
   async function stopWatch() {
     if (!boot) return
     try {
-      await request("/api/watch/stop", boot.token, { method: "POST" })
+      await request("/api/watch/stop", (token ?? ""), { method: "POST" })
     } catch (err) { setError(err instanceof Error ? err.message : "Не удалось остановить фоновый поиск") }
   }
 
@@ -164,7 +193,7 @@ function App() {
     if (!boot) return
     setError("")
     try {
-      await request(`/api/runs/${run.id}/resume-analysis`, boot.token, {
+      await request(`/api/runs/${run.id}/resume-analysis`, (token ?? ""), {
         method: "POST", body: JSON.stringify({ retry_failed: retryFailed }),
       })
       setJob({ ...idleJob, phase: "analyzing", run_id: run.id, run })
@@ -176,7 +205,7 @@ function App() {
   async function toggleFavorite(item: Listing) {
     if (!boot) return
     try {
-      const saved = await request<{ ids: number[]; favorite: boolean }>(`/api/listings/${item.id}/favorite`, boot.token, {
+      const saved = await request<{ ids: number[]; favorite: boolean }>(`/api/listings/${item.id}/favorite`, (token ?? ""), {
         method: "PUT", body: JSON.stringify({ favorite: !item.favorite }),
       })
       const ids = new Set(saved.ids)
@@ -186,6 +215,29 @@ function App() {
       setSelected((current) => current && ids.has(current.id) ? { ...current, favorite: saved.favorite } : current)
     } catch { setError("Не удалось обновить избранное.") }
   }
+
+  useEffect(() => { startScanRef.current = startScan })
+
+  useEffect(() => {
+    if (!boot?.setup_completed) return
+    const button = telegramMainButton()
+    if (!button) return
+    const handler = () => { void startScanRef.current?.() }
+    button.onClick?.(handler)
+    return () => { button.offClick?.(handler) }
+  }, [boot?.setup_completed])
+
+  useEffect(() => {
+    const button = telegramMainButton()
+    if (!button) return
+    if (page === "listings" && boot?.setup_completed) {
+      button.setText?.(running ? "Идёт поиск" : "Найти объявления")
+      if (running) button.hide?.()
+      else button.show?.()
+    } else {
+      button.hide?.()
+    }
+  }, [page, running, boot?.setup_completed])
 
   const visible = useMemo(() => {
     const minimum = priceMin ? Number(priceMin) : null
@@ -205,6 +257,10 @@ function App() {
   const profile = viewingRun?.profile ?? boot?.config
   const canContinue = !running && !!viewingRun?.pending
   const settingsRequired = !!boot && !boot.setup_completed
+
+  if (tgUser && !tgUser.access) {
+    return <div className="app-shell"><main className="main-content access-denied"><div className="empty-state"><h3>Доступ пока не выдан</h3><p>Ваш Telegram ID: {tgUser.user_id}. Отправьте его владельцу приложения.</p></div></main></div>
+  }
 
   return <div className="app-shell">
     <aside className="sidebar">
@@ -286,6 +342,11 @@ function App() {
     </main>
     {boot && settingsOpen && <Settings key={`${boot.setup_completed}-${settingsOpen}`} open={settingsOpen} required={settingsRequired} config={boot.config} hasKey={boot.has_key} onClose={() => setSettingsOpen(false)} onSave={saveSettings} />}
     <ListingDetail item={selected} close={() => setSelected(null)} toggle={toggleFavorite} />
+    <nav className="mobile-nav" aria-label="Основная навигация">
+      <button className={page === "listings" ? "mobile-nav-active" : ""} onClick={() => { setPage("listings"); setSelectedRun(null); setFilter("all") }}><LayoutDashboard size={20} /><span>Находки</span></button>
+      <button className={page === "favorites" ? "mobile-nav-active" : ""} onClick={() => { setPage("favorites"); setSelectedRun(null); setFilter("all") }}><Bookmark size={20} /><span>Избранное</span></button>
+      <button className={page === "history" ? "mobile-nav-active" : ""} onClick={() => setPage("history")}><Clock3 size={20} /><span>История</span></button>
+    </nav>
   </div>
 }
 

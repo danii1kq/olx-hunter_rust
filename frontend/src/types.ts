@@ -41,7 +41,8 @@ export type Run = {
   stats?: { collection_seconds?: number; model_seconds?: number; processed?: number } | null
 }
 export type Job = { phase: string; run_id: number | null; run: Run | null; processed: number; error: string | null; watch?: boolean }
-export type Bootstrap = { token: string; setup_completed: boolean; has_key: boolean; config: Config | null }
+export type Bootstrap = { token: string; mode?: string; setup_completed: boolean; has_key: boolean; config: Config | null }
+export type TelegramAuth = { token: string; user_id: number; access: boolean; is_admin: boolean }
 
 export const defaultConfig: Config = {
   query: "", city: "", max_price_kzt: 200000, max_age_hours: 72, min_score: 8,
