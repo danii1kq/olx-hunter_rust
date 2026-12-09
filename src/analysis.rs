@@ -367,12 +367,15 @@ fn model_candidates(primary: &str, fallback: Option<&str>) -> Vec<String> {
 }
 
 fn fallback_eligible(error: &AnalysisError) -> bool {
+    // 403 also covers region/model availability errors from the gateway;
+    // a genuine bad key answers 401 and must not burn a second call.
     matches!(
         error,
         AnalysisError::Unavailable
             | AnalysisError::Provider { .. }
             | AnalysisError::RateLimited { .. }
             | AnalysisError::InvalidResponse(_)
+            | AnalysisError::AuthRejected { status: 403 }
     )
 }
 
