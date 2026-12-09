@@ -388,13 +388,19 @@ fn request_body(payload: &Value, model: &str) -> Result<Value, AnalysisError> {
         .map_err(|error| AnalysisError::InvalidResponse(error.to_string()))?
         .replace("</listing_data>", "<\\/listing_data>")
         .replace("<listing_data>", "<\\u006cisting_data>");
+    // Muse Ember rejects reasoning_effort "none"; it wants at least "minimal".
+    let effort = if model.trim().starts_with("muse-ember") {
+        "minimal"
+    } else {
+        "none"
+    };
     Ok(json!({
         "model": model,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": format!("<listing_data>{data}</listing_data>")},
         ],
-        "reasoning_effort": "none",
+        "reasoning_effort": effort,
         "max_tokens": 1200,
     }))
 }
@@ -710,6 +716,11 @@ mod tests {
         assert!(user.starts_with("<listing_data>"));
         assert!(user.ends_with("</listing_data>"));
         assert!(!user.contains("LLM_API_KEY"));
+        // Muse Ember rejects "none"; other models keep the cheap setting.
+        let muse = request_body(&json!({}), "muse-ember-1.1-free").unwrap();
+        assert_eq!(muse["reasoning_effort"], "minimal");
+        let hy4 = request_body(&json!({}), "hy4-flash").unwrap();
+        assert_eq!(hy4["reasoning_effort"], "none");
     }
 
     #[test]
