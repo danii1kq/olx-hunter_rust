@@ -241,7 +241,7 @@ pub fn payload_for(listing: &Listing, config: &Config) -> Value {
 
 /// Bump whenever the system prompt or the answer contract changes meaning,
 /// so cached scores from an older contract are not reused.
-pub const ANALYSIS_REVISION: u32 = 2;
+pub const ANALYSIS_REVISION: u32 = 3;
 
 /// Stable SHA-256 over the canonical payload and model id.
 pub fn cache_key(payload: &Value, model: &str) -> String {
@@ -271,11 +271,12 @@ pub enum AnalysisError {
     InvalidResponse(String),
 }
 
-pub type AnalyseFuture = Pin<Box<dyn Future<Output = Result<Analysis, AnalysisError>> + Send>>;
+pub type AnalyseFuture =
+    Pin<Box<dyn Future<Output = Result<(Analysis, String), AnalysisError>> + Send>>;
 
 /// Anything that can score a payload with a model.
 pub trait Analyser: Send + Sync {
-    fn analyse(&self, payload: Value, model: String) -> AnalyseFuture;
+    fn analyse(&self, payload: Value, model: String, fallback: Option<String>) -> AnalyseFuture;
 }
 
 /// Reads the API key from the runtime override or the environment.
@@ -333,10 +334,46 @@ impl Default for HttpAnalyser {
 }
 
 impl Analyser for HttpAnalyser {
-    fn analyse(&self, payload: Value, model: String) -> AnalyseFuture {
+    fn analyse(&self, payload: Value, model: String, fallback: Option<String>) -> AnalyseFuture {
         let client = self.client.clone();
-        Box::pin(async move { ask_model(&client, &payload, &model).await })
+        Box::pin(async move {
+            let mut last_error: Option<AnalysisError> = None;
+            for candidate in model_candidates(&model, fallback.as_deref()) {
+                match ask_model(&client, &payload, &candidate).await {
+                    Ok(analysis) => return Ok((analysis, candidate)),
+                    Err(error) => {
+                        let retryable = fallback_eligible(&error);
+                        last_error = Some(error);
+                        if !retryable {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(last_error.unwrap_or(AnalysisError::Unavailable))
+        })
     }
+}
+
+/// Ordered unique model ids to try: primary first, then the fallback.
+fn model_candidates(primary: &str, fallback: Option<&str>) -> Vec<String> {
+    let mut candidates = vec![primary.trim().to_string()];
+    if let Some(fallback) = fallback.map(str::trim).filter(|name| !name.is_empty())
+        && fallback != primary.trim()
+    {
+        candidates.push(fallback.to_string());
+    }
+    candidates
+}
+
+fn fallback_eligible(error: &AnalysisError) -> bool {
+    matches!(
+        error,
+        AnalysisError::Unavailable
+            | AnalysisError::Provider { .. }
+            | AnalysisError::RateLimited { .. }
+            | AnalysisError::InvalidResponse(_)
+    )
 }
 
 /// Upper bound for the raw provider response body.
@@ -612,6 +649,39 @@ mod tests {
         })
         .to_string();
         assert!(parse_chat_response(&unknown, &payload).is_err());
+    }
+
+    #[test]
+    fn model_candidates_put_the_primary_first_and_deduplicate() {
+        assert_eq!(
+            model_candidates("muse-ember-1.1-free", Some("hy4-flash")),
+            ["muse-ember-1.1-free", "hy4-flash"]
+        );
+        assert_eq!(
+            model_candidates("muse-ember-1.1-free", Some("muse-ember-1.1-free")),
+            ["muse-ember-1.1-free"]
+        );
+        assert_eq!(
+            model_candidates("muse-ember-1.1-free", None),
+            ["muse-ember-1.1-free"]
+        );
+        assert_eq!(
+            model_candidates("muse-ember-1.1-free", Some("  ")),
+            ["muse-ember-1.1-free"]
+        );
+    }
+
+    #[test]
+    fn fallback_is_not_used_for_auth_or_missing_key() {
+        assert!(!fallback_eligible(&AnalysisError::AuthRejected {
+            status: 401
+        }));
+        assert!(!fallback_eligible(&AnalysisError::MissingKey));
+        assert!(fallback_eligible(&AnalysisError::Unavailable));
+        assert!(fallback_eligible(&AnalysisError::Provider { status: 503 }));
+        assert!(fallback_eligible(&AnalysisError::InvalidResponse(
+            "x".into()
+        )));
     }
 
     #[test]

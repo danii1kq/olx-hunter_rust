@@ -703,6 +703,27 @@ async fn process_one(
             )?;
             return Ok(Prepared::Cached);
         }
+        if let Some(fallback) = config_for_db
+            .ai
+            .fallback_model
+            .as_deref()
+            .filter(|name| *name != config_for_db.ai.model)
+        {
+            let fallback_key = cache_key(&payload, fallback);
+            if let Some(result) = storage::cached_analysis(connection, &fallback_key)? {
+                let included = result_included(&result, &config_for_db).unwrap_or(false);
+                storage::set_item(
+                    connection,
+                    run_id,
+                    listing_id,
+                    None,
+                    Some(&result),
+                    included,
+                    false,
+                )?;
+                return Ok(Prepared::Cached);
+            }
+        }
         let (total, legacy) = storage::attempt_counts(connection, &key)?;
         if total >= 2 && total != legacy {
             storage::set_item(
@@ -788,15 +809,26 @@ async fn process_one(
     };
 
     let started = Instant::now();
-    let response = analyser.analyse(payload, model).await;
+    let payload_for_key = payload.clone();
+    let fallback_model = config.ai.fallback_model.clone();
+    let response = analyser
+        .analyse(payload, model.clone(), fallback_model)
+        .await;
     model_seconds.fetch_add(started.elapsed().as_millis() as u64, Ordering::SeqCst);
 
+    let mut store_key = key.clone();
     let (outcome, mut reason, result): (&str, Option<&str>, Option<String>) = match &response {
-        Ok(analysis) => (
-            "success",
-            None,
-            Some(serde_json::to_string(analysis).expect("analysis is serializable")),
-        ),
+        Ok((analysis, used_model)) => {
+            store_key = cache_key(&payload_for_key, used_model);
+            if used_model != &model {
+                eprintln!("Fallback model used: primary={model} answered={used_model}");
+            }
+            (
+                "success",
+                None,
+                Some(serde_json::to_string(analysis).expect("analysis is serializable")),
+            )
+        }
         Err(AnalysisError::AuthRejected { .. }) | Err(AnalysisError::MissingKey) => {
             pause.pause(
                 "Модель отклонила ключ или доступ. Проверьте настройки.",
@@ -842,7 +874,7 @@ async fn process_one(
             connection,
             attempt,
             outcome,
-            &key,
+            &store_key,
             result.as_deref(),
             run_id,
             listing_id,
@@ -1133,20 +1165,28 @@ mod tests {
     }
 
     impl Analyser for MockAnalyser {
-        fn analyse(&self, _payload: Value, _model: String) -> AnalyseFuture {
+        fn analyse(
+            &self,
+            _payload: Value,
+            model: String,
+            _fallback: Option<String>,
+        ) -> AnalyseFuture {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let fail = self.fail_always.load(Ordering::SeqCst);
             Box::pin(async move {
                 if fail {
                     Err(AnalysisError::InvalidResponse("synthetic failure".into()))
                 } else {
-                    Ok(Analysis {
-                        score: 8,
-                        summary: "Проверить".into(),
-                        pros: vec![],
-                        risks: vec![],
-                        verdict: Verdict::Inspect,
-                    })
+                    Ok((
+                        Analysis {
+                            score: 8,
+                            summary: "Проверить".into(),
+                            pros: vec![],
+                            risks: vec![],
+                            verdict: Verdict::Inspect,
+                        },
+                        model,
+                    ))
                 }
             })
         }

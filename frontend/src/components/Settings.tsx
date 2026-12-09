@@ -76,6 +76,10 @@ export function Settings({ open, required, config, hasKey, onClose, onSave }: Pr
             <label className="field">Параллельных запросов к модели<input type="number" min="1" max="8" value={draft.ai.workers} onChange={(e) => setDraft((current) => ({ ...current, ai: { ...current.ai, workers: Number(e.target.value) } }))} /></label>
           </div>
           <div className="form-section-label">ПОДКЛЮЧЕНИЕ МОДЕЛИ</div>
+          <div className="form-grid">
+            <label className="field">Основная модель<input value={draft.ai.model} onChange={(e) => setDraft((current) => ({ ...current, ai: { ...current.ai, model: e.target.value } }))} /></label>
+            <label className="field">Запасная модель <span>пусто - без повторной попытки</span><input value={draft.ai.fallback_model ?? ""} onChange={(e) => setDraft((current) => ({ ...current, ai: { ...current.ai, fallback_model: e.target.value.trim() ? e.target.value : null } }))} placeholder="hy4-flash" /></label>
+          </div>
           <label className="field">Ключ API {hasKey && <span className="key-status"><Check size={13} /> ключ сохранён</span>}<input type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)} placeholder={hasKey ? "Оставьте пустым, чтобы сохранить текущий" : "Вставьте ключ"} /></label>
           <p className="privacy-note"><LockKeyhole size={14} /> Ключ хранится локально и не отображается после сохранения.</p>
           {error && <p className="form-error" role="alert">{error}</p>}

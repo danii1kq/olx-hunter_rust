@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 pub struct AiConfig {
     #[serde(default = "default_model")]
     pub model: String,
+    /// Used once when the primary model fails; `None` disables fallback.
+    #[serde(default = "default_fallback_model")]
+    pub fallback_model: Option<String>,
     #[serde(default = "default_max_per_run")]
     pub max_per_run: u32,
     #[serde(default = "default_max_per_day")]
@@ -22,6 +25,7 @@ impl Default for AiConfig {
     fn default() -> Self {
         Self {
             model: default_model(),
+            fallback_model: default_fallback_model(),
             max_per_run: default_max_per_run(),
             max_per_day: default_max_per_day(),
             workers: default_workers(),
@@ -34,6 +38,12 @@ impl AiConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self.model.trim().is_empty() {
             return Err("ai.model не должен быть пустым".into());
+        }
+        if let Some(fallback) = &self.fallback_model
+            && !fallback.trim().is_empty()
+            && fallback.trim() == self.model.trim()
+        {
+            return Err("ai.fallback_model должен отличаться от ai.model".into());
         }
         if !(1..=100).contains(&self.max_per_run) {
             return Err("ai.max_per_run должен быть от 1 до 100".into());
@@ -49,7 +59,10 @@ impl AiConfig {
 }
 
 fn default_model() -> String {
-    "hy4-flash".into()
+    "muse-ember-1.1-free".into()
+}
+fn default_fallback_model() -> Option<String> {
+    Some("hy4-flash".into())
 }
 fn default_max_per_run() -> u32 {
     20
@@ -198,7 +211,8 @@ mod tests {
         assert_eq!(config.max_age_hours, 72);
         assert_eq!(config.min_score, 8);
         assert_eq!(config.max_pages, 50);
-        assert_eq!(config.ai.model, "hy4-flash");
+        assert_eq!(config.ai.model, "muse-ember-1.1-free");
+        assert_eq!(config.ai.fallback_model.as_deref(), Some("hy4-flash"));
         assert_eq!(config.ai.workers, 6);
     }
 
