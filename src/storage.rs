@@ -942,12 +942,17 @@ pub fn unnotified_items(
 }
 
 /// Marks delivered items so a later run does not repeat them.
-pub fn mark_notified(connection: &Connection, run_id: i64, ids: &[i64]) -> StorageResult<()> {
-    let mut statement =
-        connection.prepare("UPDATE run_items SET notified=1 WHERE run_id=? AND listing_id=?")?;
-    for id in ids {
-        statement.execute(params![run_id, id])?;
+pub fn mark_notified(connection: &mut Connection, run_id: i64, ids: &[i64]) -> StorageResult<()> {
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    {
+        let mut statement = transaction
+            .prepare("UPDATE run_items SET notified=1 WHERE run_id=? AND listing_id=?")?;
+        for id in ids {
+            statement.execute(params![run_id, id])?;
+        }
     }
+    transaction.commit()?;
     Ok(())
 }
 
