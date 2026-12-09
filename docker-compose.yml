@@ -1,0 +1,25 @@
+services:
+  app:
+    build: .
+    image: olx-hunter:local
+    container_name: olx-hunter
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      OLX_HUNTER_MODE: ${OLX_HUNTER_MODE:-telegram}
+    volumes:
+      - app-data:/app/data
+    ports:
+      - "127.0.0.1:8765:8765"
+
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    container_name: olx-hunter-tunnel
+    restart: unless-stopped
+    profiles: ["tunnel"]
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      - app
+
+volumes:
+  app-data:

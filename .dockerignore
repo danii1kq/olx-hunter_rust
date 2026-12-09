@@ -1,0 +1,10 @@
+.git
+target
+frontend/node_modules
+frontend/dist
+data
+.env
+config.local.toml
+.agents
+skills-lock.json
+*.log

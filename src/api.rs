@@ -288,23 +288,35 @@ fn constant_time_eq(left: &str, right: &str) -> bool {
     difference == 0
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let hostname = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or_default()
+    } else {
+        host.rsplit_once(':').map(|(name, _)| name).unwrap_or(host)
+    };
+    matches!(hostname, "127.0.0.1" | "localhost" | "::1")
+}
+
 /// Rejects requests that do not come from the local UI process.
 async fn local_security(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let expected_origin = format!("http://{}", state.host);
     let headers = request.headers();
-    let host_ok = headers
+    let request_host = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
-        .map(|host| host == state.host)
-        .unwrap_or(false);
+        .unwrap_or_default()
+        .to_string();
+    // Loopback names with any port stay accepted (Docker port publishing),
+    // while foreign hostnames are still rejected (DNS rebinding).
+    let host_ok = request_host == state.host || is_loopback_host(&request_host);
     let origin = headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
     if !host_ok
-        || origin
-            .as_deref()
-            .is_some_and(|origin| origin != expected_origin)
+        || origin.as_deref().is_some_and(|origin| {
+            origin != expected_origin && origin != format!("http://{request_host}")
+        })
     {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -314,7 +326,9 @@ async fn local_security(State(state): State<AppState>, request: Request, next: N
             .and_then(|value| value.to_str().ok())
             .map(|token| constant_time_eq(token, state.token.as_str()))
             .unwrap_or(false);
-        if origin.as_deref() != Some(expected_origin.as_str()) || !token_ok {
+        let origin_ok = origin.as_deref() == Some(expected_origin.as_str())
+            || origin.as_deref() == Some(format!("http://{request_host}").as_str());
+        if !origin_ok || !token_ok {
             return StatusCode::FORBIDDEN.into_response();
         }
     }
@@ -1138,6 +1152,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let loopback_other_port = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/bootstrap")
+                    .header("Host", "127.0.0.1:9999")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(loopback_other_port.status(), StatusCode::OK);
         let response = app
             .oneshot(
                 Request::builder()
