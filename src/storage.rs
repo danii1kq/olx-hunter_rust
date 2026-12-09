@@ -14,7 +14,7 @@ use thiserror::Error;
 use crate::config::Config;
 use crate::listing::{Listing, olx_id};
 
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 const BASE_SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS listings (
@@ -40,6 +40,13 @@ const BASE_SCHEMA: &[&str] = &[
         cache_key TEXT NOT NULL, started_at TEXT NOT NULL, outcome TEXT NOT NULL
     )",
     "CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS telegram_users (
+        user_id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL,
+        username TEXT, first_name TEXT,
+        access INTEGER NOT NULL DEFAULT 0, is_admin INTEGER NOT NULL DEFAULT 0,
+        session_epoch INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL, last_seen TEXT NOT NULL
+    )",
 ];
 
 #[derive(Debug, Error)]
@@ -956,6 +963,114 @@ pub fn mark_notified(connection: &mut Connection, run_id: i64, ids: &[i64]) -> S
     Ok(())
 }
 
+/// One registered Telegram user and its access state.
+#[derive(Debug, Clone)]
+pub struct TelegramUserRow {
+    pub user_id: i64,
+    pub chat_id: i64,
+    pub username: Option<String>,
+    pub first_name: Option<String>,
+    pub access: bool,
+    pub is_admin: bool,
+    pub session_epoch: i64,
+}
+
+/// Registers or refreshes a Telegram user seen through the bot or Mini App.
+pub fn upsert_telegram_user(
+    connection: &Connection,
+    user_id: i64,
+    chat_id: i64,
+    username: Option<&str>,
+    first_name: Option<&str>,
+    force_admin: bool,
+) -> StorageResult<()> {
+    let now = timestamp();
+    connection.execute(
+        "INSERT INTO telegram_users(user_id,chat_id,username,first_name,access,is_admin,created_at,last_seen)
+         VALUES (?,?,?,?,?, ?,?,?)
+         ON CONFLICT(user_id) DO UPDATE SET chat_id=excluded.chat_id,
+            username=excluded.username, first_name=excluded.first_name, last_seen=excluded.last_seen,
+            access=CASE WHEN excluded.is_admin=1 THEN 1 ELSE telegram_users.access END,
+            is_admin=CASE WHEN excluded.is_admin=1 THEN 1 ELSE telegram_users.is_admin END",
+        params![
+            user_id,
+            chat_id,
+            username,
+            first_name,
+            i64::from(force_admin),
+            i64::from(force_admin),
+            now,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn telegram_user(
+    connection: &Connection,
+    user_id: i64,
+) -> StorageResult<Option<TelegramUserRow>> {
+    Ok(connection
+        .query_row(
+            "SELECT user_id, chat_id, username, first_name, access, is_admin, session_epoch
+             FROM telegram_users WHERE user_id=?",
+            [user_id],
+            |row| {
+                Ok(TelegramUserRow {
+                    user_id: row.get(0)?,
+                    chat_id: row.get(1)?,
+                    username: row.get(2)?,
+                    first_name: row.get(3)?,
+                    access: row.get::<_, i64>(4)? != 0,
+                    is_admin: row.get::<_, i64>(5)? != 0,
+                    session_epoch: row.get(6)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Grants or revokes Mini App access. Revoking also invalidates live sessions.
+pub fn set_telegram_access(
+    connection: &Connection,
+    user_id: i64,
+    access: bool,
+) -> StorageResult<bool> {
+    let changed = connection.execute(
+        "UPDATE telegram_users SET access=?, session_epoch=session_epoch+? WHERE user_id=?",
+        params![i64::from(access), i64::from(!access), user_id],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn list_telegram_users(
+    connection: &Connection,
+    pending_only: bool,
+) -> StorageResult<Vec<TelegramUserRow>> {
+    let sql = if pending_only {
+        "SELECT user_id, chat_id, username, first_name, access, is_admin, session_epoch
+         FROM telegram_users WHERE access=0 ORDER BY created_at"
+    } else {
+        "SELECT user_id, chat_id, username, first_name, access, is_admin, session_epoch
+         FROM telegram_users ORDER BY access DESC, created_at"
+    };
+    let mut statement = connection.prepare(sql)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(TelegramUserRow {
+                user_id: row.get(0)?,
+                chat_id: row.get(1)?,
+                username: row.get(2)?,
+                first_name: row.get(3)?,
+                access: row.get::<_, i64>(4)? != 0,
+                is_admin: row.get::<_, i64>(5)? != 0,
+                session_epoch: row.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 /// Path helper used by callers that only have the database file.
 pub fn database_dir(path: &Path) -> PathBuf {
     path.parent().map(Path::to_path_buf).unwrap_or_default()
@@ -1185,5 +1300,29 @@ mod tests {
         .unwrap();
         assert_eq!(included.len(), 1);
         assert_eq!(included[0].listing["price_kzt"], 300);
+    }
+
+    #[test]
+    fn telegram_access_grant_and_revoke_cycle() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let connection = connect(&path).unwrap();
+        upsert_telegram_user(&connection, 42, 42, Some("alice"), Some("Alice"), false).unwrap();
+        let mut user = telegram_user(&connection, 42).unwrap().unwrap();
+        assert!(!user.access);
+        assert_eq!(user.session_epoch, 0);
+        assert!(set_telegram_access(&connection, 42, true).unwrap());
+        user = telegram_user(&connection, 42).unwrap().unwrap();
+        assert!(user.access);
+        assert_eq!(user.session_epoch, 0);
+        assert!(set_telegram_access(&connection, 42, false).unwrap());
+        user = telegram_user(&connection, 42).unwrap().unwrap();
+        assert!(!user.access);
+        assert_eq!(user.session_epoch, 1);
+        assert!(!set_telegram_access(&connection, 999, true).unwrap());
+        assert_eq!(list_telegram_users(&connection, true).unwrap().len(), 1);
+        upsert_telegram_user(&connection, 7, 7, None, None, true).unwrap();
+        let admin = telegram_user(&connection, 7).unwrap().unwrap();
+        assert!(admin.access && admin.is_admin);
     }
 }
