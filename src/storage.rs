@@ -12,7 +12,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::config::Config;
-use crate::listing::{Listing, olx_id};
+use crate::listing::{Listing, matches_query, olx_id};
 
 pub const SCHEMA_VERSION: i64 = 5;
 
@@ -942,10 +942,68 @@ pub fn unnotified_items(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
+                image_url: snapshot
+                    .get("image_url")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string),
+                city: snapshot
+                    .get("city")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string),
+                pros: string_list(result.get("pros")),
+                risks: string_list(result.get("risks")),
+                market: None,
             },
         ));
     }
     Ok(items)
+}
+
+/// Prices of the latest snapshot of every listing in a city whose title
+/// matches the query; the market sample for local median computation.
+pub fn market_prices(connection: &Connection, city: &str, query: &str) -> StorageResult<Vec<i64>> {
+    let mut statement = connection.prepare(
+        "SELECT i.snapshot FROM run_items i JOIN listings l ON l.id=i.listing_id
+         WHERE i.run_id=(SELECT max(j.run_id) FROM run_items j WHERE j.listing_id=l.id)",
+    )?;
+    let snapshots = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut prices = Vec::new();
+    for snapshot in snapshots {
+        let snapshot: Value = serde_json::from_str(&snapshot).unwrap_or(Value::Null);
+        let same_city = snapshot
+            .get("city")
+            .and_then(Value::as_str)
+            .is_some_and(|candidate| candidate.to_lowercase() == city.to_lowercase());
+        let title = snapshot
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if same_city
+            && matches_query(title, query)
+            && let Some(price) = snapshot.get("price_kzt").and_then(Value::as_i64)
+            && price > 0
+        {
+            prices.push(price);
+        }
+    }
+    Ok(prices)
+}
+
+fn string_list(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Marks delivered items so a later run does not repeat them.
