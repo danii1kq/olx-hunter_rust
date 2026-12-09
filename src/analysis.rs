@@ -685,6 +685,10 @@ mod tests {
         assert!(!fallback_eligible(&AnalysisError::AuthRejected {
             status: 401
         }));
+        // 403 includes region/model availability errors: fall back there.
+        assert!(fallback_eligible(&AnalysisError::AuthRejected {
+            status: 403
+        }));
         assert!(!fallback_eligible(&AnalysisError::MissingKey));
         assert!(fallback_eligible(&AnalysisError::Unavailable));
         assert!(fallback_eligible(&AnalysisError::Provider { status: 503 }));
