@@ -1,0 +1,585 @@
+//! Telegram Bot API client, Mini App authentication and webhook commands.
+
+use std::path::Path;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::service::db_call;
+use crate::storage;
+
+/// Server-side Telegram configuration loaded from the environment.
+#[derive(Debug, Clone)]
+pub struct TelegramSettings {
+    pub bot_token: String,
+    pub webhook_secret: Option<String>,
+    pub session_secret: String,
+    pub public_base_url: Option<String>,
+    pub admin_ids: Vec<i64>,
+}
+
+impl TelegramSettings {
+    /// Returns `None` when no bot token is configured (local mode).
+    pub fn from_env() -> Result<Option<Self>, String> {
+        let bot_token = std::env::var("TELEGRAM_BOT_TOKEN")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if bot_token.is_empty() {
+            return Ok(None);
+        }
+        if !bot_token.contains(':') {
+            return Err("TELEGRAM_BOT_TOKEN выглядит некорректно".into());
+        }
+        let webhook_secret = std::env::var("TELEGRAM_WEBHOOK_SECRET")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let session_secret = std::env::var("TELEGRAM_SESSION_SECRET")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| bot_token.clone());
+        let public_base_url = std::env::var("PUBLIC_BASE_URL")
+            .ok()
+            .map(|value| value.trim().trim_end_matches('/').to_string())
+            .filter(|value| !value.is_empty());
+        if let Some(url) = &public_base_url {
+            let parsed =
+                url::Url::parse(url).map_err(|_| "PUBLIC_BASE_URL некорректен".to_string())?;
+            if parsed.scheme() != "https" {
+                return Err("PUBLIC_BASE_URL должен быть HTTPS".into());
+            }
+        }
+        let admin_ids = std::env::var("ADMIN_TELEGRAM_IDS")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|part| part.trim().parse::<i64>().ok())
+            .collect();
+        Ok(Some(Self {
+            bot_token,
+            webhook_secret,
+            session_secret,
+            public_base_url,
+            admin_ids,
+        }))
+    }
+
+    pub fn is_admin(&self, user_id: i64) -> bool {
+        self.admin_ids.contains(&user_id)
+    }
+}
+
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        difference |= a ^ b;
+    }
+    difference == 0
+}
+
+/// HMAC-SHA256 built on the already-used `sha2` crate.
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut key_block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        let hashed = Sha256::digest(key);
+        key_block[..hashed.len()].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    for byte in &key_block {
+        inner.update([byte ^ 0x36]);
+    }
+    inner.update(message);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    for byte in &key_block {
+        outer.update([byte ^ 0x5c]);
+    }
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Verified identity extracted from Telegram `initData`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitUser {
+    pub user_id: i64,
+    pub username: Option<String>,
+    pub first_name: Option<String>,
+    pub query_id: Option<String>,
+    pub auth_date: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct TelegramUserJson {
+    id: i64,
+    username: Option<String>,
+    first_name: Option<String>,
+}
+
+/// Validates Mini App `initData` exactly as Telegram documents it.
+pub fn validate_init_data(
+    init_data: &str,
+    bot_token: &str,
+    now_unix: i64,
+) -> Result<InitUser, String> {
+    let pairs: Vec<(String, String)> = url::form_urlencoded::parse(init_data.as_bytes())
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    let get = |name: &str| {
+        pairs
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    let hash = get("hash").ok_or("initData без hash")?;
+    let mut checked: Vec<&(String, String)> =
+        pairs.iter().filter(|(key, _)| key != "hash").collect();
+    checked.sort_by(|a, b| a.0.cmp(&b.0));
+    let data_check = checked
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let secret = hmac_sha256(b"WebAppData", bot_token.as_bytes());
+    let expected = hex_lower(&hmac_sha256(&secret, data_check.as_bytes()));
+    if !constant_time_eq(&expected, &hash.to_lowercase()) {
+        return Err("подпись initData не совпадает".into());
+    }
+    let auth_date: i64 = get("auth_date")
+        .ok_or("initData без auth_date")?
+        .parse()
+        .map_err(|_| "auth_date некорректен".to_string())?;
+    if auth_date > now_unix + 60 || now_unix - auth_date > 300 {
+        return Err("initData устарел".into());
+    }
+    let user_text = get("user").ok_or("initData без пользователя")?;
+    let user: TelegramUserJson = serde_json::from_str(&user_text)
+        .map_err(|_| "пользователь в initData некорректен".to_string())?;
+    Ok(InitUser {
+        user_id: user.id,
+        username: user.username,
+        first_name: user.first_name,
+        query_id: get("query_id"),
+        auth_date,
+    })
+}
+
+/// Issues a short-lived signed session token for the Mini App.
+pub fn issue_session(user_id: i64, epoch: i64, secret: &str, now_unix: i64) -> String {
+    let payload = format!("{user_id}.{}.{epoch}", now_unix + 900);
+    let mac = hex_lower(&hmac_sha256(secret.as_bytes(), payload.as_bytes()));
+    format!("{payload}.{mac}")
+}
+
+/// Verifies a session token and returns `(user_id, epoch)`.
+pub fn verify_session(token: &str, secret: &str, now_unix: i64) -> Option<(i64, i64)> {
+    let (payload, mac) = token.rsplit_once('.')?;
+    let expected = hex_lower(&hmac_sha256(secret.as_bytes(), payload.as_bytes()));
+    if !constant_time_eq(&expected, mac) {
+        return None;
+    }
+    let mut fields = payload.split('.');
+    let user_id: i64 = fields.next()?.parse().ok()?;
+    let expires: i64 = fields.next()?.parse().ok()?;
+    let epoch: i64 = fields.next()?.parse().ok()?;
+    if fields.next().is_some() || expires <= now_unix {
+        return None;
+    }
+    Some((user_id, epoch))
+}
+
+/// Minimal Telegram Bot API client; the token never reaches logs or errors.
+#[derive(Clone)]
+pub struct BotClient {
+    client: reqwest::Client,
+    token: String,
+}
+
+impl BotClient {
+    pub fn new(token: &str) -> Result<Self, String> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            client,
+            token: token.to_string(),
+        })
+    }
+
+    async fn call(&self, method: &str, body: Value) -> Result<Value, String> {
+        let url = format!("https://api.telegram.org/bot{}/{method}", self.token);
+        let mut response = self
+            .client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| "Telegram API недоступен".to_string())?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| "Telegram API вернул неожиданный ответ".to_string())?
+        {
+            if bytes.len() + chunk.len() > 256 * 1024 {
+                return Err("Telegram API вернул слишком большой ответ".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| "Telegram API вернул неожиданный ответ".to_string())?;
+        if value.get("ok").and_then(Value::as_bool) != Some(true) {
+            let description = value
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("ошибка Telegram API");
+            return Err(format!("Telegram API: {description}"));
+        }
+        Ok(value.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    pub async fn send_message(
+        &self,
+        chat_id: i64,
+        text: &str,
+        markup: Option<Value>,
+    ) -> Result<Value, String> {
+        let mut body = json!({"chat_id": chat_id, "text": text, "disable_web_page_preview": true});
+        if let Some(markup) = markup {
+            body["reply_markup"] = markup;
+        }
+        self.call("sendMessage", body).await
+    }
+
+    pub async fn send_photo(
+        &self,
+        chat_id: i64,
+        photo_url: &str,
+        caption: &str,
+        markup: Option<Value>,
+    ) -> Result<Value, String> {
+        let mut body = json!({"chat_id": chat_id, "photo": photo_url, "caption": caption});
+        if let Some(markup) = markup {
+            body["reply_markup"] = markup;
+        }
+        self.call("sendPhoto", body).await
+    }
+
+    pub async fn answer_callback(&self, callback_id: &str, text: &str) -> Result<Value, String> {
+        self.call(
+            "answerCallbackQuery",
+            json!({"callback_query_id": callback_id, "text": text}),
+        )
+        .await
+    }
+
+    pub async fn set_webhook(&self, url: &str, secret: Option<&str>) -> Result<Value, String> {
+        let mut body = json!({
+            "url": url,
+            "allowed_updates": ["message", "callback_query"],
+            "drop_pending_updates": false,
+        });
+        if let Some(secret) = secret {
+            body["secret_token"] = json!(secret);
+        }
+        self.call("setWebhook", body).await
+    }
+}
+
+fn app_markup(settings: &TelegramSettings) -> Option<Value> {
+    let url = settings.public_base_url.as_ref()?;
+    Some(json!({
+        "inline_keyboard": [[{"text": "Открыть приложение", "web_app": {"url": url}}]]
+    }))
+}
+
+fn denied_text(user_id: i64) -> String {
+    format!(
+        "Доступ к приложению пока не выдан.\nВаш ID: {user_id}\nОтправьте его владельцу приложения, и он откроет доступ."
+    )
+}
+
+fn command_name(text: &str) -> &str {
+    let first = text.split_whitespace().next().unwrap_or_default();
+    first.split('@').next().unwrap_or_default()
+}
+
+async fn load_user(
+    db_path: &Path,
+    user_id: i64,
+) -> Result<Option<storage::TelegramUserRow>, String> {
+    db_call(db_path, move |connection| {
+        Ok(storage::telegram_user(connection, user_id)?)
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Handles one Telegram update (message commands and favorite callbacks).
+pub async fn handle_update(
+    settings: &TelegramSettings,
+    db_path: &Path,
+    update: &Value,
+) -> Result<(), String> {
+    let client = BotClient::new(&settings.bot_token)?;
+
+    if let Some(callback) = update.get("callback_query") {
+        let callback_id = callback
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let user_id = callback
+            .get("from")
+            .and_then(|from| from.get("id"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let data = callback
+            .get("data")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let Some(rest) = data.strip_prefix("fav:") else {
+            return Ok(());
+        };
+        let parts: Vec<&str> = rest.split(':').collect();
+        let parsed: Option<(i64, i64)> = if parts.len() == 2 {
+            match (parts[0].parse::<i64>(), parts[1].parse::<i64>()) {
+                (Ok(run), Ok(listing)) => Some((run, listing)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let user = load_user(db_path, user_id).await?;
+        let allowed = user
+            .as_ref()
+            .is_some_and(|user| user.access || user.is_admin);
+        if !allowed {
+            client.answer_callback(&callback_id, "Нет доступа").await?;
+            return Ok(());
+        }
+        let Some((run_id, listing_id)) = parsed else {
+            client
+                .answer_callback(&callback_id, "Не удалось сохранить")
+                .await?;
+            return Ok(());
+        };
+        let _ = run_id;
+        let saved = db_call(db_path, move |connection| {
+            Ok(storage::set_favorite(connection, listing_id, true)?)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        let text = if saved.is_empty() {
+            "Объявление не найдено"
+        } else {
+            "Добавлено в избранное"
+        };
+        client.answer_callback(&callback_id, text).await?;
+        return Ok(());
+    }
+
+    let Some(message) = update.get("message") else {
+        return Ok(());
+    };
+    let chat_id = message
+        .get("chat")
+        .and_then(|chat| chat.get("id"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let chat_type = message
+        .get("chat")
+        .and_then(|chat| chat.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let from = message.get("from").cloned().unwrap_or(Value::Null);
+    let user_id = from.get("id").and_then(Value::as_i64).unwrap_or(0);
+    if user_id == 0 || chat_id == 0 || chat_type != "private" {
+        return Ok(());
+    }
+    let username = from
+        .get("username")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let first_name = from
+        .get("first_name")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let force_admin = settings.is_admin(user_id);
+    let db_path_buf = db_path.to_path_buf();
+    db_call(db_path, move |connection| {
+        storage::upsert_telegram_user(
+            connection,
+            user_id,
+            chat_id,
+            username.as_deref(),
+            first_name.as_deref(),
+            force_admin,
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    let user = load_user(&db_path_buf, user_id).await?;
+    let access = user
+        .as_ref()
+        .is_some_and(|user| user.access || user.is_admin);
+
+    let text = message
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match command_name(text) {
+        "/start" => {
+            if access {
+                client
+                    .send_message(
+                        chat_id,
+                        "OLX Hunter. Нажмите кнопку ниже, чтобы открыть приложение.",
+                        app_markup(settings),
+                    )
+                    .await?;
+            } else {
+                client
+                    .send_message(chat_id, &denied_text(user_id), None)
+                    .await?;
+            }
+        }
+        "/id" => {
+            client
+                .send_message(
+                    chat_id,
+                    &format!("Ваш Telegram ID: {user_id}\nChat ID: {chat_id}"),
+                    None,
+                )
+                .await?;
+        }
+        "/app" => {
+            if access {
+                client
+                    .send_message(
+                        chat_id,
+                        "Открываю подборку объявлений.",
+                        app_markup(settings),
+                    )
+                    .await?;
+            } else {
+                client
+                    .send_message(chat_id, &denied_text(user_id), None)
+                    .await?;
+            }
+        }
+        "/help" => {
+            let help = if access {
+                "Команды:\n/app - открыть приложение\n/id - показать ваш Telegram ID\n/help - эта справка"
+            } else {
+                "Доступ выдаёт владелец приложения по вашему ID из команды /id."
+            };
+            client
+                .send_message(chat_id, help, app_markup(settings))
+                .await?;
+        }
+        _ => {
+            if access {
+                client
+                    .send_message(chat_id, "Используйте /app, чтобы открыть приложение.", None)
+                    .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signed_init_data(bot_token: &str, user_id: i64, auth_date: i64) -> String {
+        let user = json!({"id": user_id, "first_name": "Test", "username": "tester"});
+        let query_id = "query-1";
+        let mut pairs = [
+            ("auth_date".to_string(), auth_date.to_string()),
+            ("query_id".to_string(), query_id.to_string()),
+            ("user".to_string(), user.to_string()),
+        ];
+        pairs.sort();
+        let data_check = pairs
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let secret = hmac_sha256(b"WebAppData", bot_token.as_bytes());
+        let hash = hex_lower(&hmac_sha256(&secret, data_check.as_bytes()));
+        let mut encoded: Vec<String> = pairs
+            .iter()
+            .map(|(key, value)| {
+                format!(
+                    "{}={}",
+                    url::form_urlencoded::byte_serialize(key.as_bytes()).collect::<String>(),
+                    url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>()
+                )
+            })
+            .collect();
+        encoded.push(format!("hash={hash}"));
+        encoded.join("&")
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231() {
+        let mac = hmac_sha256(&[0x0b; 20], b"Hi There");
+        assert_eq!(
+            hex_lower(&mac),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+    }
+
+    #[test]
+    fn validates_signed_init_data_and_rejects_tampering() {
+        let now = 1_700_000_000;
+        let raw = signed_init_data("123:secret", 42, now);
+        let user = validate_init_data(&raw, "123:secret", now).unwrap();
+        assert_eq!(user.user_id, 42);
+        assert_eq!(user.username.as_deref(), Some("tester"));
+        let tampered = raw.replace("auth_date=1700000000", "auth_date=1700000001");
+        assert!(validate_init_data(&tampered, "123:secret", now).is_err());
+        let expired = signed_init_data("123:secret", 42, now - 3600);
+        assert!(validate_init_data(&expired, "123:secret", now).is_err());
+        assert!(validate_init_data(&raw, "999:other", now).is_err());
+    }
+
+    #[test]
+    fn session_roundtrip_rejects_expiry_and_tampering() {
+        let token = issue_session(42, 3, "session-secret", 1000);
+        assert_eq!(
+            verify_session(&token, "session-secret", 1500),
+            Some((42, 3))
+        );
+        assert_eq!(verify_session(&token, "session-secret", 2000), None);
+        assert_eq!(verify_session(&token, "other-secret", 1500), None);
+        let tampered = token.replacen("42.", "43.", 1);
+        assert_eq!(verify_session(&tampered, "session-secret", 1500), None);
+    }
+
+    #[test]
+    fn command_names_strip_bot_suffix() {
+        assert_eq!(command_name("/id@OlxHunterBot please"), "/id");
+        assert_eq!(command_name("hello"), "hello");
+    }
+}

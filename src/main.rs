@@ -75,6 +75,34 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Управление доступом пользователей Telegram
+    Access {
+        #[command(subcommand)]
+        action: AccessAction,
+    },
+    /// Команды Telegram-бота
+    Telegram {
+        #[command(subcommand)]
+        action: TelegramAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum AccessAction {
+    /// Показать всех пользователей и их доступ
+    List,
+    /// Показать пользователей без доступа
+    Pending,
+    /// Выдать доступ по Telegram ID
+    Grant { user_id: i64 },
+    /// Забрать доступ по Telegram ID
+    Revoke { user_id: i64 },
+}
+
+#[derive(Subcommand)]
+enum TelegramAction {
+    /// Установить webhook из PUBLIC_BASE_URL
+    SetWebhook,
 }
 
 #[tokio::main]
@@ -223,6 +251,94 @@ async fn main() -> Result<()> {
             std::fs::write(&temporary, csv)?;
             std::fs::rename(&temporary, &output)?;
             println!("Отчёт сохранён: {}", output.display());
+            Ok(())
+        }
+        Command::Access { action } => {
+            service::prepare_database(db.clone(), false).await?;
+            match action {
+                AccessAction::List | AccessAction::Pending => {
+                    let pending = matches!(action, AccessAction::Pending);
+                    let users = service::db_call(&db, move |connection| {
+                        Ok(storage::list_telegram_users(connection, pending)?)
+                    })
+                    .await?;
+                    if users.is_empty() {
+                        println!("Пользователи не найдены.");
+                    }
+                    for user in users {
+                        let name = user
+                            .username
+                            .as_deref()
+                            .map(|username| format!("@{username}"))
+                            .unwrap_or_default();
+                        println!(
+                            "{} {} {} доступ={}",
+                            user.user_id,
+                            user.first_name.as_deref().unwrap_or_default(),
+                            name,
+                            if user.access || user.is_admin {
+                                "да"
+                            } else {
+                                "нет"
+                            }
+                        );
+                    }
+                }
+                AccessAction::Grant { user_id } => {
+                    let changed = service::db_call(&db, move |connection| {
+                        Ok(storage::set_telegram_access(connection, user_id, true)?)
+                    })
+                    .await?;
+                    println!(
+                        "{}",
+                        if changed {
+                            format!("Доступ выдан: {user_id}")
+                        } else {
+                            format!(
+                                "Пользователь не найден: {user_id}. Сначала он должен написать боту /start."
+                            )
+                        }
+                    );
+                }
+                AccessAction::Revoke { user_id } => {
+                    let changed = service::db_call(&db, move |connection| {
+                        Ok(storage::set_telegram_access(connection, user_id, false)?)
+                    })
+                    .await?;
+                    println!(
+                        "{}",
+                        if changed {
+                            format!("Доступ отозван: {user_id}")
+                        } else {
+                            format!("Пользователь не найден: {user_id}")
+                        }
+                    );
+                }
+            }
+            Ok(())
+        }
+        Command::Telegram { action } => {
+            let settings = olx_hunter::telegram::TelegramSettings::from_env()
+                .map_err(|error| anyhow!(error))?
+                .ok_or_else(|| anyhow!("Заданы TELEGRAM_BOT_TOKEN в .env"))?;
+            match action {
+                TelegramAction::SetWebhook => {
+                    let base = settings
+                        .public_base_url
+                        .clone()
+                        .ok_or_else(|| anyhow!("Задан PUBLIC_BASE_URL в .env"))?;
+                    let client = olx_hunter::telegram::BotClient::new(&settings.bot_token)
+                        .map_err(|error| anyhow!(error))?;
+                    client
+                        .set_webhook(
+                            &format!("{base}/telegram/webhook"),
+                            settings.webhook_secret.as_deref(),
+                        )
+                        .await
+                        .map_err(|error| anyhow!(error))?;
+                    println!("Webhook установлен: {base}/telegram/webhook");
+                }
+            }
             Ok(())
         }
     }

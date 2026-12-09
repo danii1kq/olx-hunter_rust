@@ -8,3 +8,4 @@ pub mod notify;
 pub mod olx;
 pub mod service;
 pub mod storage;
+pub mod telegram;
