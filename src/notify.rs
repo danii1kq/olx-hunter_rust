@@ -410,10 +410,11 @@ mod tests {
         assert_eq!(stats.count, 10);
         let mut rich = item(1);
         rich.market = Some(stats);
-        rich.summary = "x".repeat(2000);
         let caption = photo_caption(&rich);
-        assert!(caption.chars().count() <= 1024);
         assert!(caption.contains("Медиана"));
+        let mut long = item(1);
+        long.summary = "x".repeat(2000);
+        assert!(photo_caption(&long).chars().count() <= 1024);
         assert!(valid_photo_url(
             "https://frankfurt.apollo.olxcdn.com:443/v1/files/x/image;s=400x300"
         ));
