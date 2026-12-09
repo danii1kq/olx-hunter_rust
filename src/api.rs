@@ -350,6 +350,9 @@ async fn update_settings(
     tokio::fs::rename(&temporary, &state.config_path)
         .await
         .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    service::prepare_database(state.db_path.clone(), false)
+        .await
+        .map_err(ApiError::from)?;
     service::db_call(&state.db_path, |connection| {
         storage::mark_setup_completed(connection)?;
         Ok(())
@@ -409,6 +412,9 @@ async fn start_scan(
     State(state): State<AppState>,
     Json(options): Json<ScanRequestOptions>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if options.limit == Some(0) {
+        return Err(ApiError::invalid("limit должен быть положительным"));
+    }
     if !state.config_path.exists() || !key_present(&state.env_path) {
         return Err(ApiError::bad_request("Сначала завершите настройку"));
     }
@@ -443,6 +449,13 @@ async fn start_watch(
     State(state): State<AppState>,
     Json(options): Json<WatchRequestOptions>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if let Some(interval) = options.interval_seconds
+        && !(15..=3600).contains(&interval)
+    {
+        return Err(ApiError::invalid(
+            "interval_seconds должен быть от 15 до 3600",
+        ));
+    }
     if !state.config_path.exists() || !key_present(&state.env_path) {
         return Err(ApiError::bad_request("Сначала завершите настройку"));
     }

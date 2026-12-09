@@ -96,6 +96,9 @@ async fn main() -> Result<()> {
             ai,
             retry_failed,
         } => {
+            if limit == Some(0) {
+                return Err(anyhow!("--limit должен быть положительным"));
+            }
             let config = Config::load(&config).map_err(|error| anyhow!(error))?;
             if ai && llm_api_key().is_none() {
                 return Err(anyhow!("Добавьте LLM_API_KEY в .env"));
@@ -156,6 +159,11 @@ async fn main() -> Result<()> {
             interval,
             ai,
         } => {
+            if let Some(interval) = interval
+                && !(15..=3600).contains(&interval)
+            {
+                return Err(anyhow!("--interval должен быть от 15 до 3600 секунд"));
+            }
             let config = Config::load(&config).map_err(|error| anyhow!(error))?;
             if ai && llm_api_key().is_none() {
                 return Err(anyhow!("Добавьте LLM_API_KEY в .env"));
