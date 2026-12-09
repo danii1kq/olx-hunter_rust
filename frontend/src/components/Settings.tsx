@@ -1,18 +1,67 @@
-import { useState, type FormEvent } from "react"
+import { useEffect, useState, type FormEvent } from "react"
 import * as Dialog from "@radix-ui/react-dialog"
 import { ArrowRight, Check, LockKeyhole, SlidersHorizontal, X } from "lucide-react"
 import { Button } from "./ui/button"
-import { defaultConfig, type Config } from "../types"
+import { defaultConfig, type AccessUser, type Config } from "../types"
 
-type Props = { open: boolean; required: boolean; config: Config | null; hasKey: boolean; onClose: () => void; onSave: (config: Config, key: string) => Promise<void> }
+type Props = {
+  open: boolean
+  required: boolean
+  config: Config | null
+  hasKey: boolean
+  isAdmin?: boolean
+  onListUsers?: () => Promise<AccessUser[]>
+  onSetAccess?: (userId: number, access: boolean) => Promise<void>
+  onClose: () => void
+  onSave: (config: Config, key: string) => Promise<void>
+}
 
-export function Settings({ open, required, config, hasKey, onClose, onSave }: Props) {
+function AccessAdmin({ onListUsers, onSetAccess }: { onListUsers: () => Promise<AccessUser[]>; onSetAccess: (userId: number, access: boolean) => Promise<void> }) {
+  const [users, setUsers] = useState<AccessUser[] | null>(null)
+  const [busyId, setBusyId] = useState<number | null>(null)
+  async function reload() {
+    try { setUsers(await onListUsers()) } catch { setUsers([]) }
+  }
+  useEffect(() => { void reload() }, [])
+  async function toggle(user: AccessUser) {
+    setBusyId(user.user_id)
+    try {
+      await onSetAccess(user.user_id, !user.access)
+      await reload()
+    } catch {
+      // The list reload below surfaces the current server state.
+      await reload()
+    } finally {
+      setBusyId(null)
+    }
+  }
+  return <div className="access-admin">
+    <div className="form-section-label">ДОСТУП ПОЛЬЗОВАТЕЛЕЙ</div>
+    {users === null ? <p className="privacy-note">Загружаем список…</p>
+      : users.length === 0 ? <p className="privacy-note">Пока никто не писал боту /start.</p>
+      : users.map((user) => <div className="access-row" key={user.user_id}>
+          <span>{user.first_name ?? "Без имени"}{user.username ? ` @${user.username}` : ""} · {user.user_id}</span>
+          <Button variant="outline" size="small" disabled={busyId === user.user_id} onClick={() => void toggle(user)}>
+            {user.access ? "Отозвать" : "Выдать доступ"}
+          </Button>
+        </div>)}
+  </div>
+}
+
+export function Settings({ open, required, config, hasKey, isAdmin = false, onListUsers, onSetAccess, onClose, onSave }: Props) {
   const [draft, setDraft] = useState<Config>(config ?? defaultConfig)
   const [desired, setDesired] = useState((config?.desired ?? []).join("\n"))
   const [flags, setFlags] = useState((config?.red_flags ?? []).join("\n"))
   const [key, setKey] = useState("")
   const [error, setError] = useState("")
   const [saving, setSaving] = useState(false)
+  const [initialSnapshot] = useState(() => JSON.stringify({ config: config ?? defaultConfig, desired: (config?.desired ?? []).join("\n"), flags: (config?.red_flags ?? []).join("\n") }))
+  const dirty = JSON.stringify({ config: draft, desired, flags }) !== initialSnapshot
+
+  function handleOpenChange(next: boolean) {
+    if (!next && !required && dirty && !window.confirm("Есть несохранённые изменения. Закрыть без сохранения?")) return
+    if (!next && !required) onClose()
+  }
 
   function set<K extends keyof Config>(field: K, value: Config[K]) {
     setDraft((current) => ({ ...current, [field]: value }))
@@ -44,7 +93,7 @@ export function Settings({ open, required, config, hasKey, onClose, onSave }: Pr
     }
   }
 
-  return <Dialog.Root open={open} onOpenChange={(next) => { if (!next && !required) onClose() }}>
+  return <Dialog.Root open={open} onOpenChange={handleOpenChange}>
     <Dialog.Portal>
       <Dialog.Overlay className="dialog-overlay" />
       <Dialog.Content className="settings-dialog" onEscapeKeyDown={(event) => { if (required) event.preventDefault() }} onPointerDownOutside={(event) => { if (required) event.preventDefault() }}>
@@ -82,7 +131,9 @@ export function Settings({ open, required, config, hasKey, onClose, onSave }: Pr
           </div>
           <label className="field">Ключ API {hasKey && <span className="key-status"><Check size={13} /> ключ сохранён</span>}<input type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)} placeholder={hasKey ? "Оставьте пустым, чтобы сохранить текущий" : "Вставьте ключ"} /></label>
           <p className="privacy-note"><LockKeyhole size={14} /> Ключ хранится локально и не отображается после сохранения.</p>
+          {required && <p className="privacy-note">После сохранения нажмите «Следить», и бот будет присылать сюда и в чат только самые интересные объявления с фото.</p>}
           {error && <p className="form-error" role="alert">{error}</p>}
+          {isAdmin && onListUsers && onSetAccess && <AccessAdmin onListUsers={onListUsers} onSetAccess={onSetAccess} />}
           <div className="dialog-footer">{!required && <Button variant="ghost" type="button" onClick={onClose}>Отмена</Button>}<Button type="submit" disabled={saving}>{saving ? "Сохраняем..." : "Сохранить настройки"}<ArrowRight size={16} /></Button></div>
         </form>
       </Dialog.Content>

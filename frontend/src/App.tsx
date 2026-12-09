@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { ArrowDownUp, ArrowRight, Bookmark, CheckCircle2, ChevronDown, CircleAlert, Clock3, Download, Grid2X2, LayoutDashboard, List, LoaderCircle, Moon, Plus, Radar, Search, Settings2, SlidersHorizontal, Sparkles, Square, Sun } from "lucide-react"
 import { Button } from "./components/ui/button"
-import { initTelegram, telegramInitData, telegramMainButton } from "./telegram"
+import { initTelegram, telegramBackButton, telegramInitData, telegramMainButton, telegramWebApp, watchTelegramChrome } from "./telegram"
 import { ListingCards, ListingDetail, ListingSkeletons, ListingTable, HistorySkeleton } from "./components/Listings"
 import { Settings } from "./components/Settings"
-import type { Bootstrap, Config, Job, Listing, Run, TelegramAuth } from "./types"
+import type { AccessUser, Bootstrap, Config, Job, Listing, Run, TelegramAuth } from "./types"
 
 type Page = "listings" | "favorites" | "history"
 type Filter = "all" | "interesting" | "clarify"
@@ -27,8 +27,10 @@ function phaseLabel(phase: string) {
 function App() {
   const [boot, setBoot] = useState<Bootstrap | null>(null)
   const [authToken, setAuthToken] = useState<string | null>(null)
-  const [tgUser, setTgUser] = useState<{ user_id: number; access: boolean } | null>(null)
+  const [tgUser, setTgUser] = useState<{ user_id: number; access: boolean; is_admin: boolean } | null>(null)
   const startScanRef = useRef<(() => Promise<void>) | null>(null)
+  const selectedRef = useRef<Listing | null>(null)
+  const pageRef = useRef<Page>("listings")
   const [results, setResults] = useState<{ path: string; items: Listing[] } | null>(null)
   const [runs, setRuns] = useState<Run[]>([])
   const [job, setJob] = useState<Job>(idleJob)
@@ -72,7 +74,7 @@ function App() {
           })
           if (cancelled) return
           setAuthToken(auth.token)
-          setTgUser({ user_id: auth.user_id, access: auth.access })
+          setTgUser({ user_id: auth.user_id, access: auth.access, is_admin: auth.is_admin })
           bearer = auth.token
         }
         const value = await request<Bootstrap>("/api/bootstrap", bearer)
@@ -216,7 +218,45 @@ function App() {
     } catch { setError("Не удалось обновить избранное.") }
   }
 
+  async function listAccessUsers(): Promise<AccessUser[]> {
+    const result = await request<{ users: AccessUser[] }>("/api/access/users", token ?? "")
+    return result.users
+  }
+
+  async function setUserAccess(userId: number, access: boolean): Promise<void> {
+    await request(access ? "/api/access/grant" : "/api/access/revoke", token ?? "", {
+      method: "POST",
+      body: JSON.stringify({ user_id: userId }),
+    })
+  }
+
   useEffect(() => { startScanRef.current = startScan })
+  useEffect(() => { selectedRef.current = selected })
+  useEffect(() => { pageRef.current = page })
+
+  useEffect(() => watchTelegramChrome(() => {
+    const scheme = telegramWebApp()?.colorScheme
+    if (scheme === "light" || scheme === "dark") setTheme(scheme)
+  }), [])
+
+  useEffect(() => {
+    if (!boot?.setup_completed) return
+    const button = telegramBackButton()
+    if (!button) return
+    const handler = () => {
+      if (selectedRef.current) setSelected(null)
+      else if (pageRef.current !== "listings") { setPage("listings"); setSelectedRun(null); setFilter("all") }
+    }
+    button.onClick?.(handler)
+    return () => { button.offClick?.(handler) }
+  }, [boot?.setup_completed])
+
+  useEffect(() => {
+    const button = telegramBackButton()
+    if (!button) return
+    if (selected || page !== "listings") button.show?.()
+    else button.hide?.()
+  }, [page, selected])
 
   useEffect(() => {
     if (!boot?.setup_completed) return
@@ -340,7 +380,7 @@ function App() {
         <div className="page-foot"><Sparkles size={14} /> Оценка помогает выбрать объявление для проверки. Решение остаётся за вами.</div>
       </div>
     </main>
-    {boot && settingsOpen && <Settings key={`${boot.setup_completed}-${settingsOpen}`} open={settingsOpen} required={settingsRequired} config={boot.config} hasKey={boot.has_key} onClose={() => setSettingsOpen(false)} onSave={saveSettings} />}
+    {boot && settingsOpen && <Settings key={`${boot.setup_completed}-${settingsOpen}`} open={settingsOpen} required={settingsRequired} config={boot.config} hasKey={boot.has_key} isAdmin={!!tgUser?.is_admin} onListUsers={listAccessUsers} onSetAccess={setUserAccess} onClose={() => setSettingsOpen(false)} onSave={saveSettings} />}
     <ListingDetail item={selected} close={() => setSelected(null)} toggle={toggleFavorite} />
     <nav className="mobile-nav" aria-label="Основная навигация">
       <button className={page === "listings" ? "mobile-nav-active" : ""} onClick={() => { setPage("listings"); setSelectedRun(null); setFilter("all") }}><LayoutDashboard size={20} /><span>Находки</span></button>

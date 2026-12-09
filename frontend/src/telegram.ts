@@ -5,6 +5,16 @@ type TelegramWebApp = {
   ready?: () => void
   expand?: () => void
   setHeaderColor?: (color: string) => void
+  onEvent?: (event: string, handler: () => void) => void
+  offEvent?: (event: string, handler: () => void) => void
+  safeAreaInset?: { top?: number; bottom?: number; left?: number; right?: number }
+  contentSafeAreaInset?: { top?: number; bottom?: number; left?: number; right?: number }
+  BackButton?: {
+    show?: () => void
+    hide?: () => void
+    onClick?: (handler: () => void) => void
+    offClick?: (handler: () => void) => void
+  }
   MainButton?: {
     setText?: (text: string) => void
     show?: () => void
@@ -54,4 +64,34 @@ export function initTelegram(): void {
 
 export function telegramMainButton() {
   return telegramWebApp()?.MainButton ?? null
+}
+
+export function telegramBackButton() {
+  return telegramWebApp()?.BackButton ?? null
+}
+
+export function applySafeAreas(): void {
+  const webApp = telegramWebApp()
+  if (!webApp) return
+  const root = document.documentElement.style
+  const content = webApp.contentSafeAreaInset ?? webApp.safeAreaInset
+  root.setProperty("--tg-content-top", `${content?.top ?? 0}px`)
+  root.setProperty("--tg-safe-bottom", `${webApp.safeAreaInset?.bottom ?? 0}px`)
+}
+
+/** Subscribes to theme and safe-area changes; returns an unsubscribe fn. */
+export function watchTelegramChrome(onTheme: () => void): () => void {
+  const webApp = telegramWebApp()
+  if (!webApp?.onEvent) return () => {}
+  const events: Array<[string, () => void]> = [
+    ["themeChanged", onTheme],
+    ["safeAreaChanged", applySafeAreas],
+    ["contentSafeAreaChanged", applySafeAreas],
+    ["viewportChanged", applySafeAreas],
+  ]
+  applySafeAreas()
+  for (const [event, handler] of events) webApp.onEvent(event, handler)
+  return () => {
+    for (const [event, handler] of events) webApp.offEvent?.(event, handler)
+  }
 }
