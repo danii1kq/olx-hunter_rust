@@ -21,8 +21,32 @@ use crate::service::{
     self, Progress, ProgressFn, ScanRequest, ServiceError, key_present, save_api_key,
 };
 use crate::storage::{self, RunSummary, StorageError};
+use crate::telegram::{self, TelegramSettings};
 
 const ACTIVE_PHASES: [&str; 4] = ["starting", "searching", "analyzing", "watching"];
+
+/// How the server is exposed: trusted loopback UI or public Telegram Mini App.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeMode {
+    Local,
+    Telegram,
+}
+
+impl RuntimeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Telegram => "telegram",
+        }
+    }
+}
+
+/// Authenticated Telegram identity attached to protected requests.
+#[derive(Debug, Clone)]
+pub struct TelegramContext {
+    pub user_id: i64,
+    pub is_admin: bool,
+}
 
 /// Mutable state of the current background job, polled by the UI.
 #[derive(Debug, Clone, Default)]
@@ -75,6 +99,8 @@ pub struct AppState {
     pub watch_stop: Arc<Mutex<Option<CancellationToken>>>,
     pub collector: Arc<dyn Collector>,
     pub analyser: Arc<dyn Analyser>,
+    pub mode: RuntimeMode,
+    pub telegram: Option<TelegramSettings>,
 }
 
 /// Construction options; tests inject mock collector and analyser.
@@ -83,6 +109,8 @@ pub struct AppOptions {
     pub host: String,
     pub collector: Arc<dyn Collector>,
     pub analyser: Arc<dyn Analyser>,
+    pub mode: RuntimeMode,
+    pub telegram: Option<TelegramSettings>,
 }
 
 #[derive(Debug)]
@@ -192,6 +220,8 @@ pub fn create_app(options: AppOptions) -> Router {
         host,
         collector,
         analyser,
+        mode,
+        telegram,
     } = options;
     let state = AppState {
         db_path: root.join("data").join("hunter.sqlite3"),
@@ -209,8 +239,13 @@ pub fn create_app(options: AppOptions) -> Router {
         watch_stop: Arc::new(Mutex::new(None)),
         collector,
         analyser,
+        mode,
+        telegram,
     };
-    Router::new()
+    let router = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/telegram/webhook", post(telegram_webhook))
+        .route("/api/telegram/auth", post(telegram_auth))
         .route("/api/bootstrap", get(bootstrap))
         .route("/api/settings", put(update_settings))
         .route("/api/scans", post(start_scan))
@@ -222,13 +257,22 @@ pub fn create_app(options: AppOptions) -> Router {
         .route("/api/runs/{run_id}/resume-analysis", post(resume_analysis))
         .route("/api/watch", post(start_watch))
         .route("/api/watch/stop", post(stop_watch))
+        .route("/api/access/users", get(access_users))
+        .route("/api/access/grant", post(access_grant))
+        .route("/api/access/revoke", post(access_revoke))
         .route("/", get(index))
-        .route("/assets/{*asset}", get(asset))
-        .layer(middleware::from_fn_with_state(
+        .route("/assets/{*asset}", get(asset));
+    match state.mode {
+        RuntimeMode::Local => router.layer(middleware::from_fn_with_state(
             state.clone(),
             local_security,
-        ))
-        .with_state(state)
+        )),
+        RuntimeMode::Telegram => router.layer(middleware::from_fn_with_state(
+            state.clone(),
+            telegram_security,
+        )),
+    }
+    .with_state(state)
 }
 
 fn constant_time_eq(left: &str, right: &str) -> bool {
@@ -275,7 +319,11 @@ async fn local_security(State(state): State<AppState>, request: Request, next: N
         }
     }
     let mut response = next.run(request).await;
-    let headers = response.headers_mut();
+    apply_security_headers(response.headers_mut());
+    response
+}
+
+fn apply_security_headers(headers: &mut axum::http::HeaderMap) {
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -293,12 +341,245 @@ async fn local_security(State(state): State<AppState>, request: Request, next: N
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+            "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; \
              img-src 'self' data: https://*.olxcdn.com; connect-src 'self'; \
              object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
         ),
     );
+}
+
+/// Guards the public Mini App API with Telegram sessions and the webhook
+/// with its shared secret. Static assets and `/healthz` stay public.
+async fn telegram_security(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path().to_string();
+    if path == "/telegram/webhook" {
+        if let Some(settings) = &state.telegram
+            && let Some(secret) = &settings.webhook_secret
+        {
+            let presented = request
+                .headers()
+                .get("x-telegram-bot-api-secret-token")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            if !constant_time_eq(presented, secret) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+        }
+        let mut response = next.run(request).await;
+        apply_security_headers(response.headers_mut());
+        return response;
+    }
+    if path.starts_with("/api/") && path != "/api/telegram/auth" {
+        let Some(settings) = &state.telegram else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let now = chrono::Utc::now().timestamp();
+        let presented = request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .unwrap_or_default()
+            .to_string();
+        let Some((user_id, epoch)) =
+            telegram::verify_session(&presented, &settings.session_secret, now)
+        else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        let db_path = state.db_path.clone();
+        let user = match service::db_call(&db_path, move |connection| {
+            Ok(storage::telegram_user(connection, user_id)?)
+        })
+        .await
+        {
+            Ok(user) => user,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+        let Some(user) = user else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        if !(user.access || user.is_admin) || user.session_epoch != epoch {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        request.extensions_mut().insert(TelegramContext {
+            user_id: user.user_id,
+            is_admin: user.is_admin,
+        });
+    }
+    let mut response = next.run(request).await;
+    apply_security_headers(response.headers_mut());
     response
+}
+
+async fn healthz(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({"ok": true, "mode": state.mode.as_str()}))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelegramAuthRequest {
+    init_data: String,
+}
+
+async fn telegram_auth(
+    State(state): State<AppState>,
+    Json(request): Json<TelegramAuthRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(settings) = &state.telegram else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Telegram не настроен"));
+    };
+    let now = chrono::Utc::now().timestamp();
+    let identity = telegram::validate_init_data(&request.init_data, &settings.bot_token, now)
+        .map_err(|error| ApiError::new(StatusCode::UNAUTHORIZED, error))?;
+    let force_admin = settings.is_admin(identity.user_id);
+    let username = identity.username.clone();
+    let first_name = identity.first_name.clone();
+    let user_id = identity.user_id;
+    service::db_call(&state.db_path, move |connection| {
+        storage::upsert_telegram_user(
+            connection,
+            user_id,
+            user_id,
+            username.as_deref(),
+            first_name.as_deref(),
+            force_admin,
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(ApiError::from)?;
+    let row = service::db_call(&state.db_path, move |connection| {
+        Ok(storage::telegram_user(connection, user_id)?)
+    })
+    .await
+    .map_err(ApiError::from)?
+    .ok_or_else(|| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "пользователь не сохранён",
+        )
+    })?;
+    let token = telegram::issue_session(
+        row.user_id,
+        row.session_epoch,
+        &settings.session_secret,
+        now,
+    );
+    Ok(Json(json!({
+        "token": token,
+        "user_id": row.user_id,
+        "access": row.access || row.is_admin,
+        "is_admin": row.is_admin,
+    })))
+}
+
+async fn telegram_webhook(
+    State(state): State<AppState>,
+    Json(update): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(settings) = state.telegram.clone() else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Telegram не настроен"));
+    };
+    if let Err(error) = telegram::handle_update(&settings, &state.db_path, &update).await {
+        eprintln!("Telegram webhook error: {error}");
+        return Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "webhook error",
+        ));
+    }
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccessUpdate {
+    user_id: i64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AccessQuery {
+    #[serde(default)]
+    pending: bool,
+}
+
+fn require_admin(
+    state: &AppState,
+    context: &Option<axum::Extension<TelegramContext>>,
+) -> Result<(), ApiError> {
+    if state.mode == RuntimeMode::Local {
+        return Ok(());
+    }
+    match context {
+        Some(axum::Extension(context)) if context.is_admin => Ok(()),
+        _ => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Требуется доступ владельца",
+        )),
+    }
+}
+
+async fn access_users(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+    Query(query): Query<AccessQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&state, &context)?;
+    let users = service::db_call(&state.db_path, move |connection| {
+        Ok(storage::list_telegram_users(connection, query.pending)?)
+    })
+    .await
+    .map_err(ApiError::from)?;
+    Ok(Json(json!({
+        "users": users.iter().map(|user| json!({
+            "user_id": user.user_id,
+            "chat_id": user.chat_id,
+            "username": user.username,
+            "first_name": user.first_name,
+            "access": user.access || user.is_admin,
+            "is_admin": user.is_admin,
+        })).collect::<Vec<_>>()
+    })))
+}
+
+async fn access_grant(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+    Json(update): Json<AccessUpdate>,
+) -> Result<Json<Value>, ApiError> {
+    set_access(&state, &context, update.user_id, true).await
+}
+
+async fn access_revoke(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+    Json(update): Json<AccessUpdate>,
+) -> Result<Json<Value>, ApiError> {
+    set_access(&state, &context, update.user_id, false).await
+}
+
+async fn set_access(
+    state: &AppState,
+    context: &Option<axum::Extension<TelegramContext>>,
+    user_id: i64,
+    access: bool,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(state, context)?;
+    let changed = service::db_call(&state.db_path, move |connection| {
+        Ok(storage::set_telegram_access(connection, user_id, access)?)
+    })
+    .await
+    .map_err(ApiError::from)?;
+    if !changed {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Пользователь не найден",
+        ));
+    }
+    Ok(Json(json!({"user_id": user_id, "access": access})))
 }
 
 async fn bootstrap(State(state): State<AppState>) -> Json<Value> {
@@ -315,6 +596,7 @@ async fn bootstrap(State(state): State<AppState>) -> Json<Value> {
     }
     Json(json!({
         "token": state.token.as_str(),
+        "mode": state.mode.as_str(),
         "setup_completed": setup_completed,
         "has_key": key_present(&state.env_path),
         "config": config,
@@ -778,11 +1060,38 @@ async fn asset(State(state): State<AppState>, AxumPath(asset): AxumPath<String>)
 pub async fn serve(root: PathBuf, bind: &str) -> anyhow::Result<()> {
     let db_path = root.join("data").join("hunter.sqlite3");
     service::prepare_database(db_path, true).await?;
+    let mode = match std::env::var("OLX_HUNTER_MODE")
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase()
+        .as_str()
+    {
+        "telegram" => RuntimeMode::Telegram,
+        _ => RuntimeMode::Local,
+    };
+    let telegram = match mode {
+        RuntimeMode::Telegram => Some(
+            TelegramSettings::from_env()
+                .map_err(|error| anyhow::anyhow!(error))?
+                .ok_or_else(|| anyhow::anyhow!("Для режима Telegram задайте TELEGRAM_BOT_TOKEN"))?,
+        ),
+        RuntimeMode::Local => None,
+    };
+    if mode == RuntimeMode::Telegram {
+        let settings = telegram.as_ref().expect("telegram settings checked above");
+        if settings.public_base_url.is_none() {
+            return Err(anyhow::anyhow!(
+                "Для режима Telegram задайте PUBLIC_BASE_URL (HTTPS)"
+            ));
+        }
+    }
     let app = create_app(AppOptions {
         root,
         host: bind.to_string(),
         collector: Arc::new(OlxCollector::new()),
         analyser: Arc::new(HttpAnalyser::new()),
+        mode,
+        telegram,
     });
     let listener = tokio::net::TcpListener::bind(bind).await?;
     println!("OLX Hunter запущен на http://{bind}");
@@ -803,6 +1112,8 @@ mod tests {
             host: "127.0.0.1:8765".into(),
             collector: Arc::new(crate::olx::OlxCollector::new()),
             analyser: Arc::new(HttpAnalyser::new()),
+            mode: RuntimeMode::Local,
+            telegram: None,
         })
     }
 
@@ -939,5 +1250,133 @@ mod tests {
         assert!(csv.contains("\"'=cmd|"));
         assert!(csv.contains("\"'+SUM(A1)\""));
         assert!(csv.contains("\"'@risk\""));
+    }
+
+    fn signed_init_data(bot_token: &str, user_id: i64, auth_date: i64) -> String {
+        let user = json!({"id": user_id, "first_name": "Admin"});
+        let mut pairs = [
+            ("auth_date".to_string(), auth_date.to_string()),
+            ("user".to_string(), user.to_string()),
+        ];
+        pairs.sort();
+        let data_check = pairs
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let secret = telegram::hmac_sha256(b"WebAppData", bot_token.as_bytes());
+        let mac = telegram::hmac_sha256(&secret, data_check.as_bytes());
+        let hash: String = mac.iter().map(|byte| format!("{byte:02x}")).collect();
+        let mut encoded: Vec<String> = pairs
+            .iter()
+            .map(|(key, value)| {
+                format!(
+                    "{}={}",
+                    url::form_urlencoded::byte_serialize(key.as_bytes()).collect::<String>(),
+                    url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>()
+                )
+            })
+            .collect();
+        encoded.push(format!("hash={hash}"));
+        encoded.join("&")
+    }
+
+    #[tokio::test]
+    async fn telegram_mode_requires_valid_session_and_webhook_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        storage::initialize(&dir.path().join("data").join("hunter.sqlite3")).unwrap();
+        let app = create_app(AppOptions {
+            root: dir.path().to_path_buf(),
+            host: "example.com".into(),
+            collector: Arc::new(crate::olx::OlxCollector::new()),
+            analyser: Arc::new(HttpAnalyser::new()),
+            mode: RuntimeMode::Telegram,
+            telegram: Some(TelegramSettings {
+                bot_token: "123:test-token".into(),
+                webhook_secret: Some("hook-secret".into()),
+                session_secret: "session-secret".into(),
+                public_base_url: Some("https://example.com".into()),
+                admin_ids: vec![42],
+            }),
+        });
+
+        let unauthenticated = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/runs")
+                    .header("Host", "example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+
+        let bad_webhook = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/telegram/webhook")
+                    .header("Host", "example.com")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_webhook.status(), StatusCode::FORBIDDEN);
+
+        let now = chrono::Utc::now().timestamp();
+        let raw = signed_init_data("123:test-token", 42, now);
+        let tampered = format!("{raw}x");
+        let bad_auth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/telegram/auth")
+                    .header("Host", "example.com")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(json!({"init_data": tampered}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_auth.status(), StatusCode::UNAUTHORIZED);
+
+        let auth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/telegram/auth")
+                    .header("Host", "example.com")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(json!({"init_data": raw}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth.status(), StatusCode::OK);
+        let body = body_json(auth).await;
+        assert_eq!(body["access"], true);
+        assert_eq!(body["is_admin"], true);
+        let token = body["token"].as_str().unwrap().to_string();
+
+        let authorized = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/runs")
+                    .header("Host", "example.com")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authorized.status(), StatusCode::OK);
     }
 }
