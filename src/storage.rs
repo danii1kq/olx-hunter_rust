@@ -13,6 +13,7 @@ use thiserror::Error;
 
 use crate::config::Config;
 use crate::listing::{Listing, matches_query, olx_id};
+use sha2::{Digest, Sha256};
 
 pub const SCHEMA_VERSION: i64 = 6;
 
@@ -323,6 +324,7 @@ fn snapshot_json(listing: &Listing) -> String {
         "city": listing.city,
         "published_at": listing.published_at,
         "image_url": listing.image_url,
+        "attributes": listing.attributes,
     })
     .to_string()
 }
@@ -1089,15 +1091,37 @@ pub fn unnotified_items(
                 pros: string_list(result.get("pros")),
                 risks: string_list(result.get("risks")),
                 market: None,
+                analysis_key: hex::encode(Sha256::digest(
+                    format!(
+                        "{}|{}",
+                        snapshot
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                        result
+                    )
+                    .as_bytes(),
+                )),
+                attributes: snapshot
+                    .get("attributes")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default(),
             },
         ));
     }
     Ok(items)
 }
 
-/// Prices of the latest snapshot of every listing in a city whose title
-/// matches the query; the market sample for local median computation.
-pub fn market_prices(connection: &Connection, city: &str, query: &str) -> StorageResult<Vec<i64>> {
+/// Comparable price sample for one listing. Prefers candidates whose
+/// snapshot attributes all match the target listing; falls back to the
+/// city+query sample and reports which scope was used.
+pub fn market_sample(
+    connection: &Connection,
+    city: &str,
+    query: &str,
+    target_attributes: &serde_json::Map<String, Value>,
+) -> StorageResult<(Vec<i64>, &'static str)> {
     let mut statement = connection.prepare(
         "SELECT i.snapshot FROM run_items i JOIN listings l ON l.id=i.listing_id
          WHERE i.run_id=(SELECT max(j.run_id) FROM run_items j WHERE j.listing_id=l.id)",
@@ -1105,7 +1129,8 @@ pub fn market_prices(connection: &Connection, city: &str, query: &str) -> Storag
     let snapshots = statement
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    let mut prices = Vec::new();
+    let mut city_prices = Vec::new();
+    let mut spec_prices = Vec::new();
     for snapshot in snapshots {
         let snapshot: Value = serde_json::from_str(&snapshot).unwrap_or(Value::Null);
         let same_city = snapshot
@@ -1116,15 +1141,117 @@ pub fn market_prices(connection: &Connection, city: &str, query: &str) -> Storag
             .get("title")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if same_city
-            && matches_query(title, query)
-            && let Some(price) = snapshot.get("price_kzt").and_then(Value::as_i64)
-            && price > 0
-        {
-            prices.push(price);
+        let Some(price) = snapshot
+            .get("price_kzt")
+            .and_then(Value::as_i64)
+            .filter(|price| *price > 0)
+        else {
+            continue;
+        };
+        if !same_city || !matches_query(title, query) {
+            continue;
+        }
+        city_prices.push(price);
+        let attributes = snapshot.get("attributes").and_then(Value::as_object);
+        let matches_spec = !target_attributes.is_empty()
+            && target_attributes.iter().all(|(key, value)| {
+                attributes
+                    .and_then(|attrs| attrs.get(key))
+                    .is_some_and(|candidate| candidate == value)
+            });
+        if matches_spec {
+            spec_prices.push(price);
         }
     }
-    Ok(prices)
+    if spec_prices.len() >= 10 {
+        Ok((spec_prices, "spec"))
+    } else {
+        Ok((city_prices, "city"))
+    }
+}
+
+/// One queued Telegram delivery.
+#[derive(Debug, Clone)]
+pub struct OutboxRow {
+    pub id: i64,
+    pub recipient_user_id: i64,
+    pub analysis_key: String,
+    pub run_id: i64,
+    pub listing_id: i64,
+    pub status: String,
+    pub telegram_message_id: Option<i64>,
+    pub attempts: i64,
+}
+
+/// Queues a delivery unless the same user+analysis was already queued.
+pub fn enqueue_outbox(
+    connection: &Connection,
+    recipient_user_id: i64,
+    analysis_key: &str,
+    run_id: i64,
+    listing_id: i64,
+) -> StorageResult<()> {
+    let now = timestamp();
+    connection.execute(
+        "INSERT OR IGNORE INTO telegram_outbox(recipient_user_id,analysis_key,run_id,listing_id,status,created_at,updated_at)
+         VALUES (?,?,?,?,'pending',?,?)",
+        params![recipient_user_id, analysis_key, run_id, listing_id, now, now],
+    )?;
+    Ok(())
+}
+
+pub fn pending_outbox(
+    connection: &Connection,
+    recipient_user_id: i64,
+    run_id: i64,
+) -> StorageResult<Vec<OutboxRow>> {
+    let mut statement = connection.prepare(
+        "SELECT id, recipient_user_id, analysis_key, run_id, listing_id, status, telegram_message_id, attempts
+         FROM telegram_outbox
+         WHERE recipient_user_id=? AND run_id=? AND status IN ('pending', 'failed')
+         ORDER BY id",
+    )?;
+    let rows = statement
+        .query_map(params![recipient_user_id, run_id], |row| {
+            Ok(OutboxRow {
+                id: row.get(0)?,
+                recipient_user_id: row.get(1)?,
+                analysis_key: row.get(2)?,
+                run_id: row.get(3)?,
+                listing_id: row.get(4)?,
+                status: row.get(5)?,
+                telegram_message_id: row.get(6)?,
+                attempts: row.get(7)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn mark_outbox_sent(
+    connection: &Connection,
+    outbox_id: i64,
+    telegram_message_id: i64,
+) -> StorageResult<()> {
+    connection.execute(
+        "UPDATE telegram_outbox SET status='sent', telegram_message_id=?, attempts=attempts+1, last_error=NULL, updated_at=? WHERE id=?",
+        params![telegram_message_id, timestamp(), outbox_id],
+    )?;
+    Ok(())
+}
+
+pub fn record_outbox_failure(
+    connection: &Connection,
+    outbox_id: i64,
+    error: &str,
+    blocked: bool,
+) -> StorageResult<()> {
+    let status = if blocked { "blocked" } else { "failed" };
+    connection.execute(
+        "UPDATE telegram_outbox SET status=?, attempts=attempts+1, last_error=?, updated_at=? WHERE id=?",
+        params![status, error, timestamp(), outbox_id],
+    )?;
+    Ok(())
 }
 
 fn string_list(value: Option<&Value>) -> Vec<String> {

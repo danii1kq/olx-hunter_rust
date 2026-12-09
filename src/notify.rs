@@ -33,6 +33,8 @@ pub struct NotifyItem {
     pub risks: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub market: Option<MarketStats>,
+    pub analysis_key: String,
+    pub attributes: serde_json::Map<String, Value>,
 }
 
 /// Local price statistics over comparable listings; never model-invented.
@@ -42,29 +44,44 @@ pub struct MarketStats {
     pub low: i64,
     pub high: i64,
     pub count: usize,
+    /// `"spec"` when attributes matched, otherwise the wider `"city"` sample.
+    pub scope: String,
 }
 
-/// Median and interquartile range; `None` below ten comparable samples.
-pub fn market_stats(prices: &[i64]) -> Option<MarketStats> {
+/// Median and interquartile range over IQR-filtered prices; `None` below
+/// ten comparable samples after outlier removal.
+pub fn market_stats(prices: &[i64], scope: &str) -> Option<MarketStats> {
     if prices.len() < 10 {
         return None;
     }
     let mut sorted = prices.to_vec();
     sorted.sort_unstable();
-    let percentile = |p: f64| -> i64 {
+    let percentile = |sorted: &[i64], p: f64| -> i64 {
         let index = ((sorted.len() - 1) as f64 * p).round() as usize;
         sorted[index.min(sorted.len() - 1)]
     };
-    let median = if sorted.len() % 2 == 1 {
-        sorted[sorted.len() / 2]
+    let q1 = percentile(&sorted, 0.25);
+    let q3 = percentile(&sorted, 0.75);
+    let iqr = q3 - q1;
+    let filtered: Vec<i64> = sorted
+        .iter()
+        .copied()
+        .filter(|price| *price >= q1 - 2 * iqr && *price <= q3 + 2 * iqr)
+        .collect();
+    if filtered.len() < 10 {
+        return None;
+    }
+    let median = if filtered.len() % 2 == 1 {
+        filtered[filtered.len() / 2]
     } else {
-        (sorted[sorted.len() / 2 - 1] + sorted[sorted.len() / 2]) / 2
+        (filtered[filtered.len() / 2 - 1] + filtered[filtered.len() / 2]) / 2
     };
     Some(MarketStats {
         median,
-        low: percentile(0.25),
-        high: percentile(0.75),
-        count: sorted.len(),
+        low: percentile(&filtered, 0.25),
+        high: percentile(&filtered, 0.75),
+        count: filtered.len(),
+        scope: scope.to_string(),
     })
 }
 
@@ -83,10 +100,10 @@ fn valid_photo_url(value: &str) -> bool {
 fn listing_markup(run_id: i64, item: &NotifyItem) -> Value {
     let mut rows = Vec::new();
     if item.url.starts_with("https://") {
-        rows.push(json!([{"text": "Открыть на OLX", "url": item.url}]));
+        rows.push(json!([{"text": "ÐžÑ‚ÐºÑ€Ñ‹Ñ‚ÑŒ Ð½Ð° OLX", "url": item.url}]));
     }
     rows.push(json!([{
-        "text": "В избранное",
+        "text": "Ð’ Ð¸Ð·Ð±Ñ€Ð°Ð½Ð½Ð¾Ðµ",
         "callback_data": format!("fav:{run_id}:{}", item.id)
     }]));
     json!({"inline_keyboard": rows})
@@ -96,41 +113,56 @@ fn listing_markup(run_id: i64, item: &NotifyItem) -> Value {
 pub fn photo_caption(item: &NotifyItem) -> String {
     let price = item
         .price_kzt
-        .map(|price| format!("{price} ₸"))
-        .unwrap_or_else(|| "цена не указана".into());
-    let city = item.city.as_deref().unwrap_or("город не указан");
+        .map(|price| format!("{price} â‚¸"))
+        .unwrap_or_else(|| "Ñ†ÐµÐ½Ð° Ð½Ðµ ÑƒÐºÐ°Ð·Ð°Ð½Ð°".into());
+    let city = item
+        .city
+        .as_deref()
+        .unwrap_or("Ð³Ð¾Ñ€Ð¾Ð´ Ð½Ðµ ÑƒÐºÐ°Ð·Ð°Ð½");
     let mut caption = format!(
-        "🔥 Оценка {}/10 · {price}\n{} ({city})",
+        "ðŸ”¥ ÐžÑ†ÐµÐ½ÐºÐ° {}/10 Â· {price}\n{} ({city})",
         item.score, item.title
     );
     if !item.summary.trim().is_empty() {
         caption.push_str(&format!("\n\n{}", item.summary.trim()));
     }
     if !item.pros.is_empty() {
-        caption.push_str(&format!("\n\nПочему: {}", item.pros.join("; ")));
+        caption.push_str(&format!("\n\nÐŸÐ¾Ñ‡ÐµÐ¼Ñƒ: {}", item.pros.join("; ")));
     }
     if !item.risks.is_empty() {
-        caption.push_str(&format!("\nРиски: {}", item.risks.join("; ")));
+        caption.push_str(&format!("\nÐ Ð¸ÑÐºÐ¸: {}", item.risks.join("; ")));
     }
     if let Some(market) = &item.market {
+        let scope_note = if market.scope == "spec" {
+            "Ð¿Ð¾Ñ…Ð¾Ð¶Ð¸Ñ… Ñ Ñ‚ÐµÐ¼Ð¸ Ð¶Ðµ Ñ…Ð°Ñ€Ð°ÐºÑ‚ÐµÑ€Ð¸ÑÑ‚Ð¸ÐºÐ°Ð¼Ð¸"
+        } else {
+            "Ð¿Ð¾ Ð·Ð°Ð¿Ñ€Ð¾ÑÑƒ Ð² Ñ€ÐµÐ³Ð¸Ð¾Ð½Ðµ"
+        };
         caption.push_str(&format!(
-            "\n📊 Медиана в регионе: ~{} ₸ ({}–{}, выборка {})",
+            "\nðŸ“Š ÐœÐµÐ´Ð¸Ð°Ð½Ð° {scope_note}: ~{} â‚¸ ({}â€“{}, Ð²Ñ‹Ð±Ð¾Ñ€ÐºÐ° {})",
             market.median, market.low, market.high, market.count
         ));
+        if let Some(price) = item.price_kzt
+            && market.median > 0
+            && price < market.median
+        {
+            let percent = (market.median - price) * 100 / market.median;
+            caption.push_str(&format!(
+                "\nÐ¦ÐµÐ½Ð° Ð½Ð¸Ð¶Ðµ Ð¼ÐµÐ´Ð¸Ð°Ð½Ñ‹ Ð½Ð° {percent}%."
+            ));
+        }
     }
     if caption.chars().count() > 1020 {
-        caption = format!("{}…", caption.chars().take(1019).collect::<String>());
+        caption = format!("{}â€¦", caption.chars().take(1019).collect::<String>());
     }
     caption
 }
 
-fn telegram_settings() -> Option<(String, String)> {
-    let token = std::env::var("TELEGRAM_BOT_TOKEN").ok()?.trim().to_string();
-    let chat = std::env::var("TELEGRAM_CHAT_ID").ok()?.trim().to_string();
-    if token.is_empty() || chat.is_empty() {
-        return None;
-    }
-    Some((token, chat))
+fn telegram_token() -> Option<String> {
+    std::env::var("TELEGRAM_BOT_TOKEN")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 fn webhook_url() -> Option<String> {
@@ -148,7 +180,7 @@ fn webhook_url() -> Option<String> {
 /// Builds the Telegram message body without HTML or Markdown.
 pub fn telegram_text(run_id: i64, items: &[NotifyItem]) -> String {
     let mut text = format!(
-        "OLX Hunter: новых объявлений в подборке - {} (запуск {run_id}).",
+        "OLX Hunter: Ð½Ð¾Ð²Ñ‹Ñ… Ð¾Ð±ÑŠÑÐ²Ð»ÐµÐ½Ð¸Ð¹ Ð² Ð¿Ð¾Ð´Ð±Ð¾Ñ€ÐºÐµ - {} (Ð·Ð°Ð¿ÑƒÑÐº {run_id}).",
         items.len()
     );
     for item in items {
@@ -159,19 +191,19 @@ pub fn telegram_text(run_id: i64, items: &[NotifyItem]) -> String {
 
 fn telegram_item_block(item: &NotifyItem) -> String {
     let mut block = format!(
-        "\n• {}/10 {} - {}",
+        "\nâ€¢ {}/10 {} - {}",
         item.score,
         item.title,
         item.price_kzt
-            .map(|price| format!("{price} ₸"))
-            .unwrap_or_else(|| "цена не указана".into())
+            .map(|price| format!("{price} â‚¸"))
+            .unwrap_or_else(|| "Ñ†ÐµÐ½Ð° Ð½Ðµ ÑƒÐºÐ°Ð·Ð°Ð½Ð°".into())
     );
     if !item.url.is_empty() {
         block.push_str(&format!("\n  {}", item.url));
     }
     if let Some(market) = &item.market {
         block.push_str(&format!(
-            "\n  Медиана по региону: ~{} ₸ (выборка {})",
+            "\n  ÐœÐµÐ´Ð¸Ð°Ð½Ð° Ð¿Ð¾ Ñ€ÐµÐ³Ð¸Ð¾Ð½Ñƒ: ~{} â‚¸ (Ð²Ñ‹Ð±Ð¾Ñ€ÐºÐ° {})",
             market.median, market.count
         ));
     }
@@ -183,7 +215,7 @@ fn telegram_item_block(item: &NotifyItem) -> String {
 pub fn telegram_messages(run_id: i64, items: &[NotifyItem]) -> Vec<String> {
     const LIMIT: usize = 4000;
     let header = format!(
-        "OLX Hunter: новых объявлений в подборке - {} (запуск {run_id}).",
+        "OLX Hunter: Ð½Ð¾Ð²Ñ‹Ñ… Ð¾Ð±ÑŠÑÐ²Ð»ÐµÐ½Ð¸Ð¹ Ð² Ð¿Ð¾Ð´Ð±Ð¾Ñ€ÐºÐµ - {} (Ð·Ð°Ð¿ÑƒÑÐº {run_id}).",
         items.len()
     );
     let mut messages = Vec::new();
@@ -214,64 +246,39 @@ fn http_client() -> Result<reqwest::Client, String> {
         .map_err(|error| error.to_string())
 }
 
-async fn send_telegram(
-    token: &str,
-    chat_id: &str,
+async fn send_one(
+    client: &BotClient,
+    chat_id: i64,
     run_id: i64,
-    items: &[NotifyItem],
-) -> Result<(), String> {
-    let client = BotClient::new(token)?;
-    let chat_id_i64: i64 = chat_id
-        .trim()
-        .parse()
-        .map_err(|_| "TELEGRAM_CHAT_ID должен быть числом".to_string())?;
-    let mut text_fallback: Vec<NotifyItem> = Vec::new();
-    let mut first_error: Option<String> = None;
-    for item in items {
-        let photo = item.image_url.as_deref().filter(|url| valid_photo_url(url));
-        match photo {
-            Some(photo_url) => {
-                match client
-                    .send_photo(
-                        chat_id_i64,
-                        photo_url,
-                        &photo_caption(item),
-                        Some(listing_markup(run_id, item)),
-                    )
-                    .await
-                {
-                    Ok(_) => {}
-                    Err(error) => {
-                        if first_error.is_none() {
-                            first_error = Some(error);
-                        }
-                        text_fallback.push(item.clone());
-                    }
-                }
-            }
-            None => text_fallback.push(item.clone()),
-        }
+    item: &NotifyItem,
+) -> Result<i64, String> {
+    if let Some(photo_url) = item.image_url.as_deref().filter(|url| valid_photo_url(url))
+        && let Ok(result) = client
+            .send_photo(
+                chat_id,
+                photo_url,
+                &photo_caption(item),
+                Some(listing_markup(run_id, item)),
+            )
+            .await
+    {
+        return Ok(result
+            .get("message_id")
+            .and_then(Value::as_i64)
+            .unwrap_or(0));
     }
-    if !text_fallback.is_empty() {
-        let url = format!("https://api.telegram.org/bot{token}/sendMessage");
-        for text in telegram_messages(run_id, &text_fallback) {
-            let response = http_client()?
-                .post(&url)
-                .json(&json!({"chat_id": chat_id, "text": text, "disable_web_page_preview": true}))
-                .send()
-                .await
-                .map_err(|error| error.to_string())?;
-            if !response.status().is_success() && first_error.is_none() {
-                first_error = Some(format!("Telegram вернул HTTP {}", response.status()));
-            }
-        }
-    }
-    match first_error {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    let result = client
+        .send_message(
+            chat_id,
+            telegram_item_block(item).trim(),
+            Some(listing_markup(run_id, item)),
+        )
+        .await?;
+    Ok(result
+        .get("message_id")
+        .and_then(Value::as_i64)
+        .unwrap_or(0))
 }
-
 async fn send_webhook(url: &str, run_id: i64, items: &[NotifyItem]) -> Result<(), String> {
     let response = http_client()?
         .post(url)
@@ -282,15 +289,46 @@ async fn send_webhook(url: &str, run_id: i64, items: &[NotifyItem]) -> Result<()
     if response.status().is_success() {
         Ok(())
     } else {
-        Err(format!("Webhook вернул HTTP {}", response.status()))
+        Err(format!("Webhook Ð²ÐµÑ€Ð½ÑƒÐ» HTTP {}", response.status()))
     }
 }
 
 /// Delivers pending shortlist items, if a transport is configured.
-pub async fn notify_new_items(db_path: &Path, run_id: i64) -> Result<(), String> {
-    let telegram = telegram_settings();
+/// Delivers pending shortlist items through a per-recipient outbox, so a
+/// retry never resends an already delivered card. In Telegram mode the
+/// recipient is the run owner; locally the legacy TELEGRAM_CHAT_ID is used.
+pub async fn notify_new_items(
+    db_path: &Path,
+    run_id: i64,
+    owner_user_id: Option<i64>,
+) -> Result<(), String> {
+    let token = telegram_token();
     let webhook = webhook_url();
-    if telegram.is_none() && webhook.is_none() {
+    let mut recipients: Vec<(i64, i64)> = Vec::new();
+    if token.is_some() {
+        match owner_user_id {
+            Some(user_id) => {
+                let row = db_call(db_path, move |connection| {
+                    Ok(storage::telegram_user(connection, user_id)?)
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+                if let Some(row) = row {
+                    recipients.push((user_id, row.chat_id));
+                }
+            }
+            None => {
+                if let Ok(chat_id) = std::env::var("TELEGRAM_CHAT_ID")
+                    .unwrap_or_default()
+                    .trim()
+                    .parse::<i64>()
+                {
+                    recipients.push((0, chat_id));
+                }
+            }
+        }
+    }
+    if recipients.is_empty() && webhook.is_none() {
         return Ok(());
     }
     let items = db_call(db_path, move |connection| {
@@ -303,35 +341,98 @@ pub async fn notify_new_items(db_path: &Path, run_id: i64) -> Result<(), String>
     }
     let mut payload: Vec<NotifyItem> = items.iter().map(|(_, item)| item.clone()).collect();
     // Regional median comes from local comparable listings, never from the model.
-    let market = {
+    let markets: Vec<Option<MarketStats>> = {
+        let targets = payload.clone();
         let market_db = db_path.to_path_buf();
         db_call(&market_db, move |connection| {
             let Some(run) = storage::find_run(connection, run_id)? else {
-                return Ok(None);
+                return Ok(Vec::new());
             };
             let Ok(config) = Config::from_profile_json(&run.profile) else {
-                return Ok(None);
+                return Ok(Vec::new());
             };
-            let prices = storage::market_prices(connection, &config.city, &config.query)?;
-            Ok(market_stats(&prices))
+            let mut stats = Vec::new();
+            for item in &targets {
+                let (prices, scope) = storage::market_sample(
+                    connection,
+                    &config.city,
+                    &config.query,
+                    &item.attributes,
+                )?;
+                stats.push(market_stats(&prices, scope));
+            }
+            Ok(stats)
         })
         .await
-        .ok()
-        .flatten()
+        .unwrap_or_default()
     };
-    if let Some(market) = &market {
-        for item in payload.iter_mut() {
-            item.market = Some(market.clone());
-        }
+    for (item, market) in payload.iter_mut().zip(markets) {
+        item.market = market;
     }
-    // Every configured transport gets the items; they are marked delivered
-    // only when all of them succeeded.
+
     let mut first_error: Option<String> = None;
-    if let Some((token, chat_id)) = &telegram
-        && let Err(error) = send_telegram(token, chat_id, run_id, &payload).await
-        && first_error.is_none()
-    {
-        first_error = Some(error);
+    if let Some(token) = &token {
+        let client = BotClient::new(token)?;
+        for (recipient_key, chat_id) in &recipients {
+            let enqueue_items = payload.clone();
+            let key = *recipient_key;
+            db_call(db_path, move |connection| {
+                for item in &enqueue_items {
+                    storage::enqueue_outbox(connection, key, &item.analysis_key, run_id, item.id)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            let pending_db = db_path.to_path_buf();
+            let pending = db_call(&pending_db, move |connection| {
+                Ok(storage::pending_outbox(connection, key, run_id)?)
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            for row in pending {
+                let Some(item) = payload
+                    .iter()
+                    .find(|item| item.id == row.listing_id)
+                    .cloned()
+                else {
+                    continue;
+                };
+                match send_one(&client, *chat_id, run_id, &item).await {
+                    Ok(message_id) => {
+                        let outbox_id = row.id;
+                        let listing_id = row.listing_id;
+                        db_call(db_path, move |connection| {
+                            storage::mark_outbox_sent(connection, outbox_id, message_id)?;
+                            storage::mark_notified(connection, run_id, &[listing_id])?;
+                            Ok(())
+                        })
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    }
+                    Err(error) => {
+                        let blocked = error.contains("bot was blocked")
+                            || error.contains("user is deactivated")
+                            || error.contains("chat not found");
+                        let outbox_id = row.id;
+                        let error_text = error.clone();
+                        let _ = db_call(db_path, move |connection| {
+                            storage::record_outbox_failure(
+                                connection,
+                                outbox_id,
+                                &error_text,
+                                blocked,
+                            )?;
+                            Ok(())
+                        })
+                        .await;
+                        if !blocked && first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
+                }
+            }
+        }
     }
     if let Some(url) = &webhook
         && let Err(error) = send_webhook(url, run_id, &payload).await
@@ -339,19 +440,11 @@ pub async fn notify_new_items(db_path: &Path, run_id: i64) -> Result<(), String>
     {
         first_error = Some(error);
     }
-    if let Some(error) = first_error {
-        return Err(error);
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
-    let ids: Vec<i64> = items.into_iter().map(|(id, _)| id).collect();
-    db_call(db_path, move |connection| {
-        storage::mark_notified(connection, run_id, &ids)?;
-        Ok(())
-    })
-    .await
-    .map_err(|error| error.to_string())?;
-    Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,21 +456,25 @@ mod tests {
             price_kzt: Some(170_000),
             score: 8,
             verdict: "inspect".into(),
-            summary: "Проверить".into(),
+            summary: "ÐŸÑ€Ð¾Ð²ÐµÑ€Ð¸Ñ‚ÑŒ".into(),
             url: format!("https://www.olx.kz/d/obyavlenie/x-ID{index}.html"),
             image_url: None,
-            city: Some("Алматы".into()),
+            city: Some("ÐÐ»Ð¼Ð°Ñ‚Ñ‹".into()),
             pros: vec!["SSD 512".into()],
             risks: vec![],
             market: None,
+            analysis_key: format!("key-{index}"),
+            attributes: serde_json::Map::new(),
         }
     }
 
     #[test]
     fn telegram_text_is_plain_and_complete() {
         let text = telegram_text(7, &[item(1), item(2)]);
-        assert!(text.starts_with("OLX Hunter: новых объявлений в подборке - 2 (запуск 7)."));
-        assert!(text.contains("8/10 ThinkPad 1 - 170000 ₸"));
+        assert!(text.starts_with(
+            "OLX Hunter: Ð½Ð¾Ð²Ñ‹Ñ… Ð¾Ð±ÑŠÑÐ²Ð»ÐµÐ½Ð¸Ð¹ Ð² Ð¿Ð¾Ð´Ð±Ð¾Ñ€ÐºÐµ - 2 (Ð·Ð°Ð¿ÑƒÑÐº 7)."
+        ));
+        assert!(text.contains("8/10 ThinkPad 1 - 170000 â‚¸"));
         assert!(text.contains("https://www.olx.kz/d/obyavlenie/x-ID2.html"));
         assert!(!text.contains('<'));
     }
@@ -386,7 +483,7 @@ mod tests {
     fn telegram_messages_stay_below_the_platform_limit() {
         let items: Vec<NotifyItem> = (0..30)
             .map(|index| NotifyItem {
-                title: format!("{} {index}", "Заголовок ".repeat(30)),
+                title: format!("{} {index}", "Ð—Ð°Ð³Ð¾Ð»Ð¾Ð²Ð¾Ðº ".repeat(30)),
                 ..item(index)
             })
             .collect();
@@ -403,15 +500,15 @@ mod tests {
 
     #[test]
     fn market_stats_needs_ten_samples_and_caption_fits() {
-        assert!(market_stats(&[100; 9]).is_none());
+        assert!(market_stats(&[100; 9], "city").is_none());
         let prices: Vec<i64> = (1..=10).map(|value| value * 10_000).collect();
-        let stats = market_stats(&prices).unwrap();
+        let stats = market_stats(&prices, "spec").unwrap();
         assert_eq!(stats.median, 55_000);
         assert_eq!(stats.count, 10);
         let mut rich = item(1);
         rich.market = Some(stats);
         let caption = photo_caption(&rich);
-        assert!(caption.contains("Медиана"));
+        assert!(caption.contains("ÐœÐµÐ´Ð¸Ð°Ð½Ð°"));
         let mut long = item(1);
         long.summary = "x".repeat(2000);
         assert!(photo_caption(&long).chars().count() <= 1024);
@@ -429,7 +526,7 @@ mod tests {
         storage::initialize(&db_path).unwrap();
         let mut connection = storage::connect(&db_path).unwrap();
         let config = crate::config::Config::from_toml(
-            "query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n",
+            "query = \"ThinkPad\"\ncity = \"ÐÐ»Ð¼Ð°Ñ‚Ñ‹\"\nmax_price_kzt = 200000\n",
         )
         .unwrap();
         let run_id = storage::start_run(&mut connection, &config, None).unwrap();

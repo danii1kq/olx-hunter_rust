@@ -394,7 +394,7 @@ pub async fn run_scan(
     })
     .await?;
     let (partial, message) = finish_run(&db_path, run_id, analysis).await?;
-    if let Err(error) = crate::notify::notify_new_items(&db_path, run_id).await {
+    if let Err(error) = crate::notify::notify_new_items(&db_path, run_id, owner_user_id).await {
         eprintln!("Уведомление не отправлено: {error}");
     }
     if keep_open {
@@ -1045,7 +1045,7 @@ pub async fn resume_analysis(
 ) -> Result<(bool, Option<String>), ServiceError> {
     let progress = progress.unwrap_or_else(no_progress);
     let _lock = ScanLock::acquire(&db_path.parent().unwrap_or(Path::new(".")).join("scan.lock"))?;
-    let (config, ids) = db_call(&db_path, move |connection| {
+    let (config, ids, owner_user_id) = db_call(&db_path, move |connection| {
         let run = storage::find_run(connection, run_id)?
             .ok_or_else(|| ServiceError::Message("Запуск не найден".into()))?;
         let config = Config::from_profile_json(&run.profile).map_err(ServiceError::Message)?;
@@ -1064,7 +1064,7 @@ pub async fn resume_analysis(
             ));
         }
         storage::reset_run_for_resume(connection, run_id)?;
-        Ok((config, ids))
+        Ok((config, ids, run.owner_user_id))
     })
     .await?;
     progress(Progress {
@@ -1095,7 +1095,7 @@ pub async fn resume_analysis(
     )
     .await;
     let (partial, message) = finish_run(&db_path, run_id, outcome).await?;
-    if let Err(error) = crate::notify::notify_new_items(&db_path, run_id).await {
+    if let Err(error) = crate::notify::notify_new_items(&db_path, run_id, owner_user_id).await {
         eprintln!("Уведомление не отправлено: {error}");
     }
     progress(Progress {
