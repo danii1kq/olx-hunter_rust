@@ -75,6 +75,11 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Создать резервную копию базы SQLite
+    Backup {
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Управление доступом пользователей Telegram
     Access {
         #[command(subcommand)]
@@ -252,6 +257,17 @@ async fn main() -> Result<()> {
             std::fs::write(&temporary, csv)?;
             std::fs::rename(&temporary, &output)?;
             println!("Отчёт сохранён: {}", output.display());
+            Ok(())
+        }
+        Command::Backup { output } => {
+            service::prepare_database(db.clone(), false).await?;
+            let backup_path = output.clone();
+            service::db_call(&db, move |connection| {
+                storage::backup_to(connection, &backup_path)?;
+                Ok(())
+            })
+            .await?;
+            println!("Резервная копия сохранена: {}", output.display());
             Ok(())
         }
         Command::Access { action } => {

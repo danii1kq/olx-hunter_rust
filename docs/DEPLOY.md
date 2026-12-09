@@ -74,10 +74,11 @@ docker compose exec app ./olx-hunter access revoke 123456789
 ## 7. Бэкап
 
 ```bash
-docker compose stop app
-docker run --rm -v "$PWD/backups:/backup" -v olx-hunter_app-data:/data alpine cp /data/hunter.sqlite3 /backup/hunter-$(date +%F).sqlite3
-docker compose start app
+docker compose exec app ./olx-hunter backup --output data/backups/hunter.sqlite3
+docker cp olx-hunter:/app/data/backups/hunter.sqlite3 ./hunter-backup.sqlite3
 ```
+
+Восстановление: остановите приложение, замените файл БД в volume (`docker cp` в контейнер после остановки) и запустите снова. Миграция схемы выполнится автоматически при старте.
 
 ## Локальный режим без сервера
 

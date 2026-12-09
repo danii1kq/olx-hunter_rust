@@ -1684,6 +1684,17 @@ mod tests {
     }
 
     #[test]
+    fn backup_to_writes_a_readable_copy() {
+        let (dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let connection = connect(&path).unwrap();
+        let backup = dir.path().join("backups").join("hunter-copy.sqlite3");
+        backup_to(&connection, &backup).unwrap();
+        let copy = connect(&backup).unwrap();
+        assert_eq!(schema_version(&copy).unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
     fn telegram_access_grant_and_revoke_cycle() {
         let (_dir, path) = temp_db();
         initialize(&path).unwrap();
