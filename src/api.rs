@@ -1,8 +1,9 @@
 //! Local HTTP API and static file server for the web interface.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, Request, State};
@@ -39,6 +40,34 @@ impl RuntimeMode {
             Self::Local => "local",
             Self::Telegram => "telegram",
         }
+    }
+}
+
+/// Fixed-window limiter for expensive public endpoints (auth exchange).
+#[derive(Default)]
+pub struct RateLimiter {
+    hits: Mutex<HashMap<String, VecDeque<Instant>>>,
+}
+
+impl RateLimiter {
+    fn allow(&self, key: &str, limit: usize, window: Duration) -> bool {
+        let now = Instant::now();
+        let mut hits = self
+            .hits
+            .lock()
+            .expect("rate limiter mutex is not poisoned");
+        let queue = hits.entry(key.to_string()).or_default();
+        while queue
+            .front()
+            .is_some_and(|at| now.duration_since(*at) > window)
+        {
+            queue.pop_front();
+        }
+        if queue.len() >= limit {
+            return false;
+        }
+        queue.push_back(now);
+        true
     }
 }
 
@@ -103,6 +132,7 @@ pub struct AppState {
     pub analyser: Arc<dyn Analyser>,
     pub mode: RuntimeMode,
     pub telegram: Option<TelegramSettings>,
+    pub auth_limiter: Arc<RateLimiter>,
 }
 
 /// Construction options; tests inject mock collector and analyser.
@@ -243,6 +273,7 @@ pub fn create_app(options: AppOptions) -> Router {
         analyser,
         mode,
         telegram,
+        auth_limiter: Arc::new(RateLimiter::default()),
     };
     let router = Router::new()
         .route("/healthz", get(healthz))
@@ -274,6 +305,7 @@ pub fn create_app(options: AppOptions) -> Router {
             telegram_security,
         )),
     }
+    .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
     .with_state(state)
 }
 
@@ -418,12 +450,12 @@ async fn telegram_security(
         let Some(user) = user else {
             return StatusCode::UNAUTHORIZED.into_response();
         };
-        if !(user.access || user.is_admin) || user.session_epoch != epoch {
+        if !(user.access || settings.is_admin(user.user_id)) || user.session_epoch != epoch {
             return StatusCode::UNAUTHORIZED.into_response();
         }
         request.extensions_mut().insert(TelegramContext {
             user_id: user.user_id,
-            is_admin: user.is_admin,
+            is_admin: settings.is_admin(user.user_id),
         });
     }
     let mut response = next.run(request).await;
@@ -443,14 +475,48 @@ struct TelegramAuthRequest {
 
 async fn telegram_auth(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<TelegramAuthRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let Some(settings) = &state.telegram else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "Telegram не настроен"));
     };
+    let client_ip = headers
+        .get("cf-connecting-ip")
+        .or_else(|| headers.get("x-forwarded-for"))
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("unknown")
+        .to_string();
+    if !state
+        .auth_limiter
+        .allow(&client_ip, 10, Duration::from_secs(60))
+    {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Слишком много попыток входа",
+        ));
+    }
     let now = chrono::Utc::now().timestamp();
     let identity = telegram::validate_init_data(&request.init_data, &settings.bot_token, now)
         .map_err(|error| ApiError::new(StatusCode::UNAUTHORIZED, error))?;
+    if let Some(query_id) = &identity.query_id {
+        let query_id = query_id.clone();
+        let user_id = identity.user_id;
+        let fresh = service::db_call(&state.db_path, move |connection| {
+            Ok(storage::remember_query_id(connection, &query_id, user_id)?)
+        })
+        .await
+        .map_err(ApiError::from)?;
+        if !fresh {
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "initData уже использован",
+            ));
+        }
+    }
     let force_admin = settings.is_admin(identity.user_id);
     let username = identity.username.clone();
     let first_name = identity.first_name.clone();
@@ -488,8 +554,8 @@ async fn telegram_auth(
     Ok(Json(json!({
         "token": token,
         "user_id": row.user_id,
-        "access": row.access || row.is_admin,
-        "is_admin": row.is_admin,
+        "access": row.access || settings.is_admin(row.user_id),
+        "is_admin": settings.is_admin(row.user_id),
     })))
 }
 
@@ -500,6 +566,16 @@ async fn telegram_webhook(
     let Some(settings) = state.telegram.clone() else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "Telegram не настроен"));
     };
+    if let Some(update_id) = update.get("update_id").and_then(Value::as_i64) {
+        let fresh = service::db_call(&state.db_path, move |connection| {
+            Ok(storage::remember_update(connection, update_id)?)
+        })
+        .await
+        .map_err(ApiError::from)?;
+        if !fresh {
+            return Ok(Json(json!({"ok": true, "duplicate": true})));
+        }
+    }
     if let Err(error) = telegram::handle_update(&settings, &state.db_path, &update).await {
         eprintln!("Telegram webhook error: {error}");
         return Err(ApiError::new(
@@ -582,14 +658,21 @@ async fn access_users(
     .await
     .map_err(ApiError::from)?;
     Ok(Json(json!({
-        "users": users.iter().map(|user| json!({
+        "users": users.iter().map(|user| {
+            let effective_admin = state
+                .telegram
+                .as_ref()
+                .map(|settings| settings.is_admin(user.user_id))
+                .unwrap_or(user.is_admin);
+            json!({
             "user_id": user.user_id,
             "chat_id": user.chat_id,
             "username": user.username,
             "first_name": user.first_name,
-            "access": user.access || user.is_admin,
-            "is_admin": user.is_admin,
-        })).collect::<Vec<_>>()
+            "access": user.access || effective_admin,
+            "is_admin": effective_admin,
+            })
+        }).collect::<Vec<_>>()
     })))
 }
 
@@ -1411,6 +1494,7 @@ mod tests {
         let user = json!({"id": user_id, "first_name": "Admin"});
         let mut pairs = [
             ("auth_date".to_string(), auth_date.to_string()),
+            ("query_id".to_string(), "query-42".to_string()),
             ("user".to_string(), user.to_string()),
         ];
         pairs.sort();
@@ -1510,7 +1594,7 @@ mod tests {
                     .uri("/api/telegram/auth")
                     .header("Host", "example.com")
                     .header("Content-Type", "application/json")
-                    .body(Body::from(json!({"init_data": raw}).to_string()))
+                    .body(Body::from(json!({"init_data": raw.clone()}).to_string()))
                     .unwrap(),
             )
             .await
@@ -1520,6 +1604,21 @@ mod tests {
         assert_eq!(body["access"], true);
         assert_eq!(body["is_admin"], true);
         let token = body["token"].as_str().unwrap().to_string();
+
+        let replay = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/telegram/auth")
+                    .header("Host", "example.com")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(json!({"init_data": raw.clone()}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
 
         let authorized = app
             .oneshot(

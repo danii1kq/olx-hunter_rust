@@ -370,7 +370,7 @@ pub async fn handle_update(
         let user = load_user(db_path, user_id).await?;
         let allowed = user
             .as_ref()
-            .is_some_and(|user| user.access || user.is_admin);
+            .is_some_and(|user| user.access || settings.is_admin(user.user_id));
         if !allowed {
             client.answer_callback(&callback_id, "Нет доступа").await?;
             return Ok(());
@@ -445,7 +445,7 @@ pub async fn handle_update(
     let user = load_user(&db_path_buf, user_id).await?;
     let access = user
         .as_ref()
-        .is_some_and(|user| user.access || user.is_admin);
+        .is_some_and(|user| user.access || settings.is_admin(user.user_id));
 
     let text = message
         .get("text")
