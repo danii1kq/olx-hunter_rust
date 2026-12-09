@@ -432,7 +432,7 @@ mod tests {
             "query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n",
         )
         .unwrap();
-        let run_id = storage::start_run(&mut connection, &config).unwrap();
+        let run_id = storage::start_run(&mut connection, &config, None).unwrap();
         let listing = crate::listing::Listing {
             url: "https://www.olx.kz/d/obyavlenie/x-ID1.html".into(),
             title: "ThinkPad".into(),

@@ -213,6 +213,7 @@ async fn main() -> Result<()> {
                 None,
                 stop,
                 interval,
+                None,
             )
             .await?;
             Ok(())
@@ -222,7 +223,7 @@ async fn main() -> Result<()> {
             if let Some(run_id) = run_id {
                 print_run(&db, run_id, false).await?;
             } else {
-                for run in service::summaries(&db, None, 100).await? {
+                for run in service::summaries(&db, None, 100, None).await? {
                     println!("{}  {}  {}", run.id, run.started_at, run.status);
                 }
             }
@@ -345,7 +346,7 @@ async fn main() -> Result<()> {
 }
 
 async fn print_run(db: &std::path::Path, run_id: i64, only_top: bool) -> Result<()> {
-    let runs = service::summaries(db, Some(run_id), 1).await?;
+    let runs = service::summaries(db, Some(run_id), 1, None).await?;
     let Some(run) = runs.into_iter().next() else {
         return Err(anyhow!("Запуск не найден"));
     };

@@ -1,5 +1,6 @@
 //! Local HTTP API and static file server for the web interface.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -58,6 +59,7 @@ pub struct Job {
     pub error: Option<String>,
     pub watch: bool,
     pub metrics: Option<Value>,
+    pub owner_user_id: Option<i64>,
 }
 
 impl Job {
@@ -96,7 +98,7 @@ pub struct AppState {
     pub env_path: PathBuf,
     pub dist: PathBuf,
     pub job: Arc<Mutex<Job>>,
-    pub watch_stop: Arc<Mutex<Option<CancellationToken>>>,
+    pub watch_stop: Arc<Mutex<HashMap<i64, CancellationToken>>>,
     pub collector: Arc<dyn Collector>,
     pub analyser: Arc<dyn Analyser>,
     pub mode: RuntimeMode,
@@ -236,7 +238,7 @@ pub fn create_app(options: AppOptions) -> Router {
             uuid::Uuid::new_v4().simple()
         )),
         job: Arc::new(Mutex::new(Job::idle())),
-        watch_stop: Arc::new(Mutex::new(None)),
+        watch_stop: Arc::new(Mutex::new(HashMap::new())),
         collector,
         analyser,
         mode,
@@ -536,6 +538,38 @@ fn require_admin(
     }
 }
 
+/// Workspace owner for this request: the Telegram user, or `None` locally.
+fn request_owner(
+    state: &AppState,
+    context: &Option<axum::Extension<TelegramContext>>,
+) -> Option<i64> {
+    if state.mode != RuntimeMode::Telegram {
+        return None;
+    }
+    context
+        .as_ref()
+        .map(|axum::Extension(context)| context.user_id)
+}
+
+/// Loads the profile for a scan: per-user DB config in Telegram mode,
+/// the local TOML file otherwise.
+async fn load_request_config(state: &AppState, owner: Option<i64>) -> Result<Config, ApiError> {
+    match owner {
+        Some(user_id) => {
+            let stored = service::db_call(&state.db_path, move |connection| {
+                Ok(storage::user_config(connection, user_id)?)
+            })
+            .await
+            .map_err(ApiError::from)?;
+            let Some((profile, _)) = stored else {
+                return Err(ApiError::bad_request("Сначала завершите настройку"));
+            };
+            Config::from_profile_json(&profile).map_err(ApiError::bad_request)
+        }
+        None => Config::load(&state.config_path).map_err(ApiError::bad_request),
+    }
+}
+
 async fn access_users(
     State(state): State<AppState>,
     context: Option<axum::Extension<TelegramContext>>,
@@ -596,18 +630,44 @@ async fn set_access(
     Ok(Json(json!({"user_id": user_id, "access": access})))
 }
 
-async fn bootstrap(State(state): State<AppState>) -> Json<Value> {
-    let mut setup_completed = service::db_call(&state.db_path, |connection| {
-        Ok(storage::setup_completed(connection)?)
-    })
-    .await
-    .unwrap_or(false);
-    let config = Config::load(&state.config_path)
-        .ok()
-        .and_then(|config| serde_json::to_value(config).ok());
-    if config.is_none() {
-        setup_completed = false;
-    }
+async fn bootstrap(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+) -> Json<Value> {
+    let owner = request_owner(&state, &context);
+    let (config, setup_completed) = match owner {
+        Some(user_id) => {
+            let stored = service::db_call(&state.db_path, move |connection| {
+                Ok(storage::user_config(connection, user_id)?)
+            })
+            .await
+            .unwrap_or(None);
+            match stored {
+                Some((profile, done)) => {
+                    let parsed = serde_json::from_str::<Value>(&profile)
+                        .ok()
+                        .and_then(|value| serde_json::from_value::<Config>(value).ok());
+                    let value = parsed
+                        .as_ref()
+                        .and_then(|config| serde_json::to_value(config).ok());
+                    (value, done && parsed.is_some())
+                }
+                None => (None, false),
+            }
+        }
+        None => {
+            let done = service::db_call(&state.db_path, |connection| {
+                Ok(storage::setup_completed(connection)?)
+            })
+            .await
+            .unwrap_or(false);
+            let config = Config::load(&state.config_path)
+                .ok()
+                .and_then(|config| serde_json::to_value(config).ok());
+            (config, done)
+        }
+    };
+    let setup_completed = setup_completed && config.is_some();
     Json(json!({
         "token": state.token.as_str(),
         "mode": state.mode.as_str(),
@@ -619,6 +679,7 @@ async fn bootstrap(State(state): State<AppState>) -> Json<Value> {
 
 async fn update_settings(
     State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
     Json(update): Json<SettingsUpdate>,
 ) -> Result<Json<Value>, ApiError> {
     let mut config: Config = serde_json::from_value(update.config.clone())
@@ -628,6 +689,28 @@ async fn update_settings(
         && key.contains(['\r', '\n', '\0'])
     {
         return Err(ApiError::invalid("Ключ должен занимать одну строку"));
+    }
+    if state.mode == RuntimeMode::Telegram {
+        // The model key stays server-managed; only the profile is per-user.
+        let Some(user_id) = request_owner(&state, &context) else {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "Требуется авторизация Telegram",
+            ));
+        };
+        let profile = config.to_profile_json();
+        service::prepare_database(state.db_path.clone(), false)
+            .await
+            .map_err(ApiError::from)?;
+        service::db_call(&state.db_path, move |connection| {
+            storage::save_user_config(connection, user_id, &profile, true)?;
+            Ok(())
+        })
+        .await
+        .map_err(ApiError::from)?;
+        return Ok(Json(
+            json!({"ok": true, "has_key": key_present(&state.env_path)}),
+        ));
     }
     if update.api_key.as_deref().unwrap_or_default().is_empty() && !key_present(&state.env_path) {
         return Err(ApiError::invalid("Укажите ключ модели"));
@@ -683,7 +766,12 @@ fn progress_updater(job: Arc<Mutex<Job>>) -> ProgressFn {
     })
 }
 
-fn begin_job(state: &AppState, run_id: Option<i64>, watch: bool) -> Result<(), ApiError> {
+fn begin_job(
+    state: &AppState,
+    run_id: Option<i64>,
+    watch: bool,
+    owner_user_id: Option<i64>,
+) -> Result<(), ApiError> {
     let mut job = state.job.lock().expect("job mutex is not poisoned");
     if job.active() {
         return Err(ApiError::conflict("Поиск уже выполняется"));
@@ -692,6 +780,7 @@ fn begin_job(state: &AppState, run_id: Option<i64>, watch: bool) -> Result<(), A
         phase: "starting".into(),
         run_id,
         watch,
+        owner_user_id,
         ..Default::default()
     };
     Ok(())
@@ -706,17 +795,20 @@ fn fail_job(job: &Arc<Mutex<Job>>, message: &str) {
 
 async fn start_scan(
     State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
     Json(options): Json<ScanRequestOptions>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     if options.limit == Some(0) {
         return Err(ApiError::invalid("limit должен быть положительным"));
     }
-    if !state.config_path.exists() || !key_present(&state.env_path) {
+    let owner = request_owner(&state, &context);
+    if !key_present(&state.env_path) {
         return Err(ApiError::bad_request("Сначала завершите настройку"));
     }
-    let config = Config::load(&state.config_path).map_err(ApiError::bad_request)?;
-    begin_job(&state, None, false)?;
+    let config = load_request_config(&state, owner).await?;
+    begin_job(&state, None, false, owner)?;
     let mut request = ScanRequest::new(config, state.db_path.clone());
+    request.owner_user_id = owner;
     request.use_ai = true;
     request.limit = options.limit;
     request.retry_failed = options.retry_failed;
@@ -743,6 +835,7 @@ async fn start_scan(
 
 async fn start_watch(
     State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
     Json(options): Json<WatchRequestOptions>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     if let Some(interval) = options.interval_seconds
@@ -752,16 +845,19 @@ async fn start_watch(
             "interval_seconds должен быть от 15 до 3600",
         ));
     }
-    if !state.config_path.exists() || !key_present(&state.env_path) {
+    let owner = request_owner(&state, &context);
+    if !key_present(&state.env_path) {
         return Err(ApiError::bad_request("Сначала завершите настройку"));
     }
-    let config = Config::load(&state.config_path).map_err(ApiError::bad_request)?;
-    begin_job(&state, None, true)?;
+    let config = load_request_config(&state, owner).await?;
+    begin_job(&state, None, true, owner)?;
     let stop = CancellationToken::new();
-    *state
+    let watch_key = owner.unwrap_or(0);
+    state
         .watch_stop
         .lock()
-        .expect("watch mutex is not poisoned") = Some(stop.clone());
+        .expect("watch mutex is not poisoned")
+        .insert(watch_key, stop.clone());
     let job = state.job.clone();
     let progress = progress_updater(job.clone());
     let collector = state.collector.clone();
@@ -777,11 +873,12 @@ async fn start_watch(
             Some(progress),
             stop.clone(),
             options.interval_seconds,
+            owner,
         )
         .await;
         let mut current = watch_stop.lock().expect("watch mutex is not poisoned");
-        if current.as_ref().is_some_and(|token| token == &stop) {
-            *current = None;
+        if current.get(&watch_key).is_some_and(|token| token == &stop) {
+            current.remove(&watch_key);
         }
         match result {
             Ok(()) => {
@@ -795,12 +892,17 @@ async fn start_watch(
     Ok((StatusCode::ACCEPTED, Json(json!({"started": true}))))
 }
 
-async fn stop_watch(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+async fn stop_watch(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+) -> Result<Json<Value>, ApiError> {
+    let owner = request_owner(&state, &context);
     let token = state
         .watch_stop
         .lock()
         .expect("watch mutex is not poisoned")
-        .clone();
+        .get(&owner.unwrap_or(0))
+        .cloned();
     let Some(token) = token else {
         return Err(ApiError::conflict("Фоновый поиск не запущен"));
     };
@@ -808,13 +910,20 @@ async fn stop_watch(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
     Ok(Json(json!({"stopping": true})))
 }
 
-async fn scan_status(State(state): State<AppState>) -> Json<Value> {
+async fn scan_status(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+) -> Json<Value> {
+    let owner = request_owner(&state, &context);
     let mut job = state.job.lock().expect("job mutex is not poisoned").clone();
+    if owner.is_some() && job.owner_user_id != owner {
+        return Json(Job::idle().to_json());
+    }
     if job.phase.is_empty() {
         job.phase = "idle".into();
     }
     if (job.run_id.is_some() || job.phase == "idle")
-        && let Ok(rows) = service::summaries(&state.db_path, job.run_id, 1).await
+        && let Ok(rows) = service::summaries(&state.db_path, job.run_id, 1, owner).await
         && let Some(run) = rows.into_iter().next()
     {
         job.run_id = Some(run.id);
@@ -827,14 +936,22 @@ async fn scan_status(State(state): State<AppState>) -> Json<Value> {
     Json(job.to_json())
 }
 
-async fn runs(State(state): State<AppState>) -> Result<Json<Vec<RunSummary>>, ApiError> {
-    Ok(Json(service::summaries(&state.db_path, None, 100).await?))
+async fn runs(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+) -> Result<Json<Vec<RunSummary>>, ApiError> {
+    let owner = request_owner(&state, &context);
+    Ok(Json(
+        service::summaries(&state.db_path, None, 100, owner).await?,
+    ))
 }
 
 async fn listings(
     State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
     Query(query): Query<ListingsQuery>,
 ) -> Result<Json<Vec<storage::ListingRow>>, ApiError> {
+    let owner = request_owner(&state, &context);
     let request = storage::ListingQuery {
         run_id: query.run_id,
         favorites: query.favorites,
@@ -846,6 +963,7 @@ async fn listings(
             .as_deref()
             .and_then(storage::ListingSort::parse)
             .unwrap_or_default(),
+        owner_user_id: owner,
     };
     let rows = service::db_call(&state.db_path, move |connection| {
         Ok(storage::listing_rows(connection, &request)?)
@@ -856,14 +974,17 @@ async fn listings(
 
 async fn favorite(
     State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
     AxumPath(listing_id): AxumPath<i64>,
     Json(update): Json<FavoriteUpdate>,
 ) -> Result<Json<Value>, ApiError> {
+    let owner = request_owner(&state, &context);
     let ids = service::db_call(&state.db_path, move |connection| {
         Ok(storage::set_favorite(
             connection,
             listing_id,
             update.favorite,
+            owner,
         )?)
     })
     .await?;
@@ -878,13 +999,15 @@ async fn favorite(
 
 async fn resume_analysis(
     State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
     AxumPath(run_id): AxumPath<i64>,
     Json(options): Json<AnalysisRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     if !key_present(&state.env_path) {
         return Err(ApiError::bad_request("Сначала укажите ключ модели"));
     }
-    let rows = service::summaries(&state.db_path, Some(run_id), 1).await?;
+    let owner = request_owner(&state, &context);
+    let rows = service::summaries(&state.db_path, Some(run_id), 1, owner).await?;
     let Some(run) = rows.into_iter().next() else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "Запуск не найден"));
     };
@@ -902,7 +1025,7 @@ async fn resume_analysis(
     {
         return Err(ApiError::conflict("Сервис модели ещё ограничивает запросы"));
     }
-    begin_job(&state, Some(run_id), false)?;
+    begin_job(&state, Some(run_id), false, owner)?;
     let job = state.job.clone();
     let progress = progress_updater(job.clone());
     let analyser = state.analyser.clone();
@@ -934,12 +1057,18 @@ async fn resume_analysis(
 
 async fn export(
     State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
     AxumPath(run_id): AxumPath<i64>,
 ) -> Result<Response, ApiError> {
+    let owner = request_owner(&state, &context);
+    if service::summaries(&state.db_path, Some(run_id), 1, owner)
+        .await
+        .map(|rows| rows.is_empty())
+        .unwrap_or(true)
+    {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Запуск не найден"));
+    }
     let rows = service::db_call(&state.db_path, move |connection| {
-        if !storage::run_exists(connection, run_id)? {
-            return Err(ServiceError::Message("Запуск не найден".into()));
-        }
         Ok(storage::export_rows(connection, run_id)?)
     })
     .await

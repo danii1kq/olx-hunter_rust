@@ -160,6 +160,8 @@ pub struct ScanRequest {
     pub keep_open: bool,
     pub stop: CancellationToken,
     pub skip_known: bool,
+    /// Telegram workspace owner; `None` for local runs.
+    pub owner_user_id: Option<i64>,
 }
 
 impl ScanRequest {
@@ -176,6 +178,7 @@ impl ScanRequest {
             keep_open: false,
             stop: CancellationToken::new(),
             skip_known: false,
+            owner_user_id: None,
         }
     }
 }
@@ -199,6 +202,7 @@ pub async fn run_scan(
         keep_open,
         stop,
         skip_known,
+        owner_user_id,
     } = request;
     let _lock = ScanLock::acquire(&db_path.parent().unwrap_or(Path::new(".")).join("scan.lock"))?;
     let init_path = db_path.clone();
@@ -212,7 +216,7 @@ pub async fn run_scan(
     let run_id = db_call(&db_path, move |connection| {
         storage::recover_runs(connection, run_id)?;
         match run_id {
-            None => Ok(storage::start_run(connection, &run_config)?),
+            None => Ok(storage::start_run(connection, &run_config, owner_user_id)?),
             Some(id) => {
                 if storage::find_run(connection, id)?.is_none() {
                     return Err(ServiceError::Message("Запуск не найден".into()));
@@ -950,6 +954,7 @@ pub async fn run_watch(
     progress: Option<ProgressFn>,
     stop: CancellationToken,
     interval_seconds: Option<u64>,
+    owner_user_id: Option<i64>,
 ) -> Result<(), ServiceError> {
     let progress = progress.unwrap_or_else(no_progress);
     let interval = interval_seconds.unwrap_or(config.watch_interval_seconds);
@@ -961,6 +966,7 @@ pub async fn run_watch(
         request.keep_open = true;
         request.skip_known = true;
         request.stop = stop.clone();
+        request.owner_user_id = owner_user_id;
         match run_scan(
             request,
             collector.clone(),
@@ -1078,9 +1084,15 @@ pub async fn summaries(
     db_path: &Path,
     run_id: Option<i64>,
     limit: i64,
+    owner_user_id: Option<i64>,
 ) -> Result<Vec<RunSummary>, ServiceError> {
     db_call(db_path, move |connection| {
-        Ok(storage::run_summaries(connection, run_id, limit)?)
+        Ok(storage::run_summaries(
+            connection,
+            run_id,
+            limit,
+            owner_user_id,
+        )?)
     })
     .await
 }
@@ -1223,7 +1235,7 @@ mod tests {
         assert!(!outcome.partial);
         assert_eq!(outcome.processed, 1);
         assert_eq!(analyser.calls.load(Ordering::SeqCst), 1);
-        let summaries = summaries(&db_path, None, 10).await.unwrap();
+        let summaries = summaries(&db_path, None, 10, None).await.unwrap();
         assert_eq!(summaries[0].saved, 1);
         assert_eq!(summaries[0].analyzed, 1);
         assert_eq!(summaries[0].included, 1);
@@ -1276,6 +1288,7 @@ mod tests {
             None,
             stop.clone(),
             Some(1),
+            None,
         ));
         for _ in 0..200 {
             if collector.calls.load(Ordering::SeqCst) >= 2 {
@@ -1289,7 +1302,7 @@ mod tests {
         assert!(seen.len() >= 2);
         assert!(seen[0].is_empty());
         assert!(seen[1].contains("1"));
-        let summaries = summaries(&db_path, None, 10).await.unwrap();
+        let summaries = summaries(&db_path, None, 10, None).await.unwrap();
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].status, "completed");
     }

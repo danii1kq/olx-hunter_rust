@@ -14,7 +14,7 @@ use thiserror::Error;
 use crate::config::Config;
 use crate::listing::{Listing, matches_query, olx_id};
 
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 const BASE_SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS listings (
@@ -46,6 +46,35 @@ const BASE_SCHEMA: &[&str] = &[
         access INTEGER NOT NULL DEFAULT 0, is_admin INTEGER NOT NULL DEFAULT 0,
         session_epoch INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL, last_seen TEXT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS user_configs (
+        telegram_user_id INTEGER PRIMARY KEY,
+        profile TEXT NOT NULL,
+        setup_completed INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS user_favorites (
+        telegram_user_id INTEGER NOT NULL,
+        listing_id INTEGER NOT NULL REFERENCES listings(id),
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (telegram_user_id, listing_id)
+    )",
+    "CREATE TABLE IF NOT EXISTS used_query_ids (
+        query_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, seen_at TEXT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS telegram_updates (
+        update_id INTEGER PRIMARY KEY, received_at TEXT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS telegram_outbox (
+        id INTEGER PRIMARY KEY,
+        recipient_user_id INTEGER NOT NULL,
+        analysis_key TEXT NOT NULL,
+        run_id INTEGER, listing_id INTEGER,
+        status TEXT NOT NULL DEFAULT 'pending',
+        telegram_message_id INTEGER,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        UNIQUE (recipient_user_id, analysis_key)
     )",
 ];
 
@@ -157,6 +186,7 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
             ("analysis_error", "TEXT"),
             ("analysis_retry_at", "TEXT"),
             ("stats_json", "TEXT"),
+            ("owner_user_id", "INTEGER"),
         ] {
             if !column_exists(&transaction, "runs", column)? {
                 transaction.execute(
@@ -170,6 +200,14 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
                 "ALTER TABLE run_items ADD COLUMN notified INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+        }
+        for (column, definition) in [("answered_model", "TEXT"), ("fallback_reason", "TEXT")] {
+            if !column_exists(&transaction, "attempts", column)? {
+                transaction.execute(
+                    &format!("ALTER TABLE attempts ADD COLUMN {column} {definition}"),
+                    [],
+                )?;
+            }
         }
         transaction.execute(
             "UPDATE runs SET collection_finished=1 WHERE status IN ('completed', 'partial')",
@@ -261,12 +299,16 @@ pub fn recover_reserved_attempts(connection: &Connection) -> StorageResult<()> {
 }
 
 /// Inserts a new run row and returns its id.
-pub fn start_run(connection: &mut Connection, config: &Config) -> StorageResult<i64> {
+pub fn start_run(
+    connection: &mut Connection,
+    config: &Config,
+    owner_user_id: Option<i64>,
+) -> StorageResult<i64> {
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     transaction.execute(
-        "INSERT INTO runs(started_at,status,profile) VALUES (?, 'running', ?)",
-        params![timestamp(), config.to_profile_json()],
+        "INSERT INTO runs(started_at,status,profile,owner_user_id) VALUES (?, 'running', ?, ?)",
+        params![timestamp(), config.to_profile_json(), owner_user_id],
     )?;
     let id = transaction.last_insert_rowid();
     transaction.commit()?;
@@ -448,30 +490,34 @@ const SUMMARY_SELECT: &str = "
         r.stats_json
     FROM (SELECT * FROM runs ";
 
-/// Returns run summaries, newest first. `run_id` narrows the result to one run.
+/// Returns run summaries, newest first. `run_id` narrows the result to one
+/// run; when `owner` is set only that user's runs are visible.
 pub fn run_summaries(
     connection: &Connection,
     run_id: Option<i64>,
     limit: i64,
+    owner: Option<i64>,
 ) -> StorageResult<Vec<RunSummary>> {
-    let (sql, params): (String, Vec<i64>) = match run_id {
-        Some(id) => (
-            format!(
-                "{SUMMARY_SELECT}WHERE id=? ORDER BY id DESC LIMIT ?) r
-                LEFT JOIN run_items i ON i.run_id=r.id
-                GROUP BY r.id ORDER BY r.id DESC"
-            ),
-            vec![id, limit],
-        ),
-        None => (
-            format!(
-                "{SUMMARY_SELECT}ORDER BY id DESC LIMIT ?) r
-                LEFT JOIN run_items i ON i.run_id=r.id
-                GROUP BY r.id ORDER BY r.id DESC"
-            ),
-            vec![limit],
-        ),
+    let mut conditions: Vec<&str> = Vec::new();
+    let mut params: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(id) = run_id {
+        conditions.push("id=?");
+        params.push(id.into());
+    }
+    conditions.push("(?=0 OR owner_user_id=?)");
+    params.push(i64::from(owner.is_some()).into());
+    params.push(owner.unwrap_or(0).into());
+    params.push(limit.into());
+    let where_clause = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {} ", conditions.join(" AND "))
     };
+    let sql = format!(
+        "{SUMMARY_SELECT}{where_clause}ORDER BY id DESC LIMIT ?) r
+        LEFT JOIN run_items i ON i.run_id=r.id
+        GROUP BY r.id ORDER BY r.id DESC"
+    );
     let mut statement = connection.prepare(&sql)?;
     let rows = statement
         .query_map(rusqlite::params_from_iter(params), run_summary_from_row)?
@@ -487,12 +533,13 @@ pub struct RunRow {
     pub profile: String,
     pub analysis_retry_at: Option<String>,
     pub collection_error: Option<String>,
+    pub owner_user_id: Option<i64>,
 }
 
 pub fn find_run(connection: &Connection, run_id: i64) -> StorageResult<Option<RunRow>> {
     Ok(connection
         .query_row(
-            "SELECT id, status, profile, analysis_retry_at, collection_error FROM runs WHERE id=?",
+            "SELECT id, status, profile, analysis_retry_at, collection_error, owner_user_id FROM runs WHERE id=?",
             [run_id],
             |row| {
                 Ok(RunRow {
@@ -501,6 +548,7 @@ pub fn find_run(connection: &Connection, run_id: i64) -> StorageResult<Option<Ru
                     profile: row.get(2)?,
                     analysis_retry_at: row.get(3)?,
                     collection_error: row.get(4)?,
+                    owner_user_id: row.get(5)?,
                 })
             },
         )
@@ -766,6 +814,7 @@ pub struct ListingQuery {
     pub limit: i64,
     pub offset: i64,
     pub sort: ListingSort,
+    pub owner_user_id: Option<i64>,
 }
 
 impl Default for ListingQuery {
@@ -777,6 +826,7 @@ impl Default for ListingQuery {
             limit: 200,
             offset: 0,
             sort: ListingSort::default(),
+            owner_user_id: None,
         }
     }
 }
@@ -790,14 +840,28 @@ pub fn listing_rows(
     let limit = query.limit.clamp(1, 500);
     let offset = query.offset.max(0);
     if query.favorites {
-        let mut statement = connection.prepare(
-            "SELECT i.listing_id, i.run_id, i.snapshot, i.result, i.reason, i.included, l.favorite, l.olx_id
-             FROM listings l JOIN run_items i ON l.id=i.listing_id
-             WHERE l.favorite=1 AND i.run_id=(
-                 SELECT max(j.run_id) FROM run_items j WHERE j.listing_id=l.id
-             ) ORDER BY i.run_id DESC, i.listing_id DESC",
-        )?;
-        let mut rows = statement.query([])?;
+        let (sql, fav_params): (&str, Vec<rusqlite::types::Value>) = match query.owner_user_id {
+            Some(owner) => (
+                "SELECT i.listing_id, i.run_id, i.snapshot, i.result, i.reason, i.included, 1, l.olx_id
+                 FROM user_favorites f JOIN listings l ON l.id=f.listing_id
+                 JOIN run_items i ON l.id=i.listing_id
+                 WHERE f.telegram_user_id=? AND i.run_id=(
+                     SELECT max(j.run_id) FROM run_items j JOIN runs r ON r.id=j.run_id
+                     WHERE j.listing_id=l.id AND r.owner_user_id=?
+                 ) ORDER BY i.run_id DESC, i.listing_id DESC",
+                vec![owner.into(), owner.into()],
+            ),
+            None => (
+                "SELECT i.listing_id, i.run_id, i.snapshot, i.result, i.reason, i.included, l.favorite, l.olx_id
+                 FROM listings l JOIN run_items i ON l.id=i.listing_id
+                 WHERE l.favorite=1 AND i.run_id=(
+                     SELECT max(j.run_id) FROM run_items j WHERE j.listing_id=l.id
+                 ) ORDER BY i.run_id DESC, i.listing_id DESC",
+                Vec::new(),
+            ),
+        };
+        let mut statement = connection.prepare(sql)?;
+        let mut rows = statement.query(rusqlite::params_from_iter(fav_params))?;
         let mut result = Vec::new();
         let mut seen = std::collections::HashSet::new();
         while let Some(row) = rows.next()? {
@@ -819,20 +883,36 @@ pub fn listing_rows(
     }
     let run_id = match query.run_id {
         Some(id) => id,
-        None => connection
-            .query_row("SELECT max(id) FROM runs", [], |row| {
-                row.get::<_, Option<i64>>(0)
-            })?
-            .unwrap_or(0),
+        None => {
+            let latest = match query.owner_user_id {
+                Some(owner) => connection.query_row(
+                    "SELECT max(id) FROM runs WHERE owner_user_id=?",
+                    [owner],
+                    |row| row.get::<_, Option<i64>>(0),
+                )?,
+                None => connection.query_row("SELECT max(id) FROM runs", [], |row| {
+                    row.get::<_, Option<i64>>(0)
+                })?,
+            };
+            latest.unwrap_or(0)
+        }
     };
     let sql = format!(
         "SELECT i.listing_id, i.run_id, i.snapshot, i.result, i.reason, i.included, l.favorite, l.olx_id
-         FROM run_items i JOIN listings l ON l.id=i.listing_id
-         WHERE i.run_id=? AND (?=0 OR i.included=1) ORDER BY {} LIMIT ? OFFSET ?",
+         FROM run_items i JOIN listings l ON l.id=i.listing_id JOIN runs r ON r.id=i.run_id
+         WHERE i.run_id=? AND (?=0 OR i.included=1) AND (?=0 OR r.owner_user_id=?)
+         ORDER BY {} LIMIT ? OFFSET ?",
         query.sort.order_by()
     );
     let mut statement = connection.prepare(&sql)?;
-    let mut rows = statement.query(params![run_id, query.included_only, limit, offset])?;
+    let mut rows = statement.query(params![
+        run_id,
+        query.included_only,
+        i64::from(query.owner_user_id.is_some()),
+        query.owner_user_id.unwrap_or(0),
+        limit,
+        offset
+    ])?;
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
         result.push(listing_row_from(row)?);
@@ -854,15 +934,43 @@ fn listing_row_from(row: &Row<'_>) -> rusqlite::Result<ListingRow> {
     })
 }
 
-/// Toggles the favorite flag for every listing sharing the OLX id.
-/// Returns the affected ids, or an empty vector when nothing matched.
+/// Toggles a favorite. In Telegram mode (`owner` set) favorites are
+/// per-user; locally they keep the shared listing flag behaviour.
 pub fn set_favorite(
     connection: &mut Connection,
     listing_id: i64,
     favorite: bool,
+    owner_user_id: Option<i64>,
 ) -> StorageResult<Vec<i64>> {
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(owner) = owner_user_id {
+        let exists: bool = transaction
+            .query_row(
+                "SELECT 1 FROM listings WHERE id=?",
+                [listing_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !exists {
+            transaction.commit()?;
+            return Ok(Vec::new());
+        }
+        if favorite {
+            transaction.execute(
+                "INSERT OR IGNORE INTO user_favorites(telegram_user_id,listing_id,created_at) VALUES (?,?,?)",
+                params![owner, listing_id, timestamp()],
+            )?;
+        } else {
+            transaction.execute(
+                "DELETE FROM user_favorites WHERE telegram_user_id=? AND listing_id=?",
+                params![owner, listing_id],
+            )?;
+        }
+        transaction.commit()?;
+        return Ok(vec![listing_id]);
+    }
     let mut statement = transaction.prepare(
         "UPDATE listings SET favorite=? WHERE id=? OR olx_id=(SELECT olx_id FROM listings WHERE id=?)
          RETURNING id",
@@ -1129,6 +1237,68 @@ pub fn list_telegram_users(
     Ok(rows)
 }
 
+/// Saves a Telegram user's search profile and setup flag.
+pub fn save_user_config(
+    connection: &Connection,
+    user_id: i64,
+    profile_json: &str,
+    setup_completed: bool,
+) -> StorageResult<()> {
+    connection.execute(
+        "INSERT INTO user_configs(telegram_user_id,profile,setup_completed,updated_at) VALUES (?,?,?,?)
+         ON CONFLICT(telegram_user_id) DO UPDATE SET profile=excluded.profile,
+            setup_completed=excluded.setup_completed, updated_at=excluded.updated_at",
+        params![user_id, profile_json, i64::from(setup_completed), timestamp()],
+    )?;
+    Ok(())
+}
+
+/// Loads a Telegram user's saved profile `(profile_json, setup_completed)`.
+pub fn user_config(connection: &Connection, user_id: i64) -> StorageResult<Option<(String, bool)>> {
+    Ok(connection
+        .query_row(
+            "SELECT profile, setup_completed FROM user_configs WHERE telegram_user_id=?",
+            [user_id],
+            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
+        )
+        .optional()?)
+}
+
+/// Records a Mini App `query_id`; returns false when it was already used.
+pub fn remember_query_id(
+    connection: &Connection,
+    query_id: &str,
+    user_id: i64,
+) -> StorageResult<bool> {
+    let changed = connection.execute(
+        "INSERT OR IGNORE INTO used_query_ids(query_id,user_id,seen_at) VALUES (?,?,?)",
+        params![query_id, user_id, timestamp()],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Records a Telegram update id; returns false for duplicates.
+pub fn remember_update(connection: &Connection, update_id: i64) -> StorageResult<bool> {
+    let changed = connection.execute(
+        "INSERT OR IGNORE INTO telegram_updates(update_id,received_at) VALUES (?,?)",
+        params![update_id, timestamp()],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Writes a consistent SQLite backup to `path` via `VACUUM INTO`.
+pub fn backup_to(connection: &Connection, path: &Path) -> StorageResult<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| StorageError::Message(error.to_string()))?;
+    }
+    if path.exists() {
+        std::fs::remove_file(path).map_err(|error| StorageError::Message(error.to_string()))?;
+    }
+    connection.execute("VACUUM INTO ?1", [path.to_string_lossy().as_ref()])?;
+    Ok(())
+}
+
 /// Path helper used by callers that only have the database file.
 pub fn database_dir(path: &Path) -> PathBuf {
     path.parent().map(Path::to_path_buf).unwrap_or_default()
@@ -1202,7 +1372,7 @@ mod tests {
         let config =
             Config::from_toml("query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n")
                 .unwrap();
-        let run_id = start_run(&mut connection, &config).unwrap();
+        let run_id = start_run(&mut connection, &config, None).unwrap();
         let first = save_item(
             &mut connection,
             run_id,
@@ -1225,7 +1395,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(again, None);
-        let summaries = run_summaries(&connection, Some(run_id), 1).unwrap();
+        let summaries = run_summaries(&connection, Some(run_id), 1, None).unwrap();
         assert_eq!(summaries[0].saved, 1);
         assert_eq!(summaries[0].pending, 1);
         assert_eq!(summaries[0].profile["query"], "ThinkPad");
@@ -1239,7 +1409,7 @@ mod tests {
         let config =
             Config::from_toml("query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n")
                 .unwrap();
-        let run_id = start_run(&mut connection, &config).unwrap();
+        let run_id = start_run(&mut connection, &config, None).unwrap();
         let listing_id = save_item(
             &mut connection,
             run_id,
@@ -1271,7 +1441,7 @@ mod tests {
         let config =
             Config::from_toml("query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n")
                 .unwrap();
-        let run_id = start_run(&mut connection, &config).unwrap();
+        let run_id = start_run(&mut connection, &config, None).unwrap();
         let listing_id = save_item(
             &mut connection,
             run_id,
@@ -1305,7 +1475,7 @@ mod tests {
         let config =
             Config::from_toml("query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n")
                 .unwrap();
-        let run_id = start_run(&mut connection, &config).unwrap();
+        let run_id = start_run(&mut connection, &config, None).unwrap();
         for index in 1..=3 {
             let item = Listing {
                 price_kzt: Some(index * 100),

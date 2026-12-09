@@ -383,7 +383,12 @@ pub async fn handle_update(
         };
         let _ = run_id;
         let saved = db_call(db_path, move |connection| {
-            Ok(storage::set_favorite(connection, listing_id, true)?)
+            Ok(storage::set_favorite(
+                connection,
+                listing_id,
+                true,
+                Some(user_id),
+            )?)
         })
         .await
         .map_err(|error| error.to_string())?;
