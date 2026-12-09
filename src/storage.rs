@@ -648,12 +648,14 @@ pub fn finish_attempt(
     keep_payload: bool,
     message: Option<&str>,
     retry_time: Option<&str>,
+    answered_model: Option<&str>,
+    fallback_reason: Option<&str>,
 ) -> StorageResult<()> {
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     transaction.execute(
-        "UPDATE attempts SET outcome=? WHERE id=?",
-        params![outcome, attempt_id],
+        "UPDATE attempts SET outcome=?, answered_model=?, fallback_reason=? WHERE id=?",
+        params![outcome, answered_model, fallback_reason, attempt_id],
     )?;
     if let Some(result) = result {
         transaction.execute(
@@ -674,6 +676,30 @@ pub fn finish_attempt(
         )?;
     }
     transaction.commit()?;
+    Ok(())
+}
+
+/// Inserts a standalone attempt record (used for the fallback model call).
+pub fn record_attempt(
+    connection: &Connection,
+    run_id: i64,
+    cache_key: &str,
+    outcome: &str,
+    answered_model: Option<&str>,
+    fallback_reason: Option<&str>,
+) -> StorageResult<()> {
+    connection.execute(
+        "INSERT INTO attempts(run_id,cache_key,started_at,outcome,answered_model,fallback_reason)
+         VALUES (?,?,?, ?,?,?)",
+        params![
+            run_id,
+            cache_key,
+            Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false),
+            outcome,
+            answered_model,
+            fallback_reason
+        ],
+    )?;
     Ok(())
 }
 

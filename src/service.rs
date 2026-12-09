@@ -821,10 +821,14 @@ async fn process_one(
     model_seconds.fetch_add(started.elapsed().as_millis() as u64, Ordering::SeqCst);
 
     let mut store_key = key.clone();
+    let mut answered_model: Option<String> = None;
+    let mut fallback_reason: Option<String> = None;
     let (outcome, mut reason, result): (&str, Option<&str>, Option<String>) = match &response {
         Ok((analysis, used_model)) => {
             store_key = cache_key(&payload_for_key, used_model);
+            answered_model = Some(used_model.clone());
             if used_model != &model {
+                fallback_reason = Some("primary_failed".into());
                 eprintln!("Fallback model used: primary={model} answered={used_model}");
             }
             (
@@ -868,6 +872,27 @@ async fn process_one(
         .and_then(|result| result_included(result, config))
         .unwrap_or(false);
     let keep_payload = result.is_none() && reason != Some("retry_limit");
+    if fallback_reason.is_some() {
+        // The fallback call is a second billable attempt; count it too.
+        let fallback_key = store_key.clone();
+        let answered = answered_model.clone();
+        let reason_text = fallback_reason.clone();
+        if let Err(error) = db_call(db_path, move |connection| {
+            storage::record_attempt(
+                connection,
+                run_id,
+                &fallback_key,
+                "fallback_success",
+                answered.as_deref(),
+                reason_text.as_deref(),
+            )?;
+            Ok(())
+        })
+        .await
+        {
+            eprintln!("Не удалось записать попытку fallback-модели: {error}");
+        }
+    }
     let (message, until) = {
         let message = pause.message.lock().expect("pause mutex").clone();
         let until = pause.until.lock().expect("pause mutex").clone();
@@ -887,6 +912,8 @@ async fn process_one(
             keep_payload,
             message.as_deref(),
             until.as_deref(),
+            answered_model.as_deref(),
+            fallback_reason.as_deref(),
         )?;
         Ok(())
     })
