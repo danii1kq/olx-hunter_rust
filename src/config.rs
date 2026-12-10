@@ -13,8 +13,10 @@ pub struct AiConfig {
     /// Used once when the primary model fails; `None` disables fallback.
     #[serde(default = "default_fallback_model")]
     pub fallback_model: Option<String>,
+    /// Analysis budget per run; `0` means unlimited.
     #[serde(default = "default_max_per_run")]
     pub max_per_run: u32,
+    /// Analysis budget per UTC day; `0` means unlimited.
     #[serde(default = "default_max_per_day")]
     pub max_per_day: u32,
     #[serde(default = "default_workers")]
@@ -45,11 +47,11 @@ impl AiConfig {
         {
             return Err("ai.fallback_model должен отличаться от ai.model".into());
         }
-        if !(1..=100).contains(&self.max_per_run) {
-            return Err("ai.max_per_run должен быть от 1 до 100".into());
+        if self.max_per_run > 100 {
+            return Err("ai.max_per_run должен быть от 0 до 100 (0 - без лимита)".into());
         }
-        if !(1..=1000).contains(&self.max_per_day) {
-            return Err("ai.max_per_day должен быть от 1 до 1000".into());
+        if self.max_per_day > 1000 {
+            return Err("ai.max_per_day должен быть от 0 до 1000 (0 - без лимита)".into());
         }
         if !(1..=8).contains(&self.workers) {
             return Err("ai.workers должен быть от 1 до 8".into());
@@ -214,6 +216,20 @@ mod tests {
         assert_eq!(config.ai.model, "muse-ember-1.1-free");
         assert_eq!(config.ai.fallback_model.as_deref(), Some("hy4-flash"));
         assert_eq!(config.ai.workers, 6);
+    }
+
+    #[test]
+    fn zero_limits_mean_unlimited_and_round_trip() {
+        let text = format!("{MINIMAL}\n[ai]\nmax_per_run = 0\nmax_per_day = 0\n");
+        let config = Config::from_toml(&text).unwrap();
+        assert_eq!(config.ai.max_per_run, 0);
+        assert_eq!(config.ai.max_per_day, 0);
+        assert_eq!(
+            Config::from_profile_json(&config.to_profile_json()).unwrap(),
+            config
+        );
+        let over = format!("{MINIMAL}\n[ai]\nmax_per_run = 101\n");
+        assert!(Config::from_toml(&over).is_err());
     }
 
     #[test]

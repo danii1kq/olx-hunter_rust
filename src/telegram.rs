@@ -18,6 +18,17 @@ pub struct TelegramSettings {
     pub session_secret: String,
     pub public_base_url: Option<String>,
     pub admin_ids: Vec<i64>,
+    /// Users exempt from the per-run and per-day model request limits.
+    pub unlimited_ids: Vec<i64>,
+}
+
+/// Parses a comma-separated Telegram ID list from an environment variable.
+fn parse_telegram_ids(value: Option<String>) -> Vec<i64> {
+    value
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|part| part.trim().parse::<i64>().ok())
+        .collect()
 }
 
 impl TelegramSettings {
@@ -53,22 +64,25 @@ impl TelegramSettings {
                 return Err("PUBLIC_BASE_URL должен быть HTTPS".into());
             }
         }
-        let admin_ids = std::env::var("ADMIN_TELEGRAM_IDS")
-            .unwrap_or_default()
-            .split(',')
-            .filter_map(|part| part.trim().parse::<i64>().ok())
-            .collect();
+        let admin_ids = parse_telegram_ids(std::env::var("ADMIN_TELEGRAM_IDS").ok());
+        let unlimited_ids = parse_telegram_ids(std::env::var("UNLIMITED_TELEGRAM_IDS").ok());
         Ok(Some(Self {
             bot_token,
             webhook_secret,
             session_secret,
             public_base_url,
             admin_ids,
+            unlimited_ids,
         }))
     }
 
     pub fn is_admin(&self, user_id: i64) -> bool {
         self.admin_ids.contains(&user_id)
+    }
+
+    /// Unlimited users bypass the per-run and per-day model request limits.
+    pub fn is_unlimited(&self, user_id: i64) -> bool {
+        self.unlimited_ids.contains(&user_id)
     }
 }
 
@@ -544,6 +558,22 @@ mod tests {
             .collect();
         encoded.push(format!("hash={hash}"));
         encoded.join("&")
+    }
+
+    #[test]
+    fn unlimited_ids_are_parsed_and_matched() {
+        let settings = TelegramSettings {
+            bot_token: "123:test".into(),
+            webhook_secret: None,
+            session_secret: "secret".into(),
+            public_base_url: None,
+            admin_ids: vec![42],
+            unlimited_ids: parse_telegram_ids(Some("42, 5392159686, мусор,".into())),
+        };
+        assert!(settings.is_unlimited(42));
+        assert!(settings.is_unlimited(5392159686));
+        assert!(!settings.is_unlimited(7));
+        assert!(parse_telegram_ids(None).is_empty());
     }
 
     #[test]

@@ -628,7 +628,11 @@ fn request_owner(
 }
 
 /// Loads the profile for a scan: per-user DB config in Telegram mode,
-/// the local TOML file otherwise.
+/// the local TOML file otherwise. Users from `UNLIMITED_TELEGRAM_IDS` get
+/// unlimited model-request budgets (`0` = no limit) regardless of the
+/// values stored in their profile, so saving settings cannot revoke it.
+/// The zero budgets are also written into the run profile, which keeps
+/// resumed analyses unlimited too.
 async fn load_request_config(state: &AppState, owner: Option<i64>) -> Result<Config, ApiError> {
     match owner {
         Some(user_id) => {
@@ -640,7 +644,16 @@ async fn load_request_config(state: &AppState, owner: Option<i64>) -> Result<Con
             let Some((profile, _)) = stored else {
                 return Err(ApiError::bad_request("Сначала завершите настройку"));
             };
-            Config::from_profile_json(&profile).map_err(ApiError::bad_request)
+            let mut config = Config::from_profile_json(&profile).map_err(ApiError::bad_request)?;
+            if state
+                .telegram
+                .as_ref()
+                .is_some_and(|settings| settings.is_unlimited(user_id))
+            {
+                config.ai.max_per_run = 0;
+                config.ai.max_per_day = 0;
+            }
+            Ok(config)
         }
         None => Config::load(&state.config_path).map_err(ApiError::bad_request),
     }
@@ -1537,6 +1550,7 @@ mod tests {
                 session_secret: "session-secret".into(),
                 public_base_url: Some("https://example.com".into()),
                 admin_ids: vec![42],
+                unlimited_ids: vec![42],
             }),
         });
 

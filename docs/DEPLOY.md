@@ -28,10 +28,13 @@ TELEGRAM_WEBHOOK_SECRET=<случайная строка>
 TELEGRAM_SESSION_SECRET=<случайная строка>
 PUBLIC_BASE_URL=https://hunter.example.com
 ADMIN_TELEGRAM_IDS=<ваш Telegram ID>
+UNLIMITED_TELEGRAM_IDS=<ваш Telegram ID>,<ID второго пользователя>
 CLOUDFLARE_TUNNEL_TOKEN=...
 ```
 
 Свой ID можно узнать командой `/id` этому же боту в личном чате.
+
+Пользователи из `UNLIMITED_TELEGRAM_IDS` не ограничены лимитами `ai.max_per_run` и `ai.max_per_day`: сервер подставляет для них нулевые бюджеты (без лимита) при каждом запуске, независимо от сохранённого профиля. В локальном конфиге `0` в этих полях тоже означает безлимит.
 
 ## 4. Деплой по SSH
 

@@ -17,6 +17,7 @@ watch_interval_seconds = 120
 [ai]
 model = "muse-ember-1.1-free"
 fallback_model = "hy4-flash"
+# Лимиты запросов к модели; 0 означает безлимит.
 max_per_run = 20
 max_per_day = 50
 # Сколько запросов к модели выполнять одновременно.

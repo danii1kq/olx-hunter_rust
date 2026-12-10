@@ -589,10 +589,12 @@ impl Budget {
     }
 
     /// Reserves one slot of the per-run budget, or returns false.
+    /// A limit of `0` means unlimited: counting continues for symmetry with
+    /// `release`, but it never blocks.
     fn try_reserve(&self, limit: u32) -> bool {
         let mut current = self.used.load(Ordering::SeqCst);
         loop {
-            if current >= limit {
+            if limit != 0 && current >= limit {
                 return false;
             }
             match self.used.compare_exchange(
@@ -1270,6 +1272,19 @@ mod tests {
             fail_always: AtomicBool::new(false),
             last_payload: Mutex::new(None),
         })
+    }
+
+    #[test]
+    fn zero_per_run_budget_never_blocks() {
+        let unlimited = Budget::new();
+        for _ in 0..1000 {
+            assert!(unlimited.try_reserve(0));
+        }
+        unlimited.release();
+        let limited = Budget::new();
+        assert!(limited.try_reserve(2));
+        assert!(limited.try_reserve(2));
+        assert!(!limited.try_reserve(2));
     }
 
     #[tokio::test]

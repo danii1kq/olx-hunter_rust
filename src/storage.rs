@@ -416,7 +416,8 @@ pub fn reserve_attempt(
         params![today, tomorrow],
         |row| row.get(0),
     )?;
-    if daily >= i64::from(per_day) {
+    // A per-day budget of 0 means unlimited: attempts are still recorded.
+    if per_day != 0 && daily >= i64::from(per_day) {
         transaction.commit()?;
         return Ok(None);
     }
@@ -1606,6 +1607,12 @@ mod tests {
             reserve_attempt(&mut connection, run_id, listing_id, "key", 1)
                 .unwrap()
                 .is_none()
+        );
+        // Zero per-day budget means unlimited.
+        assert!(
+            reserve_attempt(&mut connection, run_id, listing_id, "key", 0)
+                .unwrap()
+                .is_some()
         );
     }
 
