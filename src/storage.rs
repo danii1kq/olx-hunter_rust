@@ -465,6 +465,7 @@ fn run_summary_from_row(row: &Row<'_>) -> rusqlite::Result<RunSummary> {
     let reduced = serde_json::json!({
         "query": profile.get("query").cloned().unwrap_or(Value::Null),
         "city": profile.get("city").cloned().unwrap_or(Value::Null),
+        "min_price_kzt": profile.get("min_price_kzt").cloned().unwrap_or(Value::Null),
         "max_price_kzt": profile.get("max_price_kzt").cloned().unwrap_or(Value::Null),
         "min_score": profile.get("min_score").cloned().unwrap_or(Value::Null),
     });

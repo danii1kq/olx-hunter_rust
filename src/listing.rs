@@ -265,10 +265,13 @@ pub fn filter_reason(
     since: Option<DateTime<Utc>>,
     allow_unknown: bool,
 ) -> Option<&'static str> {
-    if let Some(price) = listing.price_kzt
-        && price > config.max_price_kzt
-    {
-        return Some("price_above_limit");
+    if let Some(price) = listing.price_kzt {
+        if config.max_price_kzt.is_some_and(|max| price > max) {
+            return Some("price_above_limit");
+        }
+        if config.min_price_kzt.is_some_and(|min| price < min) {
+            return Some("price_below_limit");
+        }
     }
     if let Some(city) = &listing.city
         && city.to_lowercase() != config.city.to_lowercase()
@@ -609,6 +612,18 @@ mod tests {
         assert_eq!(
             filter_reason(&expensive, &config, now(), None, false),
             Some("price_above_limit")
+        );
+        let mut ranged = config.clone();
+        ranged.min_price_kzt = Some(160_000);
+        assert_eq!(
+            filter_reason(&listing, &ranged, now(), None, false),
+            Some("price_below_limit")
+        );
+        let mut unbounded = config.clone();
+        unbounded.max_price_kzt = None;
+        assert_eq!(
+            filter_reason(&expensive, &unbounded, now(), None, false),
+            None
         );
         let foreign = Listing {
             city: Some("Астана".into()),

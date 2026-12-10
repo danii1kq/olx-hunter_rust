@@ -52,7 +52,8 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, cate
   const initial = config ?? defaultConfig
   const [query, setQuery] = useState(initial.query)
   const [city, setCity] = useState(initial.city)
-  const [maxPrice, setMaxPrice] = useState(String(initial.max_price_kzt))
+  const [maxPrice, setMaxPrice] = useState(initial.max_price_kzt ? String(initial.max_price_kzt) : "")
+  const [minPrice, setMinPrice] = useState(initial.min_price_kzt ? String(initial.min_price_kzt) : "")
   const [maxAge, setMaxAge] = useState(String(initial.max_age_hours))
   const [minScore, setMinScore] = useState(String(initial.min_score))
   const [reference, setReference] = useState(initial.reference_price_kzt ? String(initial.reference_price_kzt) : "")
@@ -110,8 +111,8 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, cate
   const [key, setKey] = useState("")
   const [error, setError] = useState("")
   const [saving, setSaving] = useState(false)
-  const [initialSnapshot] = useState(() => JSON.stringify({ query: initial.query, city: initial.city, maxPrice: String(initial.max_price_kzt), maxAge: String(initial.max_age_hours), minScore: String(initial.min_score), reference: initial.reference_price_kzt ? String(initial.reference_price_kzt) : "", delay: String(initial.request_delay_seconds), maxPages: String(initial.max_pages), maxNav: String(initial.max_navigations), workers: String(initial.ai.workers), model: initial.ai.model, fallbackModel: initial.ai.fallback_model ?? "", desired: (config?.desired ?? []).join("\n"), flags: (config?.red_flags ?? []).join("\n"), categoryId: initial.category_id ?? null }))
-  const dirty = JSON.stringify({ query, city, maxPrice, maxAge, minScore, reference, delay, maxPages, maxNav, workers, model, fallbackModel, desired, flags, categoryId }) !== initialSnapshot
+  const [initialSnapshot] = useState(() => JSON.stringify({ query: initial.query, city: initial.city, maxPrice: initial.max_price_kzt ? String(initial.max_price_kzt) : "", minPrice: initial.min_price_kzt ? String(initial.min_price_kzt) : "", maxAge: String(initial.max_age_hours), minScore: String(initial.min_score), reference: initial.reference_price_kzt ? String(initial.reference_price_kzt) : "", delay: String(initial.request_delay_seconds), maxPages: String(initial.max_pages), maxNav: String(initial.max_navigations), workers: String(initial.ai.workers), model: initial.ai.model, fallbackModel: initial.ai.fallback_model ?? "", desired: (config?.desired ?? []).join("\n"), flags: (config?.red_flags ?? []).join("\n"), categoryId: initial.category_id ?? null }))
+  const dirty = JSON.stringify({ query, city, maxPrice, minPrice, maxAge, minScore, reference, delay, maxPages, maxNav, workers, model, fallbackModel, desired, flags, categoryId }) !== initialSnapshot
 
   function handleOpenChange(next: boolean) {
     if (!next && !required && dirty && !window.confirm("Есть несохранённые изменения. Закрыть без сохранения?")) return
@@ -121,7 +122,8 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, cate
   async function submit(event: FormEvent) {
     event.preventDefault()
     setError("")
-    const parsedPrice = Number.parseInt(maxPrice, 10)
+    const parsedMaxPrice = maxPrice.trim() ? Number.parseInt(maxPrice, 10) : null
+    const parsedMinPrice = minPrice.trim() ? Number.parseInt(minPrice, 10) : null
     const parsedAge = Number.parseInt(maxAge, 10)
     const parsedScore = Number.parseInt(minScore, 10)
     const parsedReference = reference.trim() ? Number.parseInt(reference, 10) : null
@@ -131,7 +133,9 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, cate
     const parsedWorkers = Number.parseInt(workers, 10)
     if (!query.trim()) return setError("Укажите, что вы ищете.")
     if (!city.trim()) return setError("Укажите город.")
-    if (!Number.isFinite(parsedPrice) || parsedPrice <= 0) return setError("Максимальная цена должна быть больше нуля, например 200000.")
+    if (parsedMinPrice !== null && (!Number.isFinite(parsedMinPrice) || parsedMinPrice <= 0)) return setError("Цена «от» должна быть больше нуля или пустой - без нижней границы.")
+    if (parsedMaxPrice !== null && (!Number.isFinite(parsedMaxPrice) || parsedMaxPrice <= 0)) return setError("Цена «до» должна быть больше нуля или пустой - без верхней границы.")
+    if (parsedMinPrice !== null && parsedMaxPrice !== null && parsedMinPrice > parsedMaxPrice) return setError("Цена «от» не должна быть больше цены «до».")
     if (!Number.isFinite(parsedAge) || parsedAge < 1 || parsedAge > 168) return setError("Свежесть должна быть от 1 до 168 часов.")
     if (!Number.isFinite(parsedScore) || parsedScore < 1 || parsedScore > 10) return setError("Порог оценки должен быть от 1 до 10.")
     if (parsedReference !== null && (!Number.isFinite(parsedReference) || parsedReference <= 0)) return setError("Ориентир цены должен быть больше нуля или пустым.")
@@ -145,7 +149,8 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, cate
       ...initial,
       query: query.trim(),
       city: city.trim(),
-      max_price_kzt: parsedPrice,
+      min_price_kzt: parsedMinPrice,
+      max_price_kzt: parsedMaxPrice,
       max_age_hours: parsedAge,
       min_score: parsedScore,
       reference_price_kzt: parsedReference,
@@ -188,7 +193,8 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, cate
           <div className="field-grid">
             <label className="field field-wide"><span>Запрос</span><input className="input" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Например, ThinkPad T14" maxLength={120} required /></label>
             <label className="field"><span>Город</span><input className="input" value={city} onChange={(e) => setCity(e.target.value)} placeholder="Алматы" required /></label>
-            <label className="field"><span>Макс. цена, ₸</span><input className="input" inputMode="numeric" value={maxPrice} onChange={(e) => setMaxPrice(cleanInt(e.target.value))} placeholder="200000" required /></label>
+            <label className="field"><span>Цена от, ₸ <small>необязательно</small></span><input className="input" inputMode="numeric" value={minPrice} onChange={(e) => setMinPrice(cleanInt(e.target.value))} placeholder="Без нижней границы" /></label>
+            <label className="field"><span>Цена до, ₸ <small>необязательно</small></span><input className="input" inputMode="numeric" value={maxPrice} onChange={(e) => setMaxPrice(cleanInt(e.target.value))} placeholder="Без верхней границы" /></label>
           </div>
 
           <div className="field field-wide" style={{ marginTop: 12 }}>

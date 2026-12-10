@@ -1,5 +1,7 @@
 query = "ThinkPad T14"
 city = "Алматы"
+# Границы цены необязательны: можно задать одну или обе.
+# min_price_kzt = 50000
 max_price_kzt = 200000
 max_age_hours = 72
 min_score = 8

@@ -191,6 +191,7 @@ fn build_payload(
     let mut criteria = json!({
         "query": config.query,
         "city": config.city,
+        "min_price_kzt": config.min_price_kzt,
         "max_price_kzt": config.max_price_kzt,
         "reference_price_kzt": config.reference_price_kzt,
         "desired": config.desired,

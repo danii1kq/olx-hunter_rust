@@ -19,6 +19,10 @@ async function request<T>(path: string, token: string, options: RequestInit = {}
   return response.json() as Promise<T>
 }
 
+function fmtPrice(value: number): string {
+  return new Intl.NumberFormat("ru-RU").format(value)
+}
+
 function phaseLabel(phase: string) {
   return ({ starting: "Запускаем поиск…", searching: "Собираем объявления…", analyzing: "Оценивает модель…", watching: "Следим за новыми объявлениями", completed: "Готово", partial: "Готово частично", failed: "Ошибка", interrupted: "Прервано", running: "Идёт поиск", idle: "Готов к поиску" } as Record<string, string>)[phase] ?? "Готов к поиску"
 }
@@ -404,7 +408,7 @@ function App() {
           {profile && page === "listings" && <div className="profile-line">
             <span className="profile-chip">{profile.query}</span>
             {profile.city && <span className="profile-chip">{profile.city}</span>}
-            {profile.max_price_kzt ? <span className="profile-chip">до {new Intl.NumberFormat("ru-RU").format(profile.max_price_kzt)} ₸</span> : null}
+            {profile.min_price_kzt && profile.max_price_kzt ? <span className="profile-chip">{fmtPrice(profile.min_price_kzt)}–{fmtPrice(profile.max_price_kzt)} ₸</span> : profile.min_price_kzt ? <span className="profile-chip">от {fmtPrice(profile.min_price_kzt)} ₸</span> : profile.max_price_kzt ? <span className="profile-chip">до {fmtPrice(profile.max_price_kzt)} ₸</span> : null}
             {boot?.config?.category_id && categoryById.get(boot.config.category_id) ? <span className="profile-chip">{categoryById.get(boot.config.category_id)?.name}</span> : null}
           </div>}
         </div>

@@ -82,7 +82,12 @@ fn default_workers() -> u32 {
 pub struct Config {
     pub query: String,
     pub city: String,
-    pub max_price_kzt: i64,
+    /// Optional upper price bound in tenge; `None` means no limit.
+    #[serde(default)]
+    pub max_price_kzt: Option<i64>,
+    /// Optional lower price bound in tenge; `None` means no limit.
+    #[serde(default)]
+    pub min_price_kzt: Option<i64>,
     #[serde(default = "default_max_age_hours")]
     pub max_age_hours: u32,
     #[serde(default = "default_min_score")]
@@ -139,8 +144,20 @@ impl Config {
         if self.city.is_empty() || self.city.chars().count() > 120 {
             return Err("city должен быть от 1 до 120 символов".into());
         }
-        if self.max_price_kzt <= 0 {
+        if let Some(max_price) = self.max_price_kzt
+            && max_price <= 0
+        {
             return Err("max_price_kzt должен быть положительным".into());
+        }
+        if let Some(min_price) = self.min_price_kzt
+            && min_price <= 0
+        {
+            return Err("min_price_kzt должен быть положительным".into());
+        }
+        if let (Some(min_price), Some(max_price)) = (self.min_price_kzt, self.max_price_kzt)
+            && min_price > max_price
+        {
+            return Err("min_price_kzt не должен превышать max_price_kzt".into());
         }
         if !(1..=168).contains(&self.max_age_hours) {
             return Err("max_age_hours должен быть от 1 до 168".into());
@@ -253,6 +270,23 @@ mod tests {
         assert_eq!(Config::from_toml(MINIMAL).unwrap().category_id, None);
         let bad = format!("{MINIMAL}\ncategory_id = 0\n");
         assert!(Config::from_toml(&bad).is_err());
+    }
+
+    #[test]
+    fn price_bounds_are_optional_and_ordered() {
+        let both_missing = Config::from_toml("query = \"X\"\ncity = \"Y\"\n").unwrap();
+        assert_eq!(both_missing.max_price_kzt, None);
+        assert_eq!(both_missing.min_price_kzt, None);
+        let range = format!("{MINIMAL}\nmin_price_kzt = 50000\n");
+        let config = Config::from_toml(&range).unwrap();
+        assert_eq!(config.min_price_kzt, Some(50_000));
+        assert_eq!(config.max_price_kzt, Some(200_000));
+        assert_eq!(
+            Config::from_profile_json(&config.to_profile_json()).unwrap(),
+            config
+        );
+        let inverted = format!("{MINIMAL}\nmin_price_kzt = 300000\n");
+        assert!(Config::from_toml(&inverted).is_err());
     }
 
     #[test]
