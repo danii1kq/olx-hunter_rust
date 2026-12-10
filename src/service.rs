@@ -1362,7 +1362,17 @@ mod tests {
             .await
             .unwrap();
         let summaries = summaries(&db_path, None, 10, None).await.unwrap();
-        assert_eq!(summaries[0].profile["category_id"], 85);
+        let run_id = summaries[0].id;
+        // Run summaries only expose a few profile fields; the stored
+        // profile itself carries the effective category.
+        let stored = db_call(&db_path, move |connection| {
+            Ok(storage::find_run(connection, run_id)?)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let profile: Value = serde_json::from_str(&stored.profile).unwrap();
+        assert_eq!(profile["category_id"], 85);
     }
 
     #[tokio::test]
