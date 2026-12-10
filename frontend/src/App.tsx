@@ -55,8 +55,21 @@ function App() {
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
-    localStorage.setItem("olx-hunter-theme", theme)
   }, [theme])
+
+  useEffect(() => {
+    if (localStorage.getItem("olx-hunter-theme")) return
+    const media = window.matchMedia("(prefers-color-scheme: dark)")
+    const handler = () => setTheme(media.matches ? "dark" : "light")
+    media.addEventListener("change", handler)
+    return () => media.removeEventListener("change", handler)
+  }, [])
+
+  function toggleTheme() {
+    const next = theme === "dark" ? "light" : "dark"
+    localStorage.setItem("olx-hunter-theme", next)
+    setTheme(next)
+  }
 
   useEffect(() => {
     let cancelled = false
@@ -322,7 +335,7 @@ function App() {
     <header className="topbar">
       <div className="brand"><span className="brand-mark"><Search size={19} /></span>OLX Hunter</div>
       <div className="topbar-actions">
-        <button type="button" className="icon-btn" aria-label={theme === "dark" ? "Светлая тема" : "Тёмная тема"} onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>{theme === "dark" ? <Sun size={19} /> : <Moon size={19} />}</button>
+        <button type="button" className="icon-btn" aria-label={theme === "dark" ? "Светлая тема" : "Тёмная тема"} onClick={toggleTheme}>{theme === "dark" ? <Sun size={19} /> : <Moon size={19} />}</button>
         <button type="button" className="icon-btn" aria-label="Настройки" onClick={() => setSettingsOpen(true)}><Settings2 size={19} /></button>
       </div>
     </header>

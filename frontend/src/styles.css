@@ -12,17 +12,26 @@
   --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
   --border: color-mix(in srgb, var(--text) 10%, transparent);
   --green: #1a9e54;
-  --green-soft: color-mix(in srgb, #1a9e54 14%, transparent);
+  --green-soft: color-mix(in srgb, var(--green) 14%, transparent);
   --amber: #b7791f;
-  --amber-soft: color-mix(in srgb, #e8a13a 18%, transparent);
+  --amber-soft: color-mix(in srgb, var(--amber) 18%, transparent);
   --danger: #dc2626;
-  --danger-soft: color-mix(in srgb, #dc2626 12%, transparent);
+  --danger-soft: color-mix(in srgb, var(--danger) 12%, transparent);
   --radius: 16px;
   color-scheme: light;
 }
 :root[data-theme="dark"] {
-  --surface-2: #26262b;
+  --bg: var(--tg-bg, #121815);
+  --surface: var(--tg-secondary-bg, #1b241e);
+  --surface-2: #26312a;
+  --text: var(--tg-text, #e7efe7);
+  --hint: var(--tg-hint, #9aab9c);
+  --accent: var(--tg-button, #4ea36a);
+  --accent-text: var(--tg-button-text, #ffffff);
   --border: color-mix(in srgb, var(--text) 16%, transparent);
+  --green: #4ade80;
+  --amber: #fbbf24;
+  --danger: #f87171;
   color-scheme: dark;
 }
 

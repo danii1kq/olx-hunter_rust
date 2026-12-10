@@ -13,6 +13,8 @@
   ready?: () => void
   expand?: () => void
   setHeaderColor?: (color: string) => void
+  setBackgroundColor?: (color: string) => void
+  setBottomBarColor?: (color: string) => void
   onEvent?: (event: string, handler: () => void) => void
   offEvent?: (event: string, handler: () => void) => void
   safeAreaInset?: { top?: number; bottom?: number; left?: number; right?: number }
@@ -54,8 +56,9 @@ export function isTelegramMiniApp(): boolean {
 
 /** Applies Telegram theme params as CSS variables (with own fallbacks). */
 export function applyThemeVars(): void {
-  const params = telegramWebApp()?.themeParams
-  if (!params) return
+  const webApp = telegramWebApp()
+  const params = webApp?.themeParams
+  if (!webApp || !params) return
   const root = document.documentElement.style
   const set = (name: string, value?: string) => {
     if (value) root.setProperty(name, value)
@@ -67,6 +70,15 @@ export function applyThemeVars(): void {
   set("--tg-button", params.button_color)
   set("--tg-button-text", params.button_text_color)
   set("--tg-secondary-bg", params.secondary_bg_color)
+  if (params.bg_color) {
+    try {
+      webApp.setHeaderColor?.(params.bg_color)
+      webApp.setBackgroundColor?.(params.bg_color)
+      webApp.setBottomBarColor?.(params.secondary_bg_color ?? params.bg_color)
+    } catch {
+      // Older Telegram clients do not expose every color method.
+    }
+  }
 }
 
 /** Applies Telegram theme/expansion as early as possible. */

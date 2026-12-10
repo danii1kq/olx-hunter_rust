@@ -376,14 +376,31 @@ pub async fn notify_new_items(
         for (recipient_key, chat_id) in &recipients {
             let enqueue_items = payload.clone();
             let key = *recipient_key;
-            db_call(db_path, move |connection| {
+            let already_sent: Vec<i64> = db_call(db_path, move |connection| {
+                let mut sent = Vec::new();
                 for item in &enqueue_items {
-                    storage::enqueue_outbox(connection, key, &item.analysis_key, run_id, item.id)?;
+                    if !storage::enqueue_outbox(
+                        connection,
+                        key,
+                        &item.analysis_key,
+                        run_id,
+                        item.id,
+                    )? {
+                        sent.push(item.id);
+                    }
                 }
-                Ok(())
+                Ok(sent)
             })
             .await
             .map_err(|error| error.to_string())?;
+            if !already_sent.is_empty() {
+                db_call(db_path, move |connection| {
+                    storage::mark_notified(connection, run_id, &already_sent)?;
+                    Ok(())
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            }
             let pending_db = db_path.to_path_buf();
             let pending = db_call(&pending_db, move |connection| {
                 Ok(storage::pending_outbox(connection, key, run_id)?)

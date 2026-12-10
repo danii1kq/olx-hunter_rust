@@ -1190,14 +1190,14 @@ pub fn enqueue_outbox(
     analysis_key: &str,
     run_id: i64,
     listing_id: i64,
-) -> StorageResult<()> {
+) -> StorageResult<bool> {
     let now = timestamp();
-    connection.execute(
+    let changed = connection.execute(
         "INSERT OR IGNORE INTO telegram_outbox(recipient_user_id,analysis_key,run_id,listing_id,status,created_at,updated_at)
          VALUES (?,?,?,?,'pending',?,?)",
         params![recipient_user_id, analysis_key, run_id, listing_id, now, now],
     )?;
-    Ok(())
+    Ok(changed > 0)
 }
 
 pub fn pending_outbox(
