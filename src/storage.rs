@@ -325,6 +325,9 @@ fn snapshot_json(listing: &Listing) -> String {
         "published_at": listing.published_at,
         "image_url": listing.image_url,
         "attributes": listing.attributes,
+        "market_eligible": crate::listing::market_exclusion(
+            &format!("{} {}", listing.title, listing.description)
+        ).is_none(),
     })
     .to_string()
 }
@@ -1113,9 +1116,9 @@ pub fn unnotified_items(
     Ok(items)
 }
 
-/// Comparable price sample for one listing. Prefers candidates whose
-/// snapshot attributes all match the target listing; falls back to the
-/// city+query sample and reports which scope was used.
+/// Comparable price sample for one listing, widened from the city to the
+/// whole country when the local sample is small. Listings flagged as broken
+/// or bait are excluded, so they never move the median.
 pub fn market_sample(
     connection: &Connection,
     city: &str,
@@ -1129,14 +1132,19 @@ pub fn market_sample(
     let snapshots = statement
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    let mut city_prices = Vec::new();
-    let mut spec_prices = Vec::new();
+    let mut city_spec = Vec::new();
+    let mut city_all = Vec::new();
+    let mut country_spec = Vec::new();
+    let mut country_all = Vec::new();
     for snapshot in snapshots {
         let snapshot: Value = serde_json::from_str(&snapshot).unwrap_or(Value::Null);
-        let same_city = snapshot
-            .get("city")
-            .and_then(Value::as_str)
-            .is_some_and(|candidate| candidate.to_lowercase() == city.to_lowercase());
+        if snapshot
+            .get("market_eligible")
+            .and_then(Value::as_bool)
+            .is_some_and(|eligible| !eligible)
+        {
+            continue;
+        }
         let title = snapshot
             .get("title")
             .and_then(Value::as_str)
@@ -1148,10 +1156,13 @@ pub fn market_sample(
         else {
             continue;
         };
-        if !same_city || !matches_query(title, query) {
+        if !matches_query(title, query) {
             continue;
         }
-        city_prices.push(price);
+        let same_city = snapshot
+            .get("city")
+            .and_then(Value::as_str)
+            .is_some_and(|candidate| candidate.to_lowercase() == city.to_lowercase());
         let attributes = snapshot.get("attributes").and_then(Value::as_object);
         let matches_spec = !target_attributes.is_empty()
             && target_attributes.iter().all(|(key, value)| {
@@ -1159,17 +1170,29 @@ pub fn market_sample(
                     .and_then(|attrs| attrs.get(key))
                     .is_some_and(|candidate| candidate == value)
             });
+        country_all.push(price);
         if matches_spec {
-            spec_prices.push(price);
+            country_spec.push(price);
+        }
+        if same_city {
+            city_all.push(price);
+            if matches_spec {
+                city_spec.push(price);
+            }
         }
     }
-    if spec_prices.len() >= 10 {
-        Ok((spec_prices, "spec"))
-    } else {
-        Ok((city_prices, "city"))
+    for (prices, scope) in [
+        (city_spec, "spec_city"),
+        (city_all, "city"),
+        (country_spec, "spec_country"),
+        (country_all, "country"),
+    ] {
+        if prices.len() >= 10 {
+            return Ok((prices, scope));
+        }
     }
+    Ok((Vec::new(), "country"))
 }
-
 /// One queued Telegram delivery.
 #[derive(Debug, Clone)]
 pub struct OutboxRow {

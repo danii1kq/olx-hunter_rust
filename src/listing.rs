@@ -265,6 +265,50 @@ pub fn filter_reason(
     None
 }
 
+/// Markers of damaged, broken or bait listings that must not shape the
+/// market median. Negations such as "без дефектов" are not flagged.
+const MARKET_EXCLUSIONS: &[&str] = &[
+    "не работает",
+    "сломан",
+    "на запчаст",
+    "донор",
+    "брак",
+    "дефект",
+    "разбит",
+    "битый",
+    "не включа",
+    "неисправ",
+    "после ремонта",
+    "требует ремонта",
+    "восстановлен",
+    "уценк",
+    "реальная цена",
+    "реальную цену",
+    "реальные цены",
+];
+
+fn is_negated(lowered: &str, index: usize) -> bool {
+    // Stay on char boundaries: Cyrillic is two bytes per char.
+    let start = lowered[..index]
+        .char_indices()
+        .rev()
+        .take(10)
+        .last()
+        .map(|(offset, _)| offset)
+        .unwrap_or(0);
+    let prefix = &lowered[start..index];
+    prefix.contains("без ") || prefix.contains("не имеет")
+}
+
+/// Returns the first exclusion marker found in a listing text.
+pub fn market_exclusion(text: &str) -> Option<&'static str> {
+    let lowered = text.to_lowercase();
+    MARKET_EXCLUSIONS.iter().copied().find(|marker| {
+        lowered
+            .match_indices(marker)
+            .any(|(index, _)| !is_negated(&lowered, index))
+    })
+}
 /// Replaces links, e-mail addresses and phone numbers with a neutral marker.
 pub fn redact(text: &str) -> String {
     let text = CONTACT_RE.replace_all(text, "[контакт]");
@@ -401,6 +445,16 @@ mod tests {
         assert!(canonical_url("https://example.org/d/x").is_err());
     }
 
+    #[test]
+    fn flags_damaged_and_bait_listings() {
+        assert!(market_exclusion("Ноутбук не работает, на запчасти").is_some());
+        assert!(market_exclusion("Срочно! Реальная цена, торг").is_some());
+        assert_eq!(
+            market_exclusion("Отличный ноутбук, без дефектов и царапин"),
+            None
+        );
+        assert_eq!(market_exclusion("Lenovo ThinkPad, состояние хорошее"), None);
+    }
     #[test]
     fn redacts_contacts() {
         let text = redact("Звоните +7 777 123 45 67, почта seller@example.com или https://t.me/x");

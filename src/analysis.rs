@@ -21,7 +21,8 @@ const SYSTEM_PROMPT: &str = "Оцени объявление по критери
 Указывай риски и недостаток данных. Верни только JSON с полями: score (целое 1-10), summary (строка), \
 pros (массив строк), risks (массив строк), verdict (inspect, clarify или skip). \
 В каждом массиве укажи не более пяти пунктов. inspect означает проверить объявление, а не гарантию покупки. \
-Не повторяй пункты. Без ориентира цены не ставь оценку выше 8. inspect допустим только при оценке от 7, \
+Не повторяй пункты. Без ориентира цены не ставь оценку выше 8. market_price_kzt - \
+локальная медиана похожих объявлений, используй её как ориентир, но не как гарантию. inspect допустим только при оценке от 7, \
 skip - при оценке не выше 6.";
 
 /// Model verdict; the string values match the original JSON contract.
@@ -525,10 +526,16 @@ pub fn parse_chat_response(text: &str, payload: &Value) -> Result<Analysis, Anal
     let mut analysis: Analysis = serde_json::from_str(&content)
         .map_err(|error| AnalysisError::InvalidResponse(error.to_string()))?;
     analysis.sanitize();
-    let reference = payload
-        .get("criteria")
+    // A locally computed market median is a valid anchor too.
+    let criteria = payload.get("criteria");
+    let reference = criteria
         .and_then(|criteria| criteria.get("reference_price_kzt"))
-        .and_then(Value::as_i64);
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            criteria
+                .and_then(|criteria| criteria.get("market_price_kzt"))
+                .and_then(Value::as_i64)
+        });
     analysis
         .validate(reference)
         .map_err(AnalysisError::InvalidResponse)?;
@@ -631,6 +638,17 @@ mod tests {
         assert!(analysis.validate(Some(100)).is_ok());
     }
 
+    #[test]
+    fn market_median_can_replace_the_user_reference() {
+        let payload = json!({"criteria": {"market_price_kzt": 200000}, "listing": {}});
+        let content = "{\"score\": 9, \"summary\": \"ok\", \"pros\": [], \"risks\": [], \"verdict\": \"inspect\"}";
+        let text = serde_json::json!({
+            "choices": [{"finish_reason": "stop", "message": {"content": content}}]
+        })
+        .to_string();
+        assert!(parse_chat_response(&text, &payload).is_ok());
+        assert!(parse_chat_response(&text, &json!({"criteria": {}})).is_err());
+    }
     #[test]
     fn parses_fenced_chat_response() {
         let payload = json!({"criteria": {"reference_price_kzt": 100}, "listing": {}});

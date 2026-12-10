@@ -450,7 +450,31 @@ async fn store_listing(
     let mut cached: Option<String> = None;
     let mut final_reason = reason;
     if final_reason.is_none() {
-        let prepared = payload_for(listing, config);
+        let mut prepared = payload_for(listing, config);
+        if config.reference_price_kzt.is_none() {
+            // No user anchor: estimate it locally from comparable listings.
+            let city = config.city.clone();
+            let query = config.query.clone();
+            let attributes: serde_json::Map<String, Value> = listing
+                .attributes
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let (prices, scope) = db_call(db_path, move |connection| {
+                Ok(storage::market_sample(
+                    connection,
+                    &city,
+                    &query,
+                    &attributes,
+                )?)
+            })
+            .await?;
+            if let Some(stats) = crate::market::market_stats(&prices, scope) {
+                prepared["criteria"]["market_price_kzt"] = serde_json::json!(stats.median);
+                prepared["criteria"]["market_scope"] = serde_json::json!(stats.scope);
+                prepared["criteria"]["market_sample"] = serde_json::json!(stats.count);
+            }
+        }
         let key = cache_key(&prepared, &config.ai.model);
         let match_result = db_call(db_path, move |connection| {
             Ok(storage::cached_analysis(connection, &key)?)

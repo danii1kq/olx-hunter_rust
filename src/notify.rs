@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::config::Config;
+use crate::market::{MarketStats, market_stats};
 use crate::service::db_call;
 use crate::storage;
 use crate::telegram::BotClient;
@@ -35,54 +36,6 @@ pub struct NotifyItem {
     pub market: Option<MarketStats>,
     pub analysis_key: String,
     pub attributes: serde_json::Map<String, Value>,
-}
-
-/// Local price statistics over comparable listings; never model-invented.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct MarketStats {
-    pub median: i64,
-    pub low: i64,
-    pub high: i64,
-    pub count: usize,
-    /// `"spec"` when attributes matched, otherwise the wider `"city"` sample.
-    pub scope: String,
-}
-
-/// Median and interquartile range over IQR-filtered prices; `None` below
-/// ten comparable samples after outlier removal.
-pub fn market_stats(prices: &[i64], scope: &str) -> Option<MarketStats> {
-    if prices.len() < 10 {
-        return None;
-    }
-    let mut sorted = prices.to_vec();
-    sorted.sort_unstable();
-    let percentile = |sorted: &[i64], p: f64| -> i64 {
-        let index = ((sorted.len() - 1) as f64 * p).round() as usize;
-        sorted[index.min(sorted.len() - 1)]
-    };
-    let q1 = percentile(&sorted, 0.25);
-    let q3 = percentile(&sorted, 0.75);
-    let iqr = q3 - q1;
-    let filtered: Vec<i64> = sorted
-        .iter()
-        .copied()
-        .filter(|price| *price >= q1 - 2 * iqr && *price <= q3 + 2 * iqr)
-        .collect();
-    if filtered.len() < 10 {
-        return None;
-    }
-    let median = if filtered.len() % 2 == 1 {
-        filtered[filtered.len() / 2]
-    } else {
-        (filtered[filtered.len() / 2 - 1] + filtered[filtered.len() / 2]) / 2
-    };
-    Some(MarketStats {
-        median,
-        low: percentile(&filtered, 0.25),
-        high: percentile(&filtered, 0.75),
-        count: filtered.len(),
-        scope: scope.to_string(),
-    })
 }
 
 /// Requests a large CDN variant so Telegram does not get a thumbnail.
@@ -144,11 +97,7 @@ pub fn photo_caption(item: &NotifyItem) -> String {
         caption.push_str(&format!("\nРиски: {}", item.risks.join("; ")));
     }
     if let Some(market) = &item.market {
-        let scope_note = if market.scope == "spec" {
-            "похожих с теми же характеристиками"
-        } else {
-            "по запросу в регионе"
-        };
+        let scope_note = market.scope_label();
         caption.push_str(&format!(
             "\n📊 Медиана {scope_note}: ~{} ₸ ({}–{}, выборка {})",
             market.median, market.low, market.high, market.count
@@ -530,7 +479,7 @@ mod tests {
     fn market_stats_needs_ten_samples_and_caption_fits() {
         assert!(market_stats(&[100; 9], "city").is_none());
         let prices: Vec<i64> = (1..=10).map(|value| value * 10_000).collect();
-        let stats = market_stats(&prices, "spec").unwrap();
+        let stats = market_stats(&prices, "spec_city").unwrap();
         assert_eq!(stats.median, 55_000);
         assert_eq!(stats.count, 10);
         let mut rich = item(1);
