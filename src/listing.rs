@@ -61,6 +61,13 @@ pub struct Listing {
     pub attributes: BTreeMap<String, Value>,
     #[serde(default)]
     pub image_url: Option<String>,
+    /// Up to three photo URLs; the first one mirrors `image_url`. Used to
+    /// let the model identify the item and model from pictures.
+    #[serde(default)]
+    pub photos: Vec<String>,
+    /// OLX category id of the offer, when the API reported one.
+    #[serde(default)]
+    pub category_id: Option<i64>,
 }
 
 impl Listing {
@@ -136,6 +143,28 @@ impl Listing {
                 canonical_image_url(value.as_str().ok_or("image_url должен быть строкой")?)
             }
         };
+        let mut photos: Vec<String> = match object.get("photos") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(canonical_image_url)
+                .take(3)
+                .collect(),
+            Some(_) => return Err("photos должен быть массивом строк".into()),
+        };
+        if photos.is_empty()
+            && let Some(url) = &image_url
+        {
+            photos.push(url.clone());
+        }
+        let category_id = match object.get("category_id") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_i64() {
+                Some(id) if id > 0 => Some(id),
+                _ => return Err("category_id должен быть положительным целым".into()),
+            },
+        };
         Ok(Self {
             url,
             title: title.to_string(),
@@ -145,6 +174,8 @@ impl Listing {
             description,
             attributes,
             image_url,
+            photos,
+            category_id,
         })
     }
 }
@@ -372,20 +403,68 @@ pub fn parse_price(text: &str) -> Option<i64> {
     digits.parse::<i64>().ok().filter(|price| *price > 0)
 }
 
-/// True when every query word appears among the title words.
-pub fn matches_query(title: &str, query: &str) -> bool {
-    let words: Vec<String> = WORD_RE
-        .find_iter(&query.to_lowercase())
+/// Lowercase word tokens of a text (letters and digits, no underscores).
+pub fn query_tokens(text: &str) -> Vec<String> {
+    WORD_RE
+        .find_iter(&text.to_lowercase())
         .map(|word| word.as_str().to_string())
-        .collect();
+        .collect()
+}
+
+/// Curated synonym groups: a query for one word should also find listings
+/// that use another word for the same kind of item ("телефон" finds
+/// "смартфон" and "iPhone"). Precision is left to the model stage.
+const SYNONYM_GROUPS: &[&[&str]] = &[
+    &["телефон", "смартфон", "айфон", "iphone"],
+    &["ноутбук", "ноут", "лэптоп", "laptop", "макбук", "macbook"],
+    &["авто", "автомобиль", "машина", "car"],
+    &["телевизор", "телик", "tv"],
+    &["велосипед", "байк", "bicycle"],
+    &["наушники", "earbuds", "headphones"],
+];
+
+fn stem_match(left: &str, right: &str) -> bool {
+    let shortest = left.chars().count().min(right.chars().count());
+    shortest >= 4 && (left.starts_with(right) || right.starts_with(left))
+}
+
+fn synonym_group(token: &str) -> Option<usize> {
+    // Word forms count too: "смартфоны" belongs to the "смартфон" group.
+    SYNONYM_GROUPS.iter().position(|group| {
+        group
+            .iter()
+            .any(|member| *member == token || stem_match(member, token))
+    })
+}
+
+/// True when two tokens denote the same word for search purposes: equal,
+/// in one synonym group, or sharing a stem of at least four characters
+/// ("телефон" vs "телефоны", "ноутбук" vs "ноутбуки").
+pub fn tokens_match(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    if let (Some(a), Some(b)) = (synonym_group(left), synonym_group(right))
+        && a == b
+    {
+        return true;
+    }
+    stem_match(left, right)
+}
+
+/// True when every query word matches one of the title words, with stem
+/// and synonym expansion (see [`tokens_match`]).
+pub fn matches_query(title: &str, query: &str) -> bool {
+    let words = query_tokens(query);
     if words.is_empty() {
         return false;
     }
-    let title_words: HashSet<String> = WORD_RE
-        .find_iter(&title.to_lowercase())
-        .map(|word| word.as_str().to_string())
-        .collect();
-    words.iter().all(|word| title_words.contains(word))
+    let title_words = query_tokens(title);
+    words.iter().all(|word| {
+        title_words
+            .iter()
+            .any(|candidate| tokens_match(word, candidate))
+    })
 }
 
 #[cfg(test)]
@@ -424,6 +503,49 @@ mod tests {
     fn query_words_must_all_match() {
         assert!(matches_query("Lenovo ThinkPad T14 Gen 2", "thinkpad t14"));
         assert!(!matches_query("Lenovo ThinkPad T460", "thinkpad t14"));
+    }
+
+    #[test]
+    fn query_matching_expands_stems_and_synonyms() {
+        // Word forms share a stem.
+        assert!(matches_query("Телефоны б/у в хорошем состоянии", "телефон"));
+        assert!(matches_query("Ноутбуки Lenovo", "ноутбук"));
+        // Synonyms: a "телефон" query finds smartphone and iPhone titles.
+        assert!(matches_query("Samsung Galaxy S23 смартфон", "телефон"));
+        assert!(matches_query("iPhone 13, 128 ГБ", "телефон"));
+        assert!(matches_query("Айфон 12 Продам", "iphone"));
+        assert!(matches_query("MacBook Air M2", "ноутбук"));
+        // Specific tokens still have to match.
+        assert!(!matches_query("iPhone 12", "iphone 13"));
+        assert!(!matches_query("Смартфон Samsung", "ноутбук"));
+    }
+
+    #[test]
+    fn listing_keeps_photos_and_category() {
+        let listing = Listing::from_value(&serde_json::json!({
+            "url": "https://www.olx.kz/d/obyavlenie/x-ID9.html",
+            "title": "Телефон",
+            "image_url": "https://frankfurt.apollo.olxcdn.com/v1/files/a/image;s=1000x750",
+            "photos": [
+                "https://frankfurt.apollo.olxcdn.com/v1/files/a/image;s=1000x750",
+                "https://frankfurt.apollo.olxcdn.com/v1/files/b/image;s=1000x750",
+                "https://frankfurt.apollo.olxcdn.com/v1/files/c/image;s=1000x750",
+                "https://frankfurt.apollo.olxcdn.com/v1/files/d/image;s=1000x750",
+                "https://evil.example/x.jpg"
+            ],
+            "category_id": 85
+        }))
+        .unwrap();
+        assert_eq!(listing.photos.len(), 3);
+        assert_eq!(listing.category_id, Some(85));
+        let legacy = Listing::from_value(&serde_json::json!({
+            "url": "https://www.olx.kz/d/obyavlenie/x-ID9.html",
+            "title": "Телефон",
+            "image_url": "https://frankfurt.apollo.olxcdn.com/v1/files/a/image;s=1000x750"
+        }))
+        .unwrap();
+        assert_eq!(legacy.photos.len(), 1);
+        assert_eq!(legacy.category_id, None);
     }
 
     #[test]

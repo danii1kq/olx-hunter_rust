@@ -280,6 +280,8 @@ pub fn create_app(options: AppOptions) -> Router {
         .route("/telegram/webhook", post(telegram_webhook))
         .route("/api/telegram/auth", post(telegram_auth))
         .route("/api/bootstrap", get(bootstrap))
+        .route("/api/categories", get(categories))
+        .route("/api/categories/suggest", get(suggest_category))
         .route("/api/settings", put(update_settings))
         .route("/api/scans", post(start_scan))
         .route("/api/scans/current", get(scan_status))
@@ -656,6 +658,30 @@ async fn load_request_config(state: &AppState, owner: Option<i64>) -> Result<Con
             Ok(config)
         }
         None => Config::load(&state.config_path).map_err(ApiError::bad_request),
+    }
+}
+
+/// The full OLX category tree (flat, sorted by slug path) for the picker.
+async fn categories() -> Json<Value> {
+    Json(json!({"categories": crate::categories::all()}))
+}
+
+#[derive(Debug, Deserialize)]
+struct SuggestQuery {
+    q: Option<String>,
+}
+
+/// Suggests a category for a free-form search text ("телефон" ->
+/// "Мобильные телефоны / смартфоны"). Null when nothing generic matches.
+async fn suggest_category(Query(query): Query<SuggestQuery>) -> Json<Value> {
+    let text = query.q.as_deref().unwrap_or_default();
+    match crate::categories::suggest(text) {
+        Some(category) => Json(json!({
+            "category_id": category.id,
+            "name": category.name,
+            "path": crate::categories::path_names(category.id),
+        })),
+        None => Json(json!({"category_id": null})),
     }
 }
 

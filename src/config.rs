@@ -93,6 +93,10 @@ pub struct Config {
     pub red_flags: Vec<String>,
     #[serde(default)]
     pub reference_price_kzt: Option<i64>,
+    /// OLX category id to search in (see the category picker); `None`
+    /// searches across all categories.
+    #[serde(default)]
+    pub category_id: Option<i64>,
     #[serde(default = "default_request_delay")]
     pub request_delay_seconds: f64,
     #[serde(default = "default_max_pages")]
@@ -154,6 +158,11 @@ impl Config {
             && reference <= 0
         {
             return Err("reference_price_kzt должен быть положительным".into());
+        }
+        if let Some(category_id) = self.category_id
+            && category_id <= 0
+        {
+            return Err("category_id должен быть положительным".into());
         }
         if !(0.0..=10.0).contains(&self.request_delay_seconds) {
             return Err("request_delay_seconds должен быть от 0 до 10".into());
@@ -230,6 +239,20 @@ mod tests {
         );
         let over = format!("{MINIMAL}\n[ai]\nmax_per_run = 101\n");
         assert!(Config::from_toml(&over).is_err());
+    }
+
+    #[test]
+    fn category_id_round_trips_and_is_validated() {
+        let text = format!("{MINIMAL}\ncategory_id = 85\n");
+        let config = Config::from_toml(&text).unwrap();
+        assert_eq!(config.category_id, Some(85));
+        assert_eq!(
+            Config::from_profile_json(&config.to_profile_json()).unwrap(),
+            config
+        );
+        assert_eq!(Config::from_toml(MINIMAL).unwrap().category_id, None);
+        let bad = format!("{MINIMAL}\ncategory_id = 0\n");
+        assert!(Config::from_toml(&bad).is_err());
     }
 
     #[test]

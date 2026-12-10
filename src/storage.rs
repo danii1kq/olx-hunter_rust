@@ -324,6 +324,8 @@ fn snapshot_json(listing: &Listing) -> String {
         "city": listing.city,
         "published_at": listing.published_at,
         "image_url": listing.image_url,
+        "photos": listing.photos,
+        "category_id": listing.category_id,
         "attributes": listing.attributes,
         "market_eligible": crate::listing::market_exclusion(
             &format!("{} {}", listing.title, listing.description)

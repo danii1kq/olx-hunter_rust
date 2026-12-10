@@ -140,10 +140,13 @@ struct PageOutcome {
 }
 
 /// One search page source; a mock implementation drives pagination tests.
+/// `query` is `None` in category-only mode (generic category queries such
+/// as "телефон" browse the category feed instead of full-text search).
 trait PageFetcher: Send + Sync {
     fn fetch<'a>(
         &'a self,
-        query: &'a str,
+        query: Option<&'a str>,
+        category_id: Option<i64>,
         offset: usize,
     ) -> Pin<Box<dyn Future<Output = PageOutcome> + Send + 'a>>;
 }
@@ -156,10 +159,13 @@ struct HttpPageFetcher {
 impl PageFetcher for HttpPageFetcher {
     fn fetch<'a>(
         &'a self,
-        query: &'a str,
+        query: Option<&'a str>,
+        category_id: Option<i64>,
         offset: usize,
     ) -> Pin<Box<dyn Future<Output = PageOutcome> + Send + 'a>> {
-        Box::pin(async move { fetch_page(&self.client, &self.pacer, query, offset).await })
+        Box::pin(
+            async move { fetch_page(&self.client, &self.pacer, query, category_id, offset).await },
+        )
     }
 }
 
@@ -187,19 +193,26 @@ fn retry_after_seconds(headers: &reqwest::header::HeaderMap) -> Option<u64> {
 async fn fetch_page(
     client: &reqwest::Client,
     pacer: &Pacer,
-    query: &str,
+    query: Option<&str>,
+    category_id: Option<i64>,
     offset: usize,
 ) -> PageOutcome {
+    let mut params: Vec<(&str, String)> = vec![
+        ("offset", offset.to_string()),
+        ("limit", PAGE_SIZE.to_string()),
+    ];
+    if let Some(query) = query {
+        params.push(("query", query.to_string()));
+    }
+    if let Some(category_id) = category_id {
+        params.push(("category_id", category_id.to_string()));
+    }
     let mut last_error = None;
     for attempt in 0..3u32 {
         pacer.wait().await;
         let response = client
             .get(API_ROOT)
-            .query(&[
-                ("offset", offset.to_string()),
-                ("limit", PAGE_SIZE.to_string()),
-                ("query", query.to_string()),
-            ])
+            .query(&params)
             .header("Accept", "application/json")
             .send()
             .await;
@@ -324,6 +337,13 @@ async fn collect_with(
     let mut selected = 0usize;
     let max_pages = config.max_pages as usize;
     let max_navigations = config.max_navigations as usize;
+    // A generic query naming the selected category itself ("телефон" in
+    // "Мобильные телефоны") browses the category feed: full-text search
+    // would miss listings that never spell the word out in the title.
+    let category_only = config
+        .category_id
+        .is_some_and(|category_id| crate::categories::is_generic_query(&config.query, category_id));
+    let search_query: Option<&str> = (!category_only).then_some(config.query.as_str());
     let mut offset = 0usize;
 
     'outer: while pages < max_pages && !options.stop.is_cancelled() {
@@ -344,7 +364,7 @@ async fn collect_with(
         }
         let requests = requested
             .iter()
-            .map(|request_offset| fetcher.fetch(config.query.as_str(), *request_offset));
+            .map(|request_offset| fetcher.fetch(search_query, config.category_id, *request_offset));
         let responses = join_all(requests).await;
         navigations += responses.len();
         let mut batch_has_offers = false;
@@ -369,7 +389,7 @@ async fn collect_with(
                 if options.stop.is_cancelled() {
                     break 'outer;
                 }
-                match offer_to_listing(&offer, config.query.as_str(), started_at) {
+                match offer_to_listing(&offer, config.query.as_str(), category_only, started_at) {
                     Ok(Some(listing)) => {
                         let identity = olx_id(&listing.url).unwrap_or_else(|| listing.url.clone());
                         if !seen.insert(identity.clone()) || options.known.contains(&identity) {
@@ -430,6 +450,7 @@ async fn collect_with(
 fn offer_to_listing(
     offer: &Value,
     query: &str,
+    category_only: bool,
     _observed_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<Listing>, String> {
     let object = offer.as_object().ok_or("ожидается объект объявления")?;
@@ -442,7 +463,7 @@ fn offer_to_listing(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim();
-    if url.is_empty() || title.is_empty() || !matches_query(title, query) {
+    if url.is_empty() || title.is_empty() || (!category_only && !matches_query(title, query)) {
         return Ok(None);
     }
     let price_kzt = offer_price(object.get("params"));
@@ -469,13 +490,25 @@ fn offer_to_listing(
         .chars()
         .take(20_000)
         .collect::<String>();
-    let image_url = object
+    let photos: Vec<String> = object
         .get("photos")
         .and_then(Value::as_array)
-        .and_then(|photos| photos.first())
-        .and_then(|photo| photo.get("link"))
-        .and_then(Value::as_str)
-        .map(|link| link.replace(";s={width}x{height}", ";s=1000x750"));
+        .map(|photos| {
+            photos
+                .iter()
+                .filter_map(|photo| photo.get("link"))
+                .filter_map(Value::as_str)
+                .take(3)
+                .map(|link| link.replace(";s={width}x{height}", ";s=1000x750"))
+                .collect()
+        })
+        .unwrap_or_default();
+    let image_url = photos.first().cloned();
+    let category_id = object
+        .get("category")
+        .and_then(|category| category.get("id"))
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0);
     let attributes = offer_attributes(object.get("params"));
     let raw = serde_json::json!({
         "url": url,
@@ -486,6 +519,8 @@ fn offer_to_listing(
         "description": description,
         "attributes": attributes,
         "image_url": image_url,
+        "photos": photos,
+        "category_id": category_id,
     });
     Listing::from_value(&raw).map(Some)
 }
@@ -555,7 +590,7 @@ mod tests {
 
     #[test]
     fn converts_api_offer_to_listing() {
-        let listing = offer_to_listing(&offer(), "thinkpad x1", chrono::Utc::now())
+        let listing = offer_to_listing(&offer(), "thinkpad x1", false, chrono::Utc::now())
             .unwrap()
             .unwrap();
         assert_eq!(listing.price_kzt, Some(450_000));
@@ -572,6 +607,11 @@ mod tests {
                 .ends_with(";s=1000x750")
         );
         assert_eq!(
+            listing.photos,
+            listing.image_url.iter().cloned().collect::<Vec<_>>()
+        );
+        assert_eq!(listing.category_id, None);
+        assert_eq!(
             listing.published_at.unwrap().to_rfc3339(),
             "2026-12-06T19:18:02+00:00"
         );
@@ -585,7 +625,8 @@ mod tests {
     impl PageFetcher for CannedFetcher {
         fn fetch<'a>(
             &'a self,
-            _query: &'a str,
+            _query: Option<&'a str>,
+            _category_id: Option<i64>,
             offset: usize,
         ) -> Pin<Box<dyn Future<Output = PageOutcome> + Send + 'a>> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -627,6 +668,15 @@ mod tests {
         max_pages: u32,
         known: HashSet<String>,
     ) -> (usize, SearchResult) {
+        run_canned_query(pages, max_pages, known, None).await
+    }
+
+    async fn run_canned_query(
+        pages: Vec<Vec<Value>>,
+        max_pages: u32,
+        known: HashSet<String>,
+        category_id: Option<i64>,
+    ) -> (usize, SearchResult) {
         let fetcher = CannedFetcher {
             pages: std::sync::Mutex::new(pages),
             calls: std::sync::atomic::AtomicUsize::new(0),
@@ -637,6 +687,7 @@ mod tests {
         )
         .unwrap();
         config.max_pages = max_pages;
+        config.category_id = category_id;
         let result = collect_with(
             &fetcher,
             config,
@@ -704,12 +755,32 @@ mod tests {
     #[test]
     fn skips_cards_that_do_not_match_the_query() {
         assert!(
-            offer_to_listing(&offer(), "macbook", chrono::Utc::now())
+            offer_to_listing(&offer(), "macbook", false, chrono::Utc::now())
                 .unwrap()
                 .is_none()
         );
         let mut broken = offer();
         broken["url"] = Value::String("https://example.org/d/x".into());
-        assert!(offer_to_listing(&broken, "thinkpad x1", chrono::Utc::now()).is_err());
+        assert!(offer_to_listing(&broken, "thinkpad x1", false, chrono::Utc::now()).is_err());
+    }
+
+    #[test]
+    fn category_only_mode_keeps_unworded_titles() {
+        let mut phone = offer();
+        phone["title"] = Value::String("Samsung Galaxy S23".into());
+        phone["category"] = serde_json::json!({"id": 85, "type": "electronics"});
+        // Generic "телефон" query in the phones category: the title has no
+        // "телефон" word, yet the listing belongs to the feed.
+        assert!(
+            offer_to_listing(&phone, "телефон", true, chrono::Utc::now())
+                .unwrap()
+                .is_some()
+        );
+        // The same title is rejected in plain query mode.
+        assert!(
+            offer_to_listing(&phone, "телефон", false, chrono::Utc::now())
+                .unwrap()
+                .is_none()
+        );
     }
 }
