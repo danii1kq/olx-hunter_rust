@@ -83,18 +83,20 @@ max_per_day = 50
 workers = 6
 ```
 
+## Telegram Mini App
+
+Set `OLX_HUNTER_MODE=telegram` together with `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `TELEGRAM_SESSION_SECRET` and an HTTPS `PUBLIC_BASE_URL`. The web UI then runs as a Mini App:
+
+- `initData` is validated with HMAC-SHA256, `auth_date` is time-limited and `query_id` is single-use; sessions last 15 minutes.
+- Only users granted access can open the app. The owner manages access with `olx-hunter access grant <id>`, `access revoke <id>`, `access list` and `access pending`.
+- Each user has a private workspace: own profile in the database, own runs, own favorites, own watch job.
+- `/start`, `/id`, `/help` and `/app` work in the bot's private chat.
+
 ## Notifications
 
-New shortlisted listings can be delivered after a run:
+Shortlisted listings are delivered to the run owner's Telegram chat (or `TELEGRAM_CHAT_ID` for local CLI runs) as photo cards with price, summary, why it matched, risks and the regional median. A JSON webhook can be enabled with `OLX_HUNTER_WEBHOOK`.
 
-```text
-TELEGRAM_BOT_TOKEN=...
-TELEGRAM_CHAT_ID=...
-# or a generic JSON webhook
-OLX_HUNTER_WEBHOOK=https://example.com/hook
-```
-
-Telegram messages are plain text. The webhook receives `{"run_id": ..., "items": [...]}`. Items are marked as delivered only after a successful response.
+Deliveries go through an outbox keyed by user and analysis, so retries never resend an already delivered card. Items are marked delivered only after a successful response.
 
 ## Documentation
 
