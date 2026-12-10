@@ -1225,16 +1225,18 @@ mod tests {
     struct MockAnalyser {
         calls: AtomicUsize,
         fail_always: AtomicBool,
+        last_payload: Mutex<Option<Value>>,
     }
 
     impl Analyser for MockAnalyser {
         fn analyse(
             &self,
-            _payload: Value,
+            payload: Value,
             model: String,
             _fallback: Option<String>,
         ) -> AnalyseFuture {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            *self.last_payload.lock().unwrap() = Some(payload);
             let fail = self.fail_always.load(Ordering::SeqCst);
             Box::pin(async move {
                 if fail {
@@ -1266,9 +1268,48 @@ mod tests {
         Arc::new(MockAnalyser {
             calls: AtomicUsize::new(0),
             fail_always: AtomicBool::new(false),
+            last_payload: Mutex::new(None),
         })
     }
 
+    #[tokio::test]
+    async fn market_anchor_is_computed_when_reference_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data/hunter.sqlite3");
+        prepare_database(db_path.clone(), false).await.unwrap();
+        db_call(&db_path, move |connection| {
+            let run_id = storage::start_run(connection, &config(), None)?;
+            for index in 0..12 {
+                let listing = Listing {
+                    url: format!("https://www.olx.kz/d/obyavlenie/thinkpad-seed-ID{index}.html"),
+                    title: "ThinkPad T14".into(),
+                    price_kzt: Some(100_000 + index * 1000),
+                    city: Some("Алматы".into()),
+                    published_at: Some(Utc::now()),
+                    description: "Рабочий ноутбук".into(),
+                    ..Default::default()
+                };
+                storage::save_item(connection, run_id, &listing, None, None, None, false)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let collector = Arc::new(MockCollector {
+            calls: AtomicUsize::new(0),
+            seen_known: Mutex::new(Vec::new()),
+        });
+        let analyser = analyser();
+        let mut request = ScanRequest::new(config(), db_path);
+        request.use_ai = true;
+        run_scan(request, collector, analyser.clone(), None)
+            .await
+            .unwrap();
+        let payload = analyser.last_payload.lock().unwrap().clone().unwrap();
+        assert_eq!(payload["criteria"]["market_scope"], "city");
+        assert_eq!(payload["criteria"]["market_price_kzt"], 105_500);
+        assert_eq!(payload["criteria"]["market_sample"], 12);
+    }
     #[tokio::test]
     async fn scan_saves_and_analyses_listings() {
         let dir = tempfile::tempdir().unwrap();
