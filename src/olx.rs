@@ -475,7 +475,7 @@ fn offer_to_listing(
         .and_then(|photos| photos.first())
         .and_then(|photo| photo.get("link"))
         .and_then(Value::as_str)
-        .map(|link| link.replace(";s={width}x{height}", ";s=400x300"));
+        .map(|link| link.replace(";s={width}x{height}", ";s=1000x750"));
     let attributes = offer_attributes(object.get("params"));
     let raw = serde_json::json!({
         "url": url,
@@ -569,7 +569,7 @@ mod tests {
                 .image_url
                 .as_deref()
                 .unwrap()
-                .ends_with(";s=400x300")
+                .ends_with(";s=1000x750")
         );
         assert_eq!(
             listing.published_at.unwrap().to_rfc3339(),

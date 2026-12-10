@@ -85,6 +85,20 @@ pub fn market_stats(prices: &[i64], scope: &str) -> Option<MarketStats> {
     })
 }
 
+/// Requests a large CDN variant so Telegram does not get a thumbnail.
+fn large_photo_url(value: &str) -> String {
+    match value.rfind(";s=") {
+        Some(index) => {
+            let rest = &value[index + 3..];
+            let end = rest
+                .find(|character: char| !character.is_ascii_digit() && character != 'x')
+                .unwrap_or(rest.len());
+            format!("{};s=1000x750{}", &value[..index], &rest[end..])
+        }
+        None => value.to_string(),
+    }
+}
+
 fn valid_photo_url(value: &str) -> bool {
     let Ok(parsed) = url::Url::parse(value) else {
         return false;
@@ -100,10 +114,10 @@ fn valid_photo_url(value: &str) -> bool {
 fn listing_markup(run_id: i64, item: &NotifyItem) -> Value {
     let mut rows = Vec::new();
     if item.url.starts_with("https://") {
-        rows.push(json!([{"text": "ÐžÑ‚ÐºÑ€Ñ‹Ñ‚ÑŒ Ð½Ð° OLX", "url": item.url}]));
+        rows.push(json!([{"text": "Открыть на OLX", "url": item.url}]));
     }
     rows.push(json!([{
-        "text": "Ð’ Ð¸Ð·Ð±Ñ€Ð°Ð½Ð½Ð¾Ðµ",
+        "text": "В избранное",
         "callback_data": format!("fav:{run_id}:{}", item.id)
     }]));
     json!({"inline_keyboard": rows})
@@ -113,33 +127,30 @@ fn listing_markup(run_id: i64, item: &NotifyItem) -> Value {
 pub fn photo_caption(item: &NotifyItem) -> String {
     let price = item
         .price_kzt
-        .map(|price| format!("{price} â‚¸"))
-        .unwrap_or_else(|| "Ñ†ÐµÐ½Ð° Ð½Ðµ ÑƒÐºÐ°Ð·Ð°Ð½Ð°".into());
-    let city = item
-        .city
-        .as_deref()
-        .unwrap_or("Ð³Ð¾Ñ€Ð¾Ð´ Ð½Ðµ ÑƒÐºÐ°Ð·Ð°Ð½");
+        .map(|price| format!("{price} ₸"))
+        .unwrap_or_else(|| "цена не указана".into());
+    let city = item.city.as_deref().unwrap_or("город не указан");
     let mut caption = format!(
-        "ðŸ”¥ ÐžÑ†ÐµÐ½ÐºÐ° {}/10 Â· {price}\n{} ({city})",
+        "🔥 Оценка {}/10 · {price}\n{} ({city})",
         item.score, item.title
     );
     if !item.summary.trim().is_empty() {
         caption.push_str(&format!("\n\n{}", item.summary.trim()));
     }
     if !item.pros.is_empty() {
-        caption.push_str(&format!("\n\nÐŸÐ¾Ñ‡ÐµÐ¼Ñƒ: {}", item.pros.join("; ")));
+        caption.push_str(&format!("\n\nПочему: {}", item.pros.join("; ")));
     }
     if !item.risks.is_empty() {
-        caption.push_str(&format!("\nÐ Ð¸ÑÐºÐ¸: {}", item.risks.join("; ")));
+        caption.push_str(&format!("\nРиски: {}", item.risks.join("; ")));
     }
     if let Some(market) = &item.market {
         let scope_note = if market.scope == "spec" {
-            "Ð¿Ð¾Ñ…Ð¾Ð¶Ð¸Ñ… Ñ Ñ‚ÐµÐ¼Ð¸ Ð¶Ðµ Ñ…Ð°Ñ€Ð°ÐºÑ‚ÐµÑ€Ð¸ÑÑ‚Ð¸ÐºÐ°Ð¼Ð¸"
+            "похожих с теми же характеристиками"
         } else {
-            "Ð¿Ð¾ Ð·Ð°Ð¿Ñ€Ð¾ÑÑƒ Ð² Ñ€ÐµÐ³Ð¸Ð¾Ð½Ðµ"
+            "по запросу в регионе"
         };
         caption.push_str(&format!(
-            "\nðŸ“Š ÐœÐµÐ´Ð¸Ð°Ð½Ð° {scope_note}: ~{} â‚¸ ({}â€“{}, Ð²Ñ‹Ð±Ð¾Ñ€ÐºÐ° {})",
+            "\n📊 Медиана {scope_note}: ~{} ₸ ({}–{}, выборка {})",
             market.median, market.low, market.high, market.count
         ));
         if let Some(price) = item.price_kzt
@@ -147,13 +158,11 @@ pub fn photo_caption(item: &NotifyItem) -> String {
             && price < market.median
         {
             let percent = (market.median - price) * 100 / market.median;
-            caption.push_str(&format!(
-                "\nÐ¦ÐµÐ½Ð° Ð½Ð¸Ð¶Ðµ Ð¼ÐµÐ´Ð¸Ð°Ð½Ñ‹ Ð½Ð° {percent}%."
-            ));
+            caption.push_str(&format!("\nЦена ниже медианы на {percent}%."));
         }
     }
     if caption.chars().count() > 1020 {
-        caption = format!("{}â€¦", caption.chars().take(1019).collect::<String>());
+        caption = format!("{}…", caption.chars().take(1019).collect::<String>());
     }
     caption
 }
@@ -180,7 +189,7 @@ fn webhook_url() -> Option<String> {
 /// Builds the Telegram message body without HTML or Markdown.
 pub fn telegram_text(run_id: i64, items: &[NotifyItem]) -> String {
     let mut text = format!(
-        "OLX Hunter: Ð½Ð¾Ð²Ñ‹Ñ… Ð¾Ð±ÑŠÑÐ²Ð»ÐµÐ½Ð¸Ð¹ Ð² Ð¿Ð¾Ð´Ð±Ð¾Ñ€ÐºÐµ - {} (Ð·Ð°Ð¿ÑƒÑÐº {run_id}).",
+        "OLX Hunter: новых объявлений в подборке - {} (запуск {run_id}).",
         items.len()
     );
     for item in items {
@@ -191,19 +200,19 @@ pub fn telegram_text(run_id: i64, items: &[NotifyItem]) -> String {
 
 fn telegram_item_block(item: &NotifyItem) -> String {
     let mut block = format!(
-        "\nâ€¢ {}/10 {} - {}",
+        "\n• {}/10 {} - {}",
         item.score,
         item.title,
         item.price_kzt
-            .map(|price| format!("{price} â‚¸"))
-            .unwrap_or_else(|| "Ñ†ÐµÐ½Ð° Ð½Ðµ ÑƒÐºÐ°Ð·Ð°Ð½Ð°".into())
+            .map(|price| format!("{price} ₸"))
+            .unwrap_or_else(|| "цена не указана".into())
     );
     if !item.url.is_empty() {
         block.push_str(&format!("\n  {}", item.url));
     }
     if let Some(market) = &item.market {
         block.push_str(&format!(
-            "\n  ÐœÐµÐ´Ð¸Ð°Ð½Ð° Ð¿Ð¾ Ñ€ÐµÐ³Ð¸Ð¾Ð½Ñƒ: ~{} â‚¸ (Ð²Ñ‹Ð±Ð¾Ñ€ÐºÐ° {})",
+            "\n  Медиана по региону: ~{} ₸ (выборка {})",
             market.median, market.count
         ));
     }
@@ -215,7 +224,7 @@ fn telegram_item_block(item: &NotifyItem) -> String {
 pub fn telegram_messages(run_id: i64, items: &[NotifyItem]) -> Vec<String> {
     const LIMIT: usize = 4000;
     let header = format!(
-        "OLX Hunter: Ð½Ð¾Ð²Ñ‹Ñ… Ð¾Ð±ÑŠÑÐ²Ð»ÐµÐ½Ð¸Ð¹ Ð² Ð¿Ð¾Ð´Ð±Ð¾Ñ€ÐºÐµ - {} (Ð·Ð°Ð¿ÑƒÑÐº {run_id}).",
+        "OLX Hunter: новых объявлений в подборке - {} (запуск {run_id}).",
         items.len()
     );
     let mut messages = Vec::new();
@@ -252,11 +261,15 @@ async fn send_one(
     run_id: i64,
     item: &NotifyItem,
 ) -> Result<i64, String> {
-    if let Some(photo_url) = item.image_url.as_deref().filter(|url| valid_photo_url(url))
+    if let Some(photo_url) = item
+        .image_url
+        .as_deref()
+        .filter(|url| valid_photo_url(url))
+        .map(large_photo_url)
         && let Ok(result) = client
             .send_photo(
                 chat_id,
-                photo_url,
+                &photo_url,
                 &photo_caption(item),
                 Some(listing_markup(run_id, item)),
             )
@@ -289,7 +302,7 @@ async fn send_webhook(url: &str, run_id: i64, items: &[NotifyItem]) -> Result<()
     if response.status().is_success() {
         Ok(())
     } else {
-        Err(format!("Webhook Ð²ÐµÑ€Ð½ÑƒÐ» HTTP {}", response.status()))
+        Err(format!("Webhook вернул HTTP {}", response.status()))
     }
 }
 
@@ -473,10 +486,10 @@ mod tests {
             price_kzt: Some(170_000),
             score: 8,
             verdict: "inspect".into(),
-            summary: "ÐŸÑ€Ð¾Ð²ÐµÑ€Ð¸Ñ‚ÑŒ".into(),
+            summary: "Проверить".into(),
             url: format!("https://www.olx.kz/d/obyavlenie/x-ID{index}.html"),
             image_url: None,
-            city: Some("ÐÐ»Ð¼Ð°Ñ‚Ñ‹".into()),
+            city: Some("Алматы".into()),
             pros: vec!["SSD 512".into()],
             risks: vec![],
             market: None,
@@ -488,10 +501,8 @@ mod tests {
     #[test]
     fn telegram_text_is_plain_and_complete() {
         let text = telegram_text(7, &[item(1), item(2)]);
-        assert!(text.starts_with(
-            "OLX Hunter: Ð½Ð¾Ð²Ñ‹Ñ… Ð¾Ð±ÑŠÑÐ²Ð»ÐµÐ½Ð¸Ð¹ Ð² Ð¿Ð¾Ð´Ð±Ð¾Ñ€ÐºÐµ - 2 (Ð·Ð°Ð¿ÑƒÑÐº 7)."
-        ));
-        assert!(text.contains("8/10 ThinkPad 1 - 170000 â‚¸"));
+        assert!(text.starts_with("OLX Hunter: новых объявлений в подборке - 2 (запуск 7)."));
+        assert!(text.contains("8/10 ThinkPad 1 - 170000 ₸"));
         assert!(text.contains("https://www.olx.kz/d/obyavlenie/x-ID2.html"));
         assert!(!text.contains('<'));
     }
@@ -500,7 +511,7 @@ mod tests {
     fn telegram_messages_stay_below_the_platform_limit() {
         let items: Vec<NotifyItem> = (0..30)
             .map(|index| NotifyItem {
-                title: format!("{} {index}", "Ð—Ð°Ð³Ð¾Ð»Ð¾Ð²Ð¾Ðº ".repeat(30)),
+                title: format!("{} {index}", "Заголовок ".repeat(30)),
                 ..item(index)
             })
             .collect();
@@ -525,7 +536,7 @@ mod tests {
         let mut rich = item(1);
         rich.market = Some(stats);
         let caption = photo_caption(&rich);
-        assert!(caption.contains("ÐœÐµÐ´Ð¸Ð°Ð½Ð°"));
+        assert!(caption.contains("Медиана"));
         let mut long = item(1);
         long.summary = "x".repeat(2000);
         assert!(photo_caption(&long).chars().count() <= 1024);
@@ -534,6 +545,14 @@ mod tests {
         ));
         assert!(!valid_photo_url("https://evil.example/x.jpg"));
         assert!(!valid_photo_url("http://frankfurt.apollo.olxcdn.com/x.jpg"));
+        assert_eq!(
+            large_photo_url("https://frankfurt.apollo.olxcdn.com/v1/files/x/image;s=400x300"),
+            "https://frankfurt.apollo.olxcdn.com/v1/files/x/image;s=1000x750"
+        );
+        assert_eq!(
+            large_photo_url("https://frankfurt.apollo.olxcdn.com/v1/files/x/image"),
+            "https://frankfurt.apollo.olxcdn.com/v1/files/x/image"
+        );
     }
 
     #[tokio::test]
@@ -543,7 +562,7 @@ mod tests {
         storage::initialize(&db_path).unwrap();
         let mut connection = storage::connect(&db_path).unwrap();
         let config = crate::config::Config::from_toml(
-            "query = \"ThinkPad\"\ncity = \"ÐÐ»Ð¼Ð°Ñ‚Ñ‹\"\nmax_price_kzt = 200000\n",
+            "query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n",
         )
         .unwrap();
         let run_id = storage::start_run(&mut connection, &config, None).unwrap();
