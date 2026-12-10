@@ -331,14 +331,12 @@ function App() {
     </div>
   }
 
+  const headerActions = <div className="hero-actions">
+    <button type="button" className="icon-btn" aria-label={theme === "dark" ? "Светлая тема" : "Тёмная тема"} onClick={toggleTheme}>{theme === "dark" ? <Sun size={19} /> : <Moon size={19} />}</button>
+    <button type="button" className="icon-btn" aria-label="Настройки" onClick={() => setSettingsOpen(true)}><Settings2 size={19} /></button>
+  </div>
+
   return <div className="app">
-    <header className="topbar">
-      <div className="brand"><span className="brand-mark"><Search size={19} /></span>OLX Hunter</div>
-      <div className="topbar-actions">
-        <button type="button" className="icon-btn" aria-label={theme === "dark" ? "Светлая тема" : "Тёмная тема"} onClick={toggleTheme}>{theme === "dark" ? <Sun size={19} /> : <Moon size={19} />}</button>
-        <button type="button" className="icon-btn" aria-label="Настройки" onClick={() => setSettingsOpen(true)}><Settings2 size={19} /></button>
-      </div>
-    </header>
     <main className="container">
       {error && <div className="notice notice-error" role="alert">
         <CircleAlert size={18} /><span>{error}</span>
@@ -350,7 +348,12 @@ function App() {
       {job.error && !running && job.error !== viewingRun?.collection_error && <div className="notice notice-error"><CircleAlert size={18} />{job.error}</div>}
 
       {page === "history" ? <>
-        <div className="hero"><h1 className="hero-title">История поисков</h1><p className="hero-sub">Результаты предыдущих запусков всегда под рукой.</p></div>
+        <div className="hero">
+          <div className="hero-row">
+            <div><h1 className="hero-title">История поисков</h1><p className="hero-sub">Результаты предыдущих запусков всегда под рукой.</p></div>
+            {headerActions}
+          </div>
+        </div>
         {runsLoading && runs.length === 0 ? <HistorySkeleton /> : runs.length === 0 ? <div className="empty"><div className="empty-icon"><Clock3 size={26} /></div><h3>История пока пуста</h3><p>Здесь появятся ваши запуски поиска.</p></div> :
           <div className="history-list">{runs.map((run) => <div className="history-card" key={run.id}>
             <div className="history-card-top">
@@ -367,8 +370,13 @@ function App() {
           </div>)}</div>}
       </> : <>
         <div className="hero">
-          <h1 className="hero-title">{page === "favorites" ? "Избранное" : selectedRun ? `Поиск #${selectedRun}` : "Хорошие находки"}</h1>
-          <p className="hero-sub">{page === "favorites" ? "Объявления, которые вы сохранили." : "Новые объявления, которые стоит проверить."}</p>
+          <div className="hero-row">
+            <div>
+              <h1 className="hero-title">{page === "favorites" ? "Избранное" : selectedRun ? `Поиск #${selectedRun}` : "Хорошие находки"}</h1>
+              <p className="hero-sub">{page === "favorites" ? "Объявления, которые вы сохранили." : "Новые объявления, которые стоит проверить."}</p>
+            </div>
+            {headerActions}
+          </div>
           {profile && page === "listings" && <div className="profile-line">
             <span className="profile-chip">{profile.query}</span>
             {profile.city && <span className="profile-chip">{profile.city}</span>}
@@ -408,21 +416,28 @@ function App() {
           </div>}
         </>}
 
-        {page === "listings" && <div className="chips" role="tablist" aria-label="Фильтр объявлений">
-          {([["all", "Все"], ["interesting", "Подходят"], ["clarify", "Уточнить"]] as const).map(([value, label]) => <button type="button" key={value} className={`chip ${filter === value ? "chip-active" : ""}`} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}
-        </div>}
-
         <div className="filters">
           <label className="search-box"><Search size={17} /><span className="sr-only">Поиск по результатам</span><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Найти в результатах" /></label>
           <label className="field-box"><span className="sr-only">Цена от</span><input inputMode="numeric" value={priceMin} onChange={(e) => setPriceMin(e.target.value.replace(/\D/g, "").replace(/^0+(?=\d)/, ""))} placeholder="Цена от, ₸" /></label>
           <label className="field-box"><span className="sr-only">Цена до</span><input inputMode="numeric" value={priceMax} onChange={(e) => setPriceMax(e.target.value.replace(/\D/g, "").replace(/^0+(?=\d)/, ""))} placeholder="До, ₸" /></label>
-          <label className="field-box"><span className="sr-only">Сортировка</span><select value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Сортировка"><option value="score">Сначала по оценке</option><option value="price">Сначала дешевле</option><option value="recent">Сначала новые</option></select></label>
-          {filtersActive && <button type="button" className="btn btn-ghost btn-small reset-btn" onClick={resetFilters}>Сбросить фильтры</button>}
+        </div>
+
+        <div className="chips" aria-label="Фильтр объявлений">
+          {([["all", "Все"], ["interesting", "Подходят"], ["clarify", "Уточнить"]] as const).map(([value, label]) => <button type="button" key={value} className={`chip ${filter === value ? "chip-active" : ""}`} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}
+          <label className="chip-select">
+            <span className="sr-only">Сортировка</span>
+            <select value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Сортировка">
+              <option value="score">По оценке</option>
+              <option value="price">Дешевле</option>
+              <option value="recent">Новые</option>
+            </select>
+          </label>
+          {filtersActive && <button type="button" className="chip chip-reset" onClick={resetFilters}>Сбросить</button>}
         </div>
 
         <div className="section-title">
           <h2>{page === "favorites" ? "Сохранённые" : selectedRun === null ? "Подборка" : "Карточки запуска"}</h2>
-          <span>{visible.length}</span>
+          <span className="count-pill">{visible.length}</span>
         </div>
         {page === "listings" && selectedRun === null && viewingRun && !viewingActiveRun &&
           <button type="button" className="btn btn-ghost btn-small" style={{ marginBottom: 8 }} onClick={() => { setSelectedRun(viewingRun.id); setFilter("all") }}>Показать все сохранённые</button>}
