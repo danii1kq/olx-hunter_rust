@@ -1,4 +1,4 @@
-﻿import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { Bookmark, CheckCircle2, CircleAlert, Clock3, Download, LayoutDashboard, LoaderCircle, Moon, Plus, Radar, RotateCcw, Search, Settings2, Sparkles, Square, Sun, X } from "lucide-react"
 import { initTelegram, telegramBackButton, telegramInitData, telegramMainButton, telegramWebApp, watchTelegramChrome } from "./telegram"
 import { ListingCards, ListingDetail, ListingSkeletons, HistorySkeleton } from "./components/Listings"
@@ -257,26 +257,10 @@ function App() {
     else button.hide?.()
   }, [page, selected])
 
-  useEffect(() => {
-    if (!boot?.setup_completed) return
-    const button = telegramMainButton()
-    if (!button) return
-    const handler = () => { void startScanRef.current?.() }
-    button.onClick?.(handler)
-    return () => { button.offClick?.(handler) }
-  }, [boot?.setup_completed])
 
-  useEffect(() => {
-    const button = telegramMainButton()
-    if (!button) return
-    if (page === "listings" && boot?.setup_completed) {
-      button.setText?.(running ? "Идёт поиск" : "Найти объявления")
-      if (running) button.hide?.()
-      else button.show?.()
-    } else {
-      button.hide?.()
-    }
-  }, [page, running, boot?.setup_completed])
+
+  // The page owns the primary action; hide Telegram's duplicate MainButton.
+  useEffect(() => { telegramMainButton()?.hide?.() })
 
   const visible = useMemo(() => {
     const minimum = priceMin ? Number(priceMin) : null
@@ -344,7 +328,7 @@ function App() {
     </header>
     <main className="container">
       {error && <div className="notice notice-error" role="alert"><CircleAlert size={18} />{error}<button type="button" className="btn btn-small btn-outline" onClick={() => { setError(""); setRefreshTick((v) => v + 1) }}><RotateCcw size={15} /> Повторить</button><button type="button" aria-label="Закрыть" onClick={() => setError("")}><X size={16} /></button></div>}
-      {job.error && !running && <div className="notice notice-error"><CircleAlert size={18} />{job.error}</div>}
+      {job.error && !running && job.error !== viewingRun?.collection_error && <div className="notice notice-error"><CircleAlert size={18} />{job.error}</div>}
 
       {page === "history" ? <>
         <div className="hero"><h1 className="hero-title">История поисков</h1><p className="hero-sub">Результаты предыдущих запусков всегда под рукой.</p></div>
@@ -375,10 +359,10 @@ function App() {
 
         <div className="actions-row">
           <button type="button" className="btn btn-outline" onClick={() => watching ? void stopWatch() : void startWatch()} disabled={!watching && (running || !boot?.setup_completed)}>
-            {watching ? <Square size={17} /> : <Radar size={17} />}{watching ? "Остановить" : "Следить"}
+            {watching ? <Square size={17} /> : <Radar size={17} />}{watching ? "Стоп" : "Следить"}
           </button>
           <button type="button" className="btn btn-primary" onClick={() => void startScan()} disabled={running || !boot?.setup_completed}>
-            {running ? <LoaderCircle size={18} className="spin" /> : <Plus size={18} />}{running ? "Идёт поиск…" : "Найти объявления"}
+            {running ? <LoaderCircle size={18} className="spin" /> : <Plus size={18} />}{running ? "Ищу…" : "Найти"}
           </button>
         </div>
 
