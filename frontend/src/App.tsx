@@ -327,7 +327,13 @@ function App() {
       </div>
     </header>
     <main className="container">
-      {error && <div className="notice notice-error" role="alert"><CircleAlert size={18} />{error}<button type="button" className="btn btn-small btn-outline" onClick={() => { setError(""); setRefreshTick((v) => v + 1) }}><RotateCcw size={15} /> Повторить</button><button type="button" aria-label="Закрыть" onClick={() => setError("")}><X size={16} /></button></div>}
+      {error && <div className="notice notice-error" role="alert">
+        <CircleAlert size={18} /><span>{error}</span>
+        <div className="notice-actions">
+          <button type="button" className="btn btn-outline btn-small" onClick={() => { setError(""); setRefreshTick((v) => v + 1) }}><RotateCcw size={15} /> Повторить</button>
+          <button type="button" className="btn btn-ghost btn-small" onClick={() => setError("")} aria-label="Скрыть сообщение"><X size={16} /></button>
+        </div>
+      </div>}
       {job.error && !running && job.error !== viewingRun?.collection_error && <div className="notice notice-error"><CircleAlert size={18} />{job.error}</div>}
 
       {page === "history" ? <>
