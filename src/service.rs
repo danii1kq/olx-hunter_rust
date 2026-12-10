@@ -204,6 +204,16 @@ pub async fn run_scan(
         skip_known,
         owner_user_id,
     } = request;
+    // Generic queries ("телефон") automatically search the matching OLX
+    // category unless the user picked one explicitly or none at all
+    // matches. The effective category lands in the stored run profile,
+    // so resumed runs and analysis criteria stay consistent.
+    let mut config = config;
+    if config.category_id.is_none()
+        && let Some(suggested) = crate::categories::suggest(&config.query)
+    {
+        config.category_id = Some(suggested.id);
+    }
     let _lock = ScanLock::acquire(&db_path.parent().unwrap_or(Path::new(".")).join("scan.lock"))?;
     let init_path = db_path.clone();
     db_call(&db_path, move |_| {
@@ -1336,6 +1346,25 @@ mod tests {
         assert_eq!(payload["criteria"]["market_price_kzt"], 105_500);
         assert_eq!(payload["criteria"]["market_sample"], 12);
     }
+    #[tokio::test]
+    async fn generic_query_auto_selects_a_category() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data/hunter.sqlite3");
+        let collector = Arc::new(MockCollector {
+            calls: AtomicUsize::new(0),
+            seen_known: Mutex::new(Vec::new()),
+        });
+        let mut generic = config();
+        generic.query = "телефон".into();
+        let mut request = ScanRequest::new(generic, db_path.clone());
+        request.use_ai = false;
+        run_scan(request, collector, analyser(), None)
+            .await
+            .unwrap();
+        let summaries = summaries(&db_path, None, 10, None).await.unwrap();
+        assert_eq!(summaries[0].profile["category_id"], 85);
+    }
+
     #[tokio::test]
     async fn scan_saves_and_analyses_listings() {
         let dir = tempfile::tempdir().unwrap();
