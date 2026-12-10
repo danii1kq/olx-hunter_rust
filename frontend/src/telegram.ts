@@ -1,7 +1,15 @@
-type TelegramWebApp = {
+﻿type TelegramWebApp = {
   initData?: string
   colorScheme?: string
-  themeParams?: { bg_color?: string }
+  themeParams?: {
+    bg_color?: string
+    text_color?: string
+    hint_color?: string
+    link_color?: string
+    button_color?: string
+    button_text_color?: string
+    secondary_bg_color?: string
+  }
   ready?: () => void
   expand?: () => void
   setHeaderColor?: (color: string) => void
@@ -44,6 +52,23 @@ export function isTelegramMiniApp(): boolean {
   return telegramInitData() !== null
 }
 
+/** Applies Telegram theme params as CSS variables (with own fallbacks). */
+export function applyThemeVars(): void {
+  const params = telegramWebApp()?.themeParams
+  if (!params) return
+  const root = document.documentElement.style
+  const set = (name: string, value?: string) => {
+    if (value) root.setProperty(name, value)
+  }
+  set("--tg-bg", params.bg_color)
+  set("--tg-text", params.text_color)
+  set("--tg-hint", params.hint_color)
+  set("--tg-link", params.link_color)
+  set("--tg-button", params.button_color)
+  set("--tg-button-text", params.button_text_color)
+  set("--tg-secondary-bg", params.secondary_bg_color)
+}
+
 /** Applies Telegram theme/expansion as early as possible. */
 export function initTelegram(): void {
   const webApp = telegramWebApp()
@@ -51,6 +76,7 @@ export function initTelegram(): void {
   try {
     webApp.ready?.()
     webApp.expand?.()
+    applyThemeVars()
     if (webApp.colorScheme === "light" || webApp.colorScheme === "dark") {
       document.documentElement.dataset.theme = webApp.colorScheme
     }
@@ -83,8 +109,12 @@ export function applySafeAreas(): void {
 export function watchTelegramChrome(onTheme: () => void): () => void {
   const webApp = telegramWebApp()
   if (!webApp?.onEvent) return () => {}
+  const themed = () => {
+    applyThemeVars()
+    onTheme()
+  }
   const events: Array<[string, () => void]> = [
-    ["themeChanged", onTheme],
+    ["themeChanged", themed],
     ["safeAreaChanged", applySafeAreas],
     ["contentSafeAreaChanged", applySafeAreas],
     ["viewportChanged", applySafeAreas],

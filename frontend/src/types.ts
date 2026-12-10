@@ -1,4 +1,4 @@
-export type Config = {
+﻿export type Config = {
   query: string
   city: string
   max_price_kzt: number
@@ -17,7 +17,7 @@ export type Config = {
 export type Listing = {
   id: number
   run_id: number
-  listing: { url: string; title: string; price_kzt: number | null; city: string | null; published_at: string | null; image_url?: string | null }
+  listing: { url: string; title: string; price_kzt: number | null; city: string | null; published_at: string | null; image_url?: string | null; attributes?: Record<string, string | number | boolean | null> }
   analysis: { score: number; summary: string; pros: string[]; risks: string[]; verdict: string } | null
   favorite: boolean
   included: boolean

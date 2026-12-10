@@ -1,14 +1,13 @@
-import * as Dialog from "@radix-ui/react-dialog"
+﻿import * as Dialog from "@radix-ui/react-dialog"
 import { useEffect, useState } from "react"
-import { ArrowUpRight, Bookmark, CalendarDays, ImageOff, MapPin, Sparkles, X } from "lucide-react"
-import { Button } from "./ui/button"
+import { AlertTriangle, ArrowUpRight, Bookmark, CalendarDays, Check, ImageOff, MapPin, Sparkles, X } from "lucide-react"
 import type { Listing } from "../types"
 
 export function price(value: number | null) {
   return value === null ? "Цена не указана" : `${new Intl.NumberFormat("ru-RU").format(value)} ₸`
 }
 
-function verdict(value?: string) {
+function verdictLabel(value?: string) {
   if (value === "inspect") return "Стоит проверить"
   if (value === "clarify") return "Нужно уточнить"
   if (value === "skip") return "Есть риски"
@@ -16,21 +15,19 @@ function verdict(value?: string) {
 }
 
 function assessmentStatus(item: Listing) {
-  if (item.analysis) return verdict(item.analysis.verdict)
+  if (item.analysis) return verdictLabel(item.analysis.verdict)
   const labels: Record<string, string> = {
     analysis_pending: "В очереди на анализ",
     retry_requires_confirmation: "Нужен явный повтор",
     retry_limit: "Попытки исчерпаны",
     detail_unavailable: "Детали недоступны",
+    empty_details: "Нет описания",
     unknown_price: "Цена неизвестна",
     unknown_city: "Город неизвестен",
     unknown_date: "Дата неизвестна",
     price_above_limit: "Дороже бюджета",
     wrong_city: "Другой город",
     outside_age_window: "За пределами периода",
-    ai_error: "Ошибка анализа",
-    ai_not_available: "Анализ недоступен",
-    ai_limit: "Лимит анализа",
     not_analyzed: "Без оценки",
   }
   return item.reason ? labels[item.reason] || "Без оценки" : "Без оценки"
@@ -62,83 +59,104 @@ function safeImageUrl(value?: string | null): string | null {
   }
 }
 
+function scoreClass(score: number) {
+  return score >= 8 ? "high" : score >= 6 ? "mid" : "low"
+}
+
 function Picture({ item }: { item: Listing }) {
   const [failed, setFailed] = useState(false)
   const source = safeImageUrl(item.listing.image_url)
   useEffect(() => setFailed(false), [source])
-  return <div className="listing-image">{source && !failed
+  return <div className="card-photo">{source && !failed
     ? <img src={source} alt="" loading="lazy" referrerPolicy="no-referrer" onError={() => setFailed(true)} />
-    : <div className="image-placeholder"><ImageOff size={23} /><span>Нет фото</span></div>}</div>
+    : <div className="card-photo-placeholder"><ImageOff size={28} /></div>}</div>
 }
 
 function SkeletonLine({ width = "" }: { width?: string }) {
   return <div className={`skeleton skeleton-line ${width}`} />
 }
 
-export function ListingSkeletons({ count = 6, table = false }: { count?: number; table?: boolean }) {
-  if (table) {
-    return <div className="table-container" aria-hidden="true"><table><tbody>
-      {Array.from({ length: count }, (_, index) => <tr key={index}>
-        <td><SkeletonLine /><SkeletonLine width="short" /></td>
-        <td><SkeletonLine width="short" /></td>
-        <td><SkeletonLine width="short" /></td>
-        <td><SkeletonLine width="short" /></td>
-        <td><SkeletonLine width="short" /></td>
-        <td><SkeletonLine width="short" /></td>
-      </tr>)}
-    </tbody></table></div>
-  }
-  return <div className="cards-grid" aria-hidden="true">
-    {Array.from({ length: count }, (_, index) => <div className="listing-card skeleton-card" key={index}>
-      <div className="skeleton skeleton-image" />
-      <div className="card-content">
-        <SkeletonLine width="short" />
-        <SkeletonLine />
+export function ListingSkeletons({ count = 6 }: { count?: number }) {
+  return <div className="feed" aria-hidden="true">
+    {Array.from({ length: count }, (_, index) => <div className="card skeleton-card" key={index}>
+      <div className="skeleton skeleton-photo" />
+      <div className="card-body">
         <SkeletonLine width="medium" />
+        <SkeletonLine />
         <SkeletonLine width="short" />
+        <SkeletonLine width="medium" />
       </div>
     </div>)}
   </div>
 }
 
 export function HistorySkeleton({ count = 4 }: { count?: number }) {
-  return <div aria-hidden="true">{Array.from({ length: count }, (_, index) => <div className="history-row" key={index}>
-    <div className="skeleton skeleton-icon" />
-    <div className="history-text"><SkeletonLine width="medium" /><SkeletonLine width="short" /></div>
-    <SkeletonLine width="short" />
+  return <div aria-hidden="true">{Array.from({ length: count }, (_, index) => <div className="history-card" key={index}>
+    <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
+      <div className="skeleton skeleton-icon" />
+      <div style={{ flex: 1 }}><SkeletonLine width="medium" /><SkeletonLine width="short" /></div>
+    </div>
   </div>)}</div>
 }
 
-function Score({ item }: { item: Listing }) {
-  return item.analysis ? <span className="score"><Sparkles size={13} /> {item.analysis.score}<small>/ 10</small></span> : <span className="score score-empty">Без оценки</span>
-}
-
 export function ListingCards({ items, select, toggle }: { items: Listing[]; select: (item: Listing) => void; toggle: (item: Listing) => void }) {
-  return <div className="cards-grid">{items.map((item) => <article className="listing-card" key={item.id}>
-    <button className="image-button" onClick={() => select(item)} aria-label={`Подробнее: ${item.listing.title}`}><Picture item={item} /></button>
-    <button className={`save-button ${item.favorite ? "saved" : ""}`} onClick={() => toggle(item)} aria-label={item.favorite ? "Убрать из избранного" : "В избранное"} aria-pressed={item.favorite}><Bookmark size={17} fill={item.favorite ? "currentColor" : "none"} /></button>
-    <div className="card-content">
-      <div className="card-top"><Score item={item} /><span className="date-label">{date(item.listing.published_at)}</span></div>
-      <button className="listing-title" onClick={() => select(item)}>{item.listing.title}</button>
-      <div className="listing-price">{price(item.listing.price_kzt)}</div>
-      <p className="listing-summary">{item.analysis?.summary || assessmentStatus(item)}</p>
-      <div className="card-footer"><span><MapPin size={14} />{item.listing.city || "Город не указан"}</span><button onClick={() => select(item)} aria-label={`Открыть: ${item.listing.title}`}><ArrowUpRight size={17} /></button></div>
+  return <div className="feed">{items.map((item) => <article className="card" key={`${item.run_id}-${item.id}`}>
+    <button type="button" style={{ display: "block", width: "100%", padding: 0, border: 0, background: "none" }} onClick={() => select(item)} aria-label={`Подробнее: ${item.listing.title}`}>
+      <Picture item={item} />
+      {item.analysis && <span className={`score-badge ${scoreClass(item.analysis.score)}`}><Sparkles size={14} /> {item.analysis.score}/10</span>}
+    </button>
+    <button type="button" className={`fav-btn ${item.favorite ? "saved" : ""}`} onClick={() => toggle(item)} aria-label={item.favorite ? "Убрать из избранного" : "В избранное"} aria-pressed={item.favorite}>
+      <Bookmark size={20} fill={item.favorite ? "currentColor" : "none"} />
+    </button>
+    <div className="card-body">
+      <p className="card-price">{price(item.listing.price_kzt)}</p>
+      <button type="button" className="card-title" onClick={() => select(item)}>{item.listing.title}</button>
+      <p className="card-summary">{item.analysis?.summary || assessmentStatus(item)}</p>
+      <div className="card-meta">
+        <span><MapPin size={14} />{item.listing.city || "Город не указан"}</span>
+        <span><CalendarDays size={14} />{date(item.listing.published_at)}</span>
+      </div>
     </div>
   </article>)}</div>
 }
 
-export function ListingTable({ items, select, toggle }: { items: Listing[]; select: (item: Listing) => void; toggle: (item: Listing) => void }) {
-  return <div className="table-container"><table><thead><tr><th>Объявление</th><th>Цена</th><th>Оценка</th><th>Вердикт</th><th>Город</th><th><span className="sr-only">Избранное</span></th></tr></thead><tbody>
-    {items.map((item) => <tr key={item.id}><td><button className="table-title" onClick={() => select(item)}>{item.listing.title}</button><div className="table-date">{date(item.listing.published_at)}</div></td><td className="table-price">{price(item.listing.price_kzt)}</td><td><Score item={item} /></td><td>{assessmentStatus(item)}</td><td>{item.listing.city || "-"}</td><td><Button variant="ghost" size="icon" onClick={() => toggle(item)} aria-label={item.favorite ? "Убрать из избранного" : "В избранное"} aria-pressed={item.favorite}><Bookmark size={17} fill={item.favorite ? "currentColor" : "none"} /></Button></td></tr>)}
-  </tbody></table></div>
-}
-
 export function ListingDetail({ item, close, toggle }: { item: Listing | null; close: () => void; toggle: (item: Listing) => void }) {
-  return <Dialog.Root open={!!item} onOpenChange={(open) => { if (!open) close() }}><Dialog.Portal><Dialog.Overlay className="dialog-overlay" /><Dialog.Content className="detail-dialog">
-    {item && <><div className="detail-top"><Dialog.Title>Об объявлении</Dialog.Title><Dialog.Close asChild><Button variant="ghost" size="icon" aria-label="Закрыть"><X size={19} /></Button></Dialog.Close></div><Dialog.Description className="sr-only">Подробности и оценка объявления</Dialog.Description>
-      <Picture item={item} /><div className="detail-body"><div className="detail-score"><Score item={item} /><span>{assessmentStatus(item)}</span></div><h2>{item.listing.title}</h2><div className="detail-price">{price(item.listing.price_kzt)}</div><div className="detail-meta"><span><MapPin size={15} />{item.listing.city || "Город не указан"}</span><span><CalendarDays size={15} />{date(item.listing.published_at)}</span></div>
-        {item.analysis ? <><div className="detail-section"><h3>Кратко</h3><p>{item.analysis.summary}</p></div><div className="detail-section"><h3>Плюсы</h3>{item.analysis.pros.length ? <ul>{item.analysis.pros.map((line, i) => <li key={i}>{line}</li>)}</ul> : <p>Не указаны</p>}</div><div className="detail-section"><h3>На что обратить внимание</h3>{item.analysis.risks.length ? <ul>{item.analysis.risks.map((line, i) => <li key={i}>{line}</li>)}</ul> : <p>Явных рисков не указано</p>}</div></> : <div className="detail-section"><p>Оценка недоступна для этого объявления.</p></div>}
-        <div className="detail-actions">{safeOlxLink(item.listing.url) && <Button asChild><a href={safeOlxLink(item.listing.url)!} target="_blank" rel="noopener noreferrer">Открыть на OLX <ArrowUpRight size={16} /></a></Button>}<Button variant="outline" onClick={() => toggle(item)}><Bookmark size={16} fill={item.favorite ? "currentColor" : "none"} />{item.favorite ? "В избранном" : "Сохранить"}</Button></div>
-      </div></>}
+  const attributes = item?.listing.attributes ? Object.entries(item.listing.attributes).filter(([, value]) => value !== null && value !== "") : []
+  const olxUrl = item ? safeOlxLink(item.listing.url) : null
+  return <Dialog.Root open={!!item} onOpenChange={(open) => { if (!open) close() }}><Dialog.Portal><Dialog.Overlay className="dialog-overlay" /><Dialog.Content className="sheet" aria-describedby={undefined}>
+    {item && <>
+      <div className="sheet-head">
+        <strong>{assessmentStatus(item)}</strong>
+        <Dialog.Close asChild><button type="button" className="icon-btn" aria-label="Закрыть"><X size={20} /></button></Dialog.Close>
+      </div>
+      <Dialog.Title className="sr-only">Объявление: {item.listing.title}</Dialog.Title>
+      <Dialog.Description className="sr-only">Подробности и оценка объявления</Dialog.Description>
+      <div className="detail-photo">{safeImageUrl(item.listing.image_url) ? <img src={safeImageUrl(item.listing.image_url)!} alt="" referrerPolicy="no-referrer" /> : <div className="card-photo-placeholder"><ImageOff size={32} /></div>}</div>
+      <div className="detail-body">
+        {item.analysis && <span className={`score-badge score-inline ${scoreClass(item.analysis.score)}`}><Sparkles size={14} /> {item.analysis.score}/10 · {verdictLabel(item.analysis.verdict)}</span>}
+        <h2 className="detail-title">{item.listing.title}</h2>
+        <p className="detail-price">{price(item.listing.price_kzt)}</p>
+        <div className="detail-meta">
+          <span><MapPin size={15} />{item.listing.city || "Город не указан"}</span>
+          <span><CalendarDays size={15} />Обновлено: {date(item.listing.published_at)}</span>
+        </div>
+        {item.analysis ? <>
+          <div className="detail-section"><h3>Кратко</h3><p>{item.analysis.summary}</p></div>
+          <div className="detail-section"><h3>Почему подходит</h3>{item.analysis.pros.length ? <ul className="pros">{item.analysis.pros.map((line, i) => <li key={i}>{line}</li>)}</ul> : <p>Не указано</p>}</div>
+          <div className="detail-section"><h3>На что обратить внимание</h3>{item.analysis.risks.length ? <ul className="risks">{item.analysis.risks.map((line, i) => <li key={i}>{line}</li>)}</ul> : <p>Явных рисков не указано</p>}</div>
+        </> : <div className="detail-section"><p>Оценка недоступна для этого объявления.</p></div>}
+        {attributes.length > 0 && <div className="detail-section"><h3>Характеристики</h3>
+          {attributes.map(([key, value]) => <div className="kv-row" key={key}><span>{key}</span><span>{String(value)}</span></div>)}
+        </div>}
+        <div className="detail-actions">
+          {olxUrl && <a className="btn btn-primary" href={olxUrl} target="_blank" rel="noopener noreferrer" style={{ textDecoration: "none" }}>Открыть на OLX <ArrowUpRight size={18} /></a>}
+          <button type="button" className="btn btn-outline" onClick={() => toggle(item)}>
+            <Bookmark size={18} fill={item.favorite ? "currentColor" : "none"} />{item.favorite ? "В избранном" : "Сохранить"}
+          </button>
+        </div>
+        <p className="form-hint" style={{ display: "flex", gap: 6, alignItems: "center" }}><Check size={14} />Проверьте объявление лично перед покупкой.</p>
+        <p className="form-hint" style={{ display: "flex", gap: 6, alignItems: "center" }}><AlertTriangle size={14} />Оценка помогает выбрать, но не гарантирует сделку.</p>
+      </div>
+    </>}
   </Dialog.Content></Dialog.Portal></Dialog.Root>
 }

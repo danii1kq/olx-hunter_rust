@@ -1,8 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react"
-import { ArrowDownUp, ArrowRight, Bookmark, CheckCircle2, ChevronDown, CircleAlert, Clock3, Download, Grid2X2, LayoutDashboard, List, LoaderCircle, Moon, Plus, Radar, Search, Settings2, SlidersHorizontal, Sparkles, Square, Sun } from "lucide-react"
-import { Button } from "./components/ui/button"
+﻿import { useEffect, useMemo, useRef, useState } from "react"
+import { Bookmark, CheckCircle2, CircleAlert, Clock3, Download, LayoutDashboard, LoaderCircle, Moon, Plus, Radar, RotateCcw, Search, Settings2, Sparkles, Square, Sun, X } from "lucide-react"
 import { initTelegram, telegramBackButton, telegramInitData, telegramMainButton, telegramWebApp, watchTelegramChrome } from "./telegram"
-import { ListingCards, ListingDetail, ListingSkeletons, ListingTable, HistorySkeleton } from "./components/Listings"
+import { ListingCards, ListingDetail, ListingSkeletons, HistorySkeleton } from "./components/Listings"
 import { Settings } from "./components/Settings"
 import type { AccessUser, Bootstrap, Config, Job, Listing, Run, TelegramAuth } from "./types"
 
@@ -21,7 +20,7 @@ async function request<T>(path: string, token: string, options: RequestInit = {}
 }
 
 function phaseLabel(phase: string) {
-  return ({ starting: "Запускаем поиск", searching: "Ищем объявления", analyzing: "Анализируем объявления", watching: "Следим за новыми объявлениями", completed: "Поиск завершён", partial: "Поиск завершён частично", failed: "Ошибка поиска", interrupted: "Поиск прерван", running: "Идёт поиск", idle: "Готов к поиску" } as Record<string, string>)[phase] ?? "Готов к поиску"
+  return ({ starting: "Запускаем поиск…", searching: "Собираем объявления…", analyzing: "Оценивает модель…", watching: "Следим за новыми объявлениями", completed: "Готово", partial: "Готово частично", failed: "Ошибка", interrupted: "Прервано", running: "Идёт поиск", idle: "Готов к поиску" } as Record<string, string>)[phase] ?? "Готов к поиску"
 }
 
 function App() {
@@ -36,7 +35,6 @@ function App() {
   const [job, setJob] = useState<Job>(idleJob)
   const [page, setPage] = useState<Page>("listings")
   const [filter, setFilter] = useState<Filter>("all")
-  const [view, setView] = useState<"cards" | "table">("cards")
   const [sort, setSort] = useState("score")
   const [search, setSearch] = useState("")
   const [priceMin, setPriceMin] = useState("")
@@ -80,9 +78,8 @@ function App() {
         const value = await request<Bootstrap>("/api/bootstrap", bearer)
         if (cancelled) return
         setBoot(value)
-        setSettingsOpen(!value.setup_completed)
       } catch {
-        if (!cancelled) setError("Не удалось подключиться к локальному сервису.")
+        if (!cancelled) setError("Не удалось подключиться к сервису. Проверьте соединение и попробуйте ещё раз.")
       }
     }
     void load()
@@ -111,7 +108,7 @@ function App() {
     let timer: number | undefined
     async function check() {
       try {
-        const current = await request<Job>("/api/scans/current", "", { signal: controller.signal })
+        const current = await request<Job>("/api/scans/current", token ?? "", { signal: controller.signal })
         if (!controller.signal.aborted) {
           setJob(current)
           setRefreshTick((value) => value + 1)
@@ -135,7 +132,7 @@ function App() {
     if (!token) return
     const controller = new AbortController()
     setRunsLoading(true)
-    request<Run[]>("/api/runs", "", { signal: controller.signal })
+    request<Run[]>("/api/runs", token, { signal: controller.signal })
       .then((value) => { if (!controller.signal.aborted) setRuns(value) })
       .catch(() => { if (!controller.signal.aborted) setError("Не удалось загрузить историю.") })
       .finally(() => { if (!controller.signal.aborted) setRunsLoading(false) })
@@ -146,7 +143,7 @@ function App() {
     if (!token || !listPath) { setListLoading(false); return }
     const controller = new AbortController()
     setListLoading(true)
-    request<Listing[]>(listPath, "", { signal: controller.signal })
+    request<Listing[]>(listPath, token, { signal: controller.signal })
       .then((value) => { if (!controller.signal.aborted) setResults({ path: listPath, items: value }) })
       .catch(() => { if (!controller.signal.aborted) setError("Не удалось загрузить объявления.") })
       .finally(() => { if (!controller.signal.aborted) setListLoading(false) })
@@ -162,6 +159,7 @@ function App() {
 
   async function startScan() {
     if (!boot) return
+    if (!boot.setup_completed) { setSettingsOpen(true); return }
     setError("")
     setSelectedRun(null)
     setFilter("all")
@@ -174,6 +172,7 @@ function App() {
 
   async function startWatch() {
     if (!boot) return
+    if (!boot.setup_completed) { setSettingsOpen(true); return }
     setError("")
     setSelectedRun(null)
     setFilter("all")
@@ -297,95 +296,160 @@ function App() {
   const profile = viewingRun?.profile ?? boot?.config
   const canContinue = !running && !!viewingRun?.pending
   const settingsRequired = !!boot && !boot.setup_completed
+  const filtersActive = search || priceMin || priceMax || filter !== "all"
 
-  if (tgUser && !tgUser.access) {
-    return <div className="app-shell"><main className="main-content access-denied"><div className="empty-state"><h3>Доступ пока не выдан</h3><p>Ваш Telegram ID: {tgUser.user_id}. Отправьте его владельцу приложения.</p></div></main></div>
+  function resetFilters() {
+    setSearch(""); setPriceMin(""); setPriceMax(""); setFilter("all")
   }
 
-  return <div className="app-shell">
-    <aside className="sidebar">
-      <div className="brand"><span className="brand-mark"><Search size={21} strokeWidth={2.5} /></span><div><strong>olx hunter<span>.</span></strong><small>ЛИЧНЫЙ ПОМОЩНИК</small></div></div>
-      <div className="sidebar-label">РАБОЧЕЕ ПРОСТРАНСТВО</div>
-      <nav aria-label="Основная навигация" className="sidebar-nav">
-        <button className={page === "listings" ? "nav-active" : ""} onClick={() => {
-          setPage("listings"); setSelectedRun(null); setFilter("all")
-        }}><LayoutDashboard size={18} />Объявления</button>
-        <button className={page === "favorites" ? "nav-active" : ""} onClick={() => { setPage("favorites"); setSelectedRun(null); setFilter("all") }}><Bookmark size={18} />Избранное</button>
-        <button className={page === "history" ? "nav-active" : ""} onClick={() => setPage("history")}><Clock3 size={18} />История</button>
-      </nav>
-      <div className="sidebar-bottom"><div className="sidebar-note"><div className="sidebar-note-icon"><Sparkles size={16} /></div><strong>Меньше поиска.<br />Больше находок.</strong><p>Все подходящие объявления в одном месте.</p></div><button className="settings-nav" onClick={() => setSettingsOpen(true)}><Settings2 size={18} />Настройки <ArrowRight size={15} /></button></div>
-    </aside>
-    <main className="main-content">
-      <header className="topbar"><div className="breadcrumb">Рабочее пространство <span>/</span> <strong>{page === "history" ? "История" : page === "favorites" ? "Избранное" : "Объявления"}</strong></div><div className="topbar-right"><span className="local-status"><span /> Локальный режим</span><button className="theme-toggle" aria-label={theme === "dark" ? "Включить светлую тему" : "Включить тёмную тему"} title={theme === "dark" ? "Светлая тема" : "Тёмная тема"} onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>{theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}</button><Button variant="outline" size="small" onClick={() => setSettingsOpen(true)}><SlidersHorizontal size={15} /> Настроить</Button></div></header>
-      <div className="content-wrap">
-        {error && <div className="notice notice-error" role="alert"><CircleAlert size={17} />{error}<button onClick={() => setError("")} aria-label="Закрыть">×</button></div>}
-        {job.error && !running && <div className="notice notice-error"><CircleAlert size={17} />{job.error}</div>}
-        {page === "history" ? <><div className="page-heading"><div><div className="eyebrow">ВАША АКТИВНОСТЬ</div><h1>История поисков</h1><p>Результаты предыдущих запусков всегда под рукой.</p></div></div><div className="history-list">{runsLoading && runs.length === 0 ? <HistorySkeleton /> : runs.length === 0 ? <div className="empty-state"><Clock3 size={28} /><h3>История пока пуста</h3><p>Здесь появятся ваши запуски поиска.</p></div> : runs.map((run) => <div className="history-row" key={run.id}><div className="history-icon"><Clock3 size={18} /></div><div className="history-text"><strong>Поиск #{run.id}</strong><span>{new Date(run.started_at).toLocaleString("ru-RU")}{run.stats?.collection_seconds != null && ` · сбор ${run.stats.collection_seconds.toFixed(1)} с`}{run.stats?.model_seconds != null && ` · модель ${run.stats.model_seconds.toFixed(1)} с`}</span></div><span className="history-status">{phaseLabel(run.status)}</span><Button variant="ghost" size="small" onClick={() => { setSelectedRun(run.id); setPage("listings"); setFilter("all") }}>Посмотреть <ArrowRight size={15} /></Button><Button asChild variant="ghost" size="icon"><a href={`/api/runs/${run.id}/export`} aria-label="Скачать CSV"><Download size={17} /></a></Button></div>)}</div></> : <>
-          <div className="page-heading"><div><div className="eyebrow">ВАШ ПЕРСОНАЛЬНЫЙ ПОИСК</div><h1>{page === "favorites" ? "Избранное" : selectedRun ? `Поиск #${selectedRun}` : "Хорошие находки"}<span className="heading-dot">.</span></h1><p>{page === "favorites" ? "Объявления, которые вы сохранили для себя." : "Объявления, которые заслуживают вашего внимания."}</p></div><div className="heading-actions"><Button variant="outline" onClick={() => watching ? stopWatch() : startWatch()} disabled={!watching && (running || !boot?.setup_completed)}>{watching ? <Square size={15} /> : <Radar size={17} />}{watching ? "Остановить" : "Следить"}</Button><Button onClick={() => startScan()} disabled={running || !boot?.setup_completed}>{running ? <LoaderCircle size={17} className="spin" /> : <Plus size={17} />}{running ? "Идёт поиск" : "Найти объявления"}</Button></div></div>
-          {page === "listings" && <div className="search-overview">
-            <div className="overview-main"><div className="overview-icon"><Search size={20} /></div><div>
-              <div className="overview-label">ЗАПРОС</div>
-              <strong>{profile?.query || "Поиск ещё не настроен"}</strong>
-              <span>{profile?.city && profile.max_price_kzt ? `${profile.city} · до ${new Intl.NumberFormat("ru-RU").format(profile.max_price_kzt)} ₸` : "Укажите критерии поиска"}</span>
-            </div></div>
-            <div className="overview-divider" />
-            <div className="overview-stat"><span>СОХРАНЕНО</span><strong>{viewingRun?.saved ?? 0}</strong></div>
-            <div className="overview-stat"><span>ОЦЕНЕНО</span><strong>{viewingRun?.analyzed ?? 0}</strong></div>
-            <div className="overview-stat"><span>СТОИТ ПРОВЕРИТЬ</span><strong>{viewingRun?.included ?? 0}</strong></div>
-            <div className="overview-action"><Button variant="ghost" size="small" onClick={() => setSettingsOpen(true)}>Настройки <ArrowRight size={15} /></Button></div>
-          </div>}
-          {page === "listings" && viewingActiveRun && <div className="job-line job-running" role="status" aria-live="polite">
-            <LoaderCircle size={15} className="spin" />
-            <span>{phaseLabel(job.phase)}</span>
-            {viewingRun && <span className="job-count">В очереди {viewingRun.pending}</span>}
-          </div>}
-          {page === "listings" && viewingRun && !viewingActiveRun && <div className="job-line" role="status" aria-live="polite">
-            {viewingRun.status === "completed" ? <CheckCircle2 size={15} /> : <CircleAlert size={15} />}
-            <span>{phaseLabel(viewingRun.status)}</span>
-            {viewingRun.pending > 0 && <span className="job-count">В очереди {viewingRun.pending}</span>}
-            {!viewingRun.collection_finished && !viewingRun.collection_error && <span className="job-count">Выдача просмотрена частично</span>}
-          </div>}
-          {page === "listings" && viewingRun && !viewingActiveRun && <>
-            {viewingRun.collection_error && <div className="notice notice-error mt-3"><CircleAlert size={17} />{viewingRun.collection_error}</div>}
-            {viewingRun.analysis_error && <div className="notice notice-error mt-3"><CircleAlert size={17} />{viewingRun.analysis_error}</div>}
-            {viewingRun.analysis_retry_at && Date.parse(viewingRun.analysis_retry_at) > Date.now() &&
-              <p className="job-line">Продолжение доступно после {new Date(viewingRun.analysis_retry_at).toLocaleString("ru-RU")}.</p>}
-            {canContinue && <div className="flex flex-wrap gap-2 mt-3">
-              {viewingRun.pending > viewingRun.needs_retry && <Button size="small" onClick={() => continueAnalysis(viewingRun, false)}>Продолжить анализ</Button>}
-              {viewingRun.needs_retry > 0 && <Button variant="outline" size="small" onClick={() => continueAnalysis(viewingRun, true)}>Повторить неудачные оценки</Button>}
-            </div>}
-          </>}
-          <div className="section-heading"><div>
-            <h2>{page === "favorites" ? "Сохранённые объявления" : selectedRun === null ? "Подборка" : "Карточки запуска"}</h2>
-            <p>Объявлений: {visible.length}</p>
+  if (tgUser && !tgUser.access) {
+    return <div className="app">
+      <main className="welcome">
+        <div className="welcome-card">
+          <div className="empty-icon"><Search size={30} /></div>
+          <h1>Доступ пока не выдан</h1>
+          <p>Ваш Telegram ID: {tgUser.user_id}. Отправьте его владельцу приложения - он откроет доступ.</p>
+        </div>
+      </main>
+    </div>
+  }
+
+  if (boot && !boot.setup_completed) {
+    return <div className="app">
+      <main className="welcome">
+        <div className="welcome-card">
+          <div className="empty-icon"><Search size={30} /></div>
+          <h1>Настроим ваш поиск</h1>
+          <p>Это займёт минуту. Потом приложение само будет находить и оценивать объявления.</p>
+          <div className="welcome-steps">
+            <div><Search size={20} /><span>Укажите товар и город</span></div>
+            <div><Sparkles size={20} /><span>Задайте бюджет и свежесть</span></div>
+            <div><Radar size={20} /><span>Нажмите «Найти объявления» или включите «Следить»</span></div>
           </div>
-          {page === "listings" && selectedRun === null && viewingRun && !viewingActiveRun &&
-            <Button variant="outline" size="small" onClick={() => { setSelectedRun(viewingRun.id); setFilter("all") }}>Все сохранённые</Button>}
-          </div>
-          <div className="toolbar">{(page === "favorites" || selectedRun !== null) && <div className="filter-tabs" aria-label="Фильтр объявлений">{([ ["all", "Все"], ["interesting", "Подходят"], ["clarify", "Уточнить"] ] as const).map(([value, label]) => <button key={value} className={filter === value ? "filter-active" : ""} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}</div>}<div className="toolbar-right"><label className="search-field price-field"><span className="sr-only">Цена от</span><input inputMode="numeric" value={priceMin} onChange={(e) => setPriceMin(e.target.value.replace(/\D/g, ""))} placeholder="Цена от" /></label><label className="search-field price-field"><span className="sr-only">Цена до</span><input inputMode="numeric" value={priceMax} onChange={(e) => setPriceMax(e.target.value.replace(/\D/g, ""))} placeholder="до" /></label><label className="search-field"><Search size={16} /><span className="sr-only">Поиск по результатам</span><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Найти в результатах" /></label><label className="sort-field"><ArrowDownUp size={15} /><span className="sr-only">Сортировка</span><select value={sort} onChange={(e) => setSort(e.target.value)}><option value="score">По оценке</option><option value="price">По цене</option><option value="recent">Сначала новые</option></select><ChevronDown size={14} /></label><div className="view-toggle" aria-label="Вид результатов"><button aria-label="Карточки" aria-pressed={view === "cards"} className={view === "cards" ? "view-active" : ""} onClick={() => setView("cards")}><Grid2X2 size={16} /></button><button aria-label="Таблица" aria-pressed={view === "table"} className={view === "table" ? "view-active" : ""} onClick={() => setView("table")}><List size={17} /></button></div>{(search || priceMin || priceMax) && <button className="filter-reset" onClick={() => { setSearch(""); setPriceMin(""); setPriceMax("") }}>Сбросить</button>}</div></div>
-          {visible.length ? view === "cards" ? <ListingCards items={visible} select={setSelected} toggle={toggleFavorite} />
-            : <ListingTable items={visible} select={setSelected} toggle={toggleFavorite} />
-            : listLoading && results?.path !== listPath ? <ListingSkeletons table={view === "table"} />
-            : <div className="empty-state">
-              <div className="empty-icon"><Search size={23} /></div>
-              <h3>{viewingActiveRun && page === "listings" ? "Поиск и анализ выполняются"
-                : page === "favorites" ? "Объявлений в избранном пока нет"
-                  : !viewingRun ? "Начните с поиска"
-                    : items.length ? "Объявления не прошли фильтры"
-                      : viewingRun.saved ? "Подходящих оценок пока нет" : "В этом запуске объявлений нет"}</h3>
-              {viewingActiveRun && page === "listings" && <p>Результаты появляются по мере обработки.</p>}
-            </div>}
-          {items.length >= pageLimit && visible.length > 0 && <div className="load-more"><Button variant="outline" onClick={() => setPageLimit((value) => value + 60)}>Показать ещё</Button></div>}
-        </>}
-        <div className="page-foot"><Sparkles size={14} /> Оценка помогает выбрать объявление для проверки. Решение остаётся за вами.</div>
+          <button type="button" className="btn btn-primary" onClick={() => setSettingsOpen(true)}>Настроить поиск</button>
+          {error && <div className="notice notice-error" role="alert" style={{ textAlign: "left" }}>{error}</div>}
+        </div>
+      </main>
+      <Settings open={settingsOpen} required config={boot.config} hasKey={boot.has_key} isAdmin={!!tgUser?.is_admin} onListUsers={listAccessUsers} onSetAccess={setUserAccess} onClose={() => setSettingsOpen(false)} onSave={saveSettings} />
+    </div>
+  }
+
+  return <div className="app">
+    <header className="topbar">
+      <div className="brand"><span className="brand-mark"><Search size={19} /></span>OLX Hunter</div>
+      <div className="topbar-actions">
+        <button type="button" className="icon-btn" aria-label={theme === "dark" ? "Светлая тема" : "Тёмная тема"} onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>{theme === "dark" ? <Sun size={19} /> : <Moon size={19} />}</button>
+        <button type="button" className="icon-btn" aria-label="Настройки" onClick={() => setSettingsOpen(true)}><Settings2 size={19} /></button>
       </div>
+    </header>
+    <main className="container">
+      {error && <div className="notice notice-error" role="alert"><CircleAlert size={18} />{error}<button type="button" className="btn btn-small btn-outline" onClick={() => { setError(""); setRefreshTick((v) => v + 1) }}><RotateCcw size={15} /> Повторить</button><button type="button" aria-label="Закрыть" onClick={() => setError("")}><X size={16} /></button></div>}
+      {job.error && !running && <div className="notice notice-error"><CircleAlert size={18} />{job.error}</div>}
+
+      {page === "history" ? <>
+        <div className="hero"><h1 className="hero-title">История поисков</h1><p className="hero-sub">Результаты предыдущих запусков всегда под рукой.</p></div>
+        {runsLoading && runs.length === 0 ? <HistorySkeleton /> : runs.length === 0 ? <div className="empty"><div className="empty-icon"><Clock3 size={26} /></div><h3>История пока пуста</h3><p>Здесь появятся ваши запуски поиска.</p></div> :
+          <div className="history-list">{runs.map((run) => <div className="history-card" key={run.id}>
+            <div className="history-card-top">
+              <div>
+                <strong>Поиск #{run.id} · {run.profile.query || "Без запроса"}</strong>
+                <div className="history-meta">{new Date(run.started_at).toLocaleString("ru-RU")} · сохранено {run.saved} · оценено {run.analyzed}{run.stats?.collection_seconds != null ? ` · сбор ${run.stats.collection_seconds.toFixed(1)} с` : ""}</div>
+              </div>
+              <span className={`history-status ${run.status === "completed" ? "done" : run.status === "partial" ? "partial" : ""}`}>{phaseLabel(run.status)}</span>
+            </div>
+            <div className="history-actions">
+              <button type="button" className="btn btn-outline btn-small" onClick={() => { setSelectedRun(run.id); setPage("listings"); setFilter("all") }}>Посмотреть</button>
+              <a className="btn btn-outline btn-small" href={`/api/runs/${run.id}/export`} download style={{ textDecoration: "none" }}><Download size={16} /> CSV</a>
+            </div>
+          </div>)}</div>}
+      </> : <>
+        <div className="hero">
+          <h1 className="hero-title">{page === "favorites" ? "Избранное" : selectedRun ? `Поиск #${selectedRun}` : "Хорошие находки"}</h1>
+          <p className="hero-sub">{page === "favorites" ? "Объявления, которые вы сохранили." : "Новые объявления, которые стоит проверить."}</p>
+          {profile && page === "listings" && <div className="profile-line">
+            <span className="profile-chip">{profile.query}</span>
+            {profile.city && <span className="profile-chip">{profile.city}</span>}
+            {profile.max_price_kzt ? <span className="profile-chip">до {new Intl.NumberFormat("ru-RU").format(profile.max_price_kzt)} ₸</span> : null}
+          </div>}
+        </div>
+
+        <div className="actions-row">
+          <button type="button" className="btn btn-outline" onClick={() => watching ? void stopWatch() : void startWatch()} disabled={!watching && (running || !boot?.setup_completed)}>
+            {watching ? <Square size={17} /> : <Radar size={17} />}{watching ? "Остановить" : "Следить"}
+          </button>
+          <button type="button" className="btn btn-primary" onClick={() => void startScan()} disabled={running || !boot?.setup_completed}>
+            {running ? <LoaderCircle size={18} className="spin" /> : <Plus size={18} />}{running ? "Идёт поиск…" : "Найти объявления"}
+          </button>
+        </div>
+
+        {viewingRun && <div className="stat-row">
+          <div className="stat"><b>{viewingRun.saved}</b><span>Сохранено</span></div>
+          <div className="stat"><b>{viewingRun.analyzed}</b><span>Оценено</span></div>
+          <div className="stat"><b>{viewingRun.included}</b><span>Стоит проверить</span></div>
+        </div>}
+
+        {(viewingActiveRun || viewingRun) && <div className="status-card" role="status" aria-live="polite">
+          {running && viewingActiveRun ? <LoaderCircle size={18} className="spin" /> : viewingRun?.status === "completed" ? <CheckCircle2 size={18} /> : <CircleAlert size={18} />}
+          <span>{phaseLabel(viewingActiveRun ? job.phase : viewingRun?.status ?? "idle")}</span>
+          {viewingRun && viewingRun.pending > 0 && <span>· в очереди {viewingRun.pending}</span>}
+          {viewingRun && !viewingActiveRun && !viewingRun.collection_finished && !viewingRun.collection_error && <span>· выдача просмотрена частично</span>}
+        </div>}
+
+        {viewingRun && !viewingActiveRun && <>
+          {viewingRun.collection_error && <div className="notice notice-error"><CircleAlert size={18} />{viewingRun.collection_error}</div>}
+          {viewingRun.analysis_error && <div className="notice notice-error"><CircleAlert size={18} />{viewingRun.analysis_error}</div>}
+          {viewingRun.analysis_retry_at && Date.parse(viewingRun.analysis_retry_at) > Date.now() && <p className="form-hint">Продолжение анализа доступно после {new Date(viewingRun.analysis_retry_at).toLocaleString("ru-RU")}.</p>}
+          {canContinue && <div className="notice-actions">
+            {viewingRun.pending > viewingRun.needs_retry && <button type="button" className="btn btn-primary btn-small" onClick={() => void continueAnalysis(viewingRun, false)}>Продолжить анализ</button>}
+            {viewingRun.needs_retry > 0 && <button type="button" className="btn btn-outline btn-small" onClick={() => void continueAnalysis(viewingRun, true)}>Повторить неудачные оценки</button>}
+          </div>}
+        </>}
+
+        {page === "listings" && <div className="chips" role="tablist" aria-label="Фильтр объявлений">
+          {([["all", "Все"], ["interesting", "Подходят"], ["clarify", "Уточнить"]] as const).map(([value, label]) => <button type="button" key={value} className={`chip ${filter === value ? "chip-active" : ""}`} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}
+        </div>}
+
+        <div className="filters">
+          <label className="search-box"><Search size={17} /><span className="sr-only">Поиск по результатам</span><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Найти в результатах" /></label>
+          <label className="field-box"><span className="sr-only">Цена от</span><input inputMode="numeric" value={priceMin} onChange={(e) => setPriceMin(e.target.value.replace(/\D/g, "").replace(/^0+(?=\d)/, ""))} placeholder="Цена от, ₸" /></label>
+          <label className="field-box"><span className="sr-only">Цена до</span><input inputMode="numeric" value={priceMax} onChange={(e) => setPriceMax(e.target.value.replace(/\D/g, "").replace(/^0+(?=\d)/, ""))} placeholder="До, ₸" /></label>
+          <label className="field-box"><span className="sr-only">Сортировка</span><select value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Сортировка"><option value="score">Сначала по оценке</option><option value="price">Сначала дешевле</option><option value="recent">Сначала новые</option></select></label>
+          {filtersActive && <button type="button" className="btn btn-ghost btn-small reset-btn" onClick={resetFilters}>Сбросить фильтры</button>}
+        </div>
+
+        <div className="section-title">
+          <h2>{page === "favorites" ? "Сохранённые" : selectedRun === null ? "Подборка" : "Карточки запуска"}</h2>
+          <span>{visible.length}</span>
+        </div>
+        {page === "listings" && selectedRun === null && viewingRun && !viewingActiveRun &&
+          <button type="button" className="btn btn-ghost btn-small" style={{ marginBottom: 8 }} onClick={() => { setSelectedRun(viewingRun.id); setFilter("all") }}>Показать все сохранённые</button>}
+
+        {visible.length ? <ListingCards items={visible} select={setSelected} toggle={(item) => void toggleFavorite(item)} />
+          : listLoading && results?.path !== listPath ? <ListingSkeletons />
+          : <div className="empty">
+              <div className="empty-icon"><Search size={26} /></div>
+              <h3>{viewingActiveRun && page === "listings" ? "Идёт поиск"
+                : page === "favorites" ? "В избранном пока пусто"
+                  : !viewingRun ? "Начните с поиска"
+                    : items.length ? "Ничего не нашлось по фильтрам"
+                      : viewingRun.saved ? "Подходящих оценок пока нет" : "В этом запуске объявлений нет"}</h3>
+              <p>{viewingActiveRun && page === "listings" ? "Результаты будут появляться по мере обработки."
+                : !viewingRun ? "Нажмите «Найти объявления» - приложение соберёт свежие карточки и оценит их."
+                : items.length ? "Попробуйте сбросить фильтры или расширить цену." : "Попробуйте другой запрос или увеличьте окно свежести в настройках."}</p>
+              {!viewingRun && page === "listings" && <button type="button" className="btn btn-primary" onClick={() => void startScan()}><Plus size={18} /> Найти объявления</button>}
+              {items.length > 0 && visible.length === 0 && <button type="button" className="btn btn-outline" onClick={resetFilters}>Сбросить фильтры</button>}
+            </div>}
+        {items.length >= pageLimit && visible.length > 0 && <div className="loadmore"><button type="button" className="btn btn-outline" onClick={() => setPageLimit((value) => value + 60)}>Показать ещё</button></div>}
+      </>}
+
+      <div className="page-foot"><Sparkles size={14} /> Оценка помогает выбрать объявление для проверки. Решение остаётся за вами.</div>
     </main>
     {boot && settingsOpen && <Settings key={`${boot.setup_completed}-${settingsOpen}`} open={settingsOpen} required={settingsRequired} config={boot.config} hasKey={boot.has_key} isAdmin={!!tgUser?.is_admin} onListUsers={listAccessUsers} onSetAccess={setUserAccess} onClose={() => setSettingsOpen(false)} onSave={saveSettings} />}
-    <ListingDetail item={selected} close={() => setSelected(null)} toggle={toggleFavorite} />
-    <nav className="mobile-nav" aria-label="Основная навигация">
-      <button className={page === "listings" ? "mobile-nav-active" : ""} onClick={() => { setPage("listings"); setSelectedRun(null); setFilter("all") }}><LayoutDashboard size={20} /><span>Находки</span></button>
-      <button className={page === "favorites" ? "mobile-nav-active" : ""} onClick={() => { setPage("favorites"); setSelectedRun(null); setFilter("all") }}><Bookmark size={20} /><span>Избранное</span></button>
-      <button className={page === "history" ? "mobile-nav-active" : ""} onClick={() => setPage("history")}><Clock3 size={20} /><span>История</span></button>
+    <ListingDetail item={selected} close={() => setSelected(null)} toggle={(item) => void toggleFavorite(item)} />
+    <nav className="bottom-nav" aria-label="Основная навигация">
+      <button type="button" className={page === "listings" ? "nav-active" : ""} onClick={() => { setPage("listings"); setSelectedRun(null); setFilter("all") }}><LayoutDashboard size={21} /><span>Находки</span></button>
+      <button type="button" className={page === "favorites" ? "nav-active" : ""} onClick={() => { setPage("favorites"); setSelectedRun(null); setFilter("all") }}><Bookmark size={21} /><span>Избранное</span></button>
+      <button type="button" className={page === "history" ? "nav-active" : ""} onClick={() => setPage("history")}><Clock3 size={21} /><span>История</span></button>
     </nav>
   </div>
 }
