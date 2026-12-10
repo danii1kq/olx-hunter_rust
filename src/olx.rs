@@ -22,6 +22,8 @@ use crate::listing::{Listing, filter_reason, matches_query, olx_id};
 const API_ROOT: &str = "https://www.olx.kz/api/v1/offers/";
 const PAGE_SIZE: usize = 40;
 const PREFETCH: usize = 4;
+/// OLX answers HTTP 400 for offsets above this value.
+const MAX_OFFSET: usize = 1000;
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
      (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -238,6 +240,14 @@ async fn fetch_page(
                     continue;
                 }
                 if !status.is_success() {
+                    // A 400 on a deep offset means "no more results", not a
+                    // transport failure: keep everything collected so far.
+                    if status == reqwest::StatusCode::BAD_REQUEST && offset > 0 {
+                        return PageOutcome {
+                            offers: Vec::new(),
+                            error: None,
+                        };
+                    }
                     return PageOutcome {
                         offers: Vec::new(),
                         error: Some(format!("OLX вернул HTTP {status}.")),
@@ -317,15 +327,24 @@ async fn collect_with(
     let mut offset = 0usize;
 
     'outer: while pages < max_pages && !options.stop.is_cancelled() {
-        let count = PREFETCH.min(max_pages - pages);
-        if navigations + count > max_navigations {
+        // OLX rejects offsets past MAX_OFFSET with HTTP 400, so the feed ends there.
+        if offset > MAX_OFFSET {
             result.limited = true;
             break;
         }
-        let requests = (0..count).map(|index| {
-            let request_offset = offset + index * PAGE_SIZE;
-            fetcher.fetch(config.query.as_str(), request_offset)
-        });
+        let requested: Vec<usize> = (0..PREFETCH)
+            .map(|index| offset + index * PAGE_SIZE)
+            .filter(|request_offset| *request_offset <= MAX_OFFSET)
+            .take(max_pages - pages)
+            .collect();
+        let count = requested.len();
+        if count == 0 || navigations + count > max_navigations {
+            result.limited = true;
+            break;
+        }
+        let requests = requested
+            .iter()
+            .map(|request_offset| fetcher.fetch(config.query.as_str(), *request_offset));
         let responses = join_all(requests).await;
         navigations += responses.len();
         let mut batch_has_offers = false;
