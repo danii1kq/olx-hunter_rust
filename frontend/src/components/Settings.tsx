@@ -1,8 +1,8 @@
-﻿import { useEffect, useState, type FormEvent } from "react"
+﻿import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import * as Dialog from "@radix-ui/react-dialog"
-import { ArrowRight, Check, LockKeyhole, X } from "lucide-react"
+import { ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, LockKeyhole, X } from "lucide-react"
 import { Button } from "./ui/button"
-import { defaultConfig, type AccessUser, type Config } from "../types"
+import { defaultConfig, type AccessUser, type CategoryNode, type CategorySuggestion, type Config } from "../types"
 
 type Props = {
   open: boolean
@@ -10,6 +10,8 @@ type Props = {
   config: Config | null
   hasKey: boolean
   isAdmin?: boolean
+  categories?: CategoryNode[]
+  onSuggestCategory?: (q: string) => Promise<CategorySuggestion | null>
   onListUsers?: () => Promise<AccessUser[]>
   onSetAccess?: (userId: number, access: boolean) => Promise<void>
   onClose: () => void
@@ -46,7 +48,7 @@ function AccessAdmin({ onListUsers, onSetAccess }: { onListUsers: () => Promise<
   </div>
 }
 
-export function Settings({ open, required, config, hasKey, isAdmin = false, onListUsers, onSetAccess, onClose, onSave }: Props) {
+export function Settings({ open, required, config, hasKey, isAdmin = false, categories = [], onSuggestCategory, onListUsers, onSetAccess, onClose, onSave }: Props) {
   const initial = config ?? defaultConfig
   const [query, setQuery] = useState(initial.query)
   const [city, setCity] = useState(initial.city)
@@ -62,11 +64,54 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, onLi
   const [fallbackModel, setFallbackModel] = useState(initial.ai.fallback_model ?? "")
   const [desired, setDesired] = useState((config?.desired ?? []).join("\n"))
   const [flags, setFlags] = useState((config?.red_flags ?? []).join("\n"))
+  const [categoryId, setCategoryId] = useState<number | null>(initial.category_id ?? null)
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const [pickerParent, setPickerParent] = useState(0)
+  const [pickerSearch, setPickerSearch] = useState("")
+  const [suggestion, setSuggestion] = useState<CategorySuggestion | null>(null)
+  const [dismissedFor, setDismissedFor] = useState("")
+  const categoryIdRef = useRef(categoryId)
+  useEffect(() => { categoryIdRef.current = categoryId }, [categoryId])
+
+  const categoryById = useMemo(() => new Map(categories.map((c) => [c.id, c])), [categories])
+  const childrenByParent = useMemo(() => {
+    const map = new Map<number, CategoryNode[]>()
+    for (const c of categories) {
+      const list = map.get(c.parent_id) ?? []
+      list.push(c)
+      map.set(c.parent_id, list)
+    }
+    return map
+  }, [categories])
+
+  function categoryPath(id: number | null): string {
+    if (!id) return ""
+    const parts: string[] = []
+    let cur = categoryById.get(id)
+    let guard = 0
+    while (cur && guard++ < 8) {
+      parts.unshift(cur.name)
+      cur = cur.parent_id ? categoryById.get(cur.parent_id) : undefined
+    }
+    return parts.join(" / ")
+  }
+
+  useEffect(() => {
+    if (!onSuggestCategory) return
+    const q = query.trim()
+    if (!q) { setSuggestion(null); return }
+    const timer = setTimeout(() => {
+      void onSuggestCategory(q)
+        .then((s) => setSuggestion(s?.category_id && s.category_id !== categoryIdRef.current ? s : null))
+        .catch(() => setSuggestion(null))
+    }, 400)
+    return () => clearTimeout(timer)
+  }, [query, onSuggestCategory])
   const [key, setKey] = useState("")
   const [error, setError] = useState("")
   const [saving, setSaving] = useState(false)
-  const [initialSnapshot] = useState(() => JSON.stringify({ query: initial.query, city: initial.city, maxPrice: String(initial.max_price_kzt), maxAge: String(initial.max_age_hours), minScore: String(initial.min_score), reference: initial.reference_price_kzt ? String(initial.reference_price_kzt) : "", delay: String(initial.request_delay_seconds), maxPages: String(initial.max_pages), maxNav: String(initial.max_navigations), workers: String(initial.ai.workers), model: initial.ai.model, fallbackModel: initial.ai.fallback_model ?? "", desired: (config?.desired ?? []).join("\n"), flags: (config?.red_flags ?? []).join("\n") }))
-  const dirty = JSON.stringify({ query, city, maxPrice, maxAge, minScore, reference, delay, maxPages, maxNav, workers, model, fallbackModel, desired, flags }) !== initialSnapshot
+  const [initialSnapshot] = useState(() => JSON.stringify({ query: initial.query, city: initial.city, maxPrice: String(initial.max_price_kzt), maxAge: String(initial.max_age_hours), minScore: String(initial.min_score), reference: initial.reference_price_kzt ? String(initial.reference_price_kzt) : "", delay: String(initial.request_delay_seconds), maxPages: String(initial.max_pages), maxNav: String(initial.max_navigations), workers: String(initial.ai.workers), model: initial.ai.model, fallbackModel: initial.ai.fallback_model ?? "", desired: (config?.desired ?? []).join("\n"), flags: (config?.red_flags ?? []).join("\n"), categoryId: initial.category_id ?? null }))
+  const dirty = JSON.stringify({ query, city, maxPrice, maxAge, minScore, reference, delay, maxPages, maxNav, workers, model, fallbackModel, desired, flags, categoryId }) !== initialSnapshot
 
   function handleOpenChange(next: boolean) {
     if (!next && !required && dirty && !window.confirm("Есть несохранённые изменения. Закрыть без сохранения?")) return
@@ -95,6 +140,7 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, onLi
     if (!Number.isFinite(parsedNav) || parsedNav < 1 || parsedNav > 500) return setError("Предел переходов должен быть от 1 до 500.")
     if (!Number.isFinite(parsedWorkers) || parsedWorkers < 1 || parsedWorkers > 8) return setError("Параллельных запросов к модели должно быть от 1 до 8.")
     if (!hasKey && !key.trim()) return setError("Укажите ключ модели.")
+    const suggestedId = suggestion && dismissedFor !== query.trim() ? suggestion.category_id : null
     const next: Config = {
       ...initial,
       query: query.trim(),
@@ -103,6 +149,7 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, onLi
       max_age_hours: parsedAge,
       min_score: parsedScore,
       reference_price_kzt: parsedReference,
+      category_id: categoryId ?? suggestedId,
       request_delay_seconds: parsedDelay,
       max_pages: parsedPages,
       max_navigations: parsedNav,
@@ -143,6 +190,74 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, onLi
             <label className="field"><span>Город</span><input className="input" value={city} onChange={(e) => setCity(e.target.value)} placeholder="Алматы" required /></label>
             <label className="field"><span>Макс. цена, ₸</span><input className="input" inputMode="numeric" value={maxPrice} onChange={(e) => setMaxPrice(cleanInt(e.target.value))} placeholder="200000" required /></label>
           </div>
+
+          <div className="field field-wide" style={{ marginTop: 12 }}>
+            <span>Категория OLX <small>необязательно - искать только в этом разделе</small></span>
+            <button type="button" className="input category-input" onClick={() => setPickerOpen((v) => !v)} aria-expanded={pickerOpen}>
+              <span>{categoryPath(categoryId) || (categoryId ? `Категория ${categoryId}` : "Любая категория")}</span>
+              <ChevronDown size={18} />
+            </button>
+          </div>
+          {suggestion?.category_id && categoryId === null && dismissedFor !== query.trim() && (
+            <div className="suggest-chip" role="status">
+              <span>Похоже на «{suggestion.path?.join(" / ") ?? suggestion.name}»</span>
+              <button type="button" className="btn btn-outline btn-small" onClick={() => setCategoryId(suggestion.category_id)}>Выбрать</button>
+              <button type="button" className="btn btn-ghost btn-small" onClick={() => setDismissedFor(query.trim())}>Скрыть</button>
+            </div>
+          )}
+          {pickerOpen && (
+            <div className="category-panel">
+              <div className="category-panel-tools">
+                {pickerParent !== 0 && (
+                  <button type="button" className="btn btn-ghost btn-small" onClick={() => setPickerParent(categoryById.get(pickerParent)?.parent_id ?? 0)}>
+                    <ChevronLeft size={16} /> Назад
+                  </button>
+                )}
+                <input className="input" value={pickerSearch} onChange={(e) => setPickerSearch(e.target.value)} placeholder="Найти категорию, например телефоны" aria-label="Поиск категории" />
+              </div>
+              <div className="category-list">
+                <button type="button" className="category-row" onClick={() => { setCategoryId(null); setPickerOpen(false) }}>
+                  <span>Любая категория</span>
+                  {categoryId === null && <Check size={17} className="category-row-check" />}
+                </button>
+                {pickerSearch.trim()
+                  ? categories
+                      .filter((c) => c.name.toLowerCase().includes(pickerSearch.trim().toLowerCase()))
+                      .slice(0, 40)
+                      .map((c) => (
+                        <button type="button" className="category-row" key={c.id} onClick={() => { setCategoryId(c.id); setPickerOpen(false) }}>
+                          <span className="category-row-main">{c.name}<small className="category-row-path">{categoryPath(c.id)}</small></span>
+                          {categoryId === c.id && <Check size={17} className="category-row-check" />}
+                        </button>
+                      ))
+                  : (childrenByParent.get(pickerParent) ?? []).map((c) => {
+                      const hasChildren = (childrenByParent.get(c.id) ?? []).length > 0
+                      return (
+                        <div className="category-row" key={c.id}>
+                          <button
+                            type="button"
+                            className="category-row-main"
+                            onClick={() => { if (hasChildren) setPickerParent(c.id); else { setCategoryId(c.id); setPickerOpen(false) } }}
+                          >
+                            <span>{c.name}</span>
+                            {hasChildren && <ChevronRight size={17} className="category-row-chevron" />}
+                          </button>
+                          {hasChildren && (
+                            <button type="button" className="btn btn-ghost btn-small" onClick={() => { setCategoryId(c.id); setPickerOpen(false) }}>Выбрать</button>
+                          )}
+                          {categoryId === c.id && <Check size={17} className="category-row-check" />}
+                        </div>
+                      )
+                    })}
+                {pickerSearch.trim() && categories.filter((c) => c.name.toLowerCase().includes(pickerSearch.trim().toLowerCase())).length === 0 && (
+                  <p className="form-hint category-empty">Ничего не нашлось</p>
+                )}
+                {!pickerSearch.trim() && (childrenByParent.get(pickerParent) ?? []).length === 0 && pickerParent !== 0 && (
+                  <p className="form-hint category-empty">Вложенных категорий нет - нажмите «Выбрать» выше или на строку</p>
+                )}
+              </div>
+            </div>
+          )}
 
           <div className="form-section">Критерии отбора</div>
           <div className="field-grid">

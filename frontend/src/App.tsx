@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Bookmark, CheckCircle2, CircleAlert, Clock3, Download, LayoutDashboard, LoaderCircle, Moon, Plus, Radar, RotateCcw, Search, Settings2, Sparkles, Square, Sun, X } from "lucide-react"
 import { initTelegram, telegramBackButton, telegramInitData, telegramMainButton, telegramWebApp, watchTelegramChrome } from "./telegram"
 import { ListingCards, ListingDetail, ListingSkeletons, HistorySkeleton } from "./components/Listings"
 import { Settings } from "./components/Settings"
-import type { AccessUser, Bootstrap, Config, Job, Listing, Run, TelegramAuth } from "./types"
+import type { AccessUser, Bootstrap, CategoryNode, CategorySuggestion, Config, Job, Listing, Run, TelegramAuth } from "./types"
 
 type Page = "listings" | "favorites" | "history"
 type Filter = "all" | "interesting" | "clarify"
@@ -46,6 +46,7 @@ function App() {
   const [selected, setSelected] = useState<Listing | null>(null)
   const [selectedRun, setSelectedRun] = useState<number | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [categories, setCategories] = useState<CategoryNode[]>([])
   const [error, setError] = useState("")
   const [theme, setTheme] = useState<"light" | "dark">(() => {
     const saved = localStorage.getItem("olx-hunter-theme")
@@ -100,6 +101,29 @@ function App() {
   }, [])
 
   const token = tgUser && !tgUser.access ? undefined : (authToken ?? boot?.token)
+
+  useEffect(() => {
+    if (!token) return
+    let cancelled = false
+    request<{ categories: CategoryNode[] }>("/api/categories", token)
+      .then((value) => { if (!cancelled) setCategories(value.categories) })
+      .catch(() => { /* picker falls back to auto-suggestion only */ })
+    return () => { cancelled = true }
+  }, [token])
+
+  const categoryById = useMemo(
+    () => new Map(categories.map((category) => [category.id, category])),
+    [categories],
+  )
+
+  const suggestCategory = useCallback(async (q: string): Promise<CategorySuggestion | null> => {
+    if (!token) return null
+    try {
+      return await request<CategorySuggestion>(`/api/categories/suggest?q=${encodeURIComponent(q)}`, token)
+    } catch {
+      return null
+    }
+  }, [token])
   const running = activePhases.has(job.phase)
   const watching = !!job.watch
   const latestRun = (job.run?.id ?? 0) >= (runs[0]?.id ?? 0) ? job.run : runs[0]
@@ -327,7 +351,7 @@ function App() {
           {error && <div className="notice notice-error" role="alert" style={{ textAlign: "left" }}>{error}</div>}
         </div>
       </main>
-      <Settings open={settingsOpen} required config={boot.config} hasKey={boot.has_key} isAdmin={!!tgUser?.is_admin} onListUsers={listAccessUsers} onSetAccess={setUserAccess} onClose={() => setSettingsOpen(false)} onSave={saveSettings} />
+      <Settings open={settingsOpen} required config={boot.config} hasKey={boot.has_key} isAdmin={!!tgUser?.is_admin} categories={categories} onSuggestCategory={suggestCategory} onListUsers={listAccessUsers} onSetAccess={setUserAccess} onClose={() => setSettingsOpen(false)} onSave={saveSettings} />
     </div>
   }
 
@@ -381,6 +405,7 @@ function App() {
             <span className="profile-chip">{profile.query}</span>
             {profile.city && <span className="profile-chip">{profile.city}</span>}
             {profile.max_price_kzt ? <span className="profile-chip">до {new Intl.NumberFormat("ru-RU").format(profile.max_price_kzt)} ₸</span> : null}
+            {boot?.config?.category_id && categoryById.get(boot.config.category_id) ? <span className="profile-chip">{categoryById.get(boot.config.category_id)?.name}</span> : null}
           </div>}
         </div>
 
@@ -462,7 +487,7 @@ function App() {
 
       <div className="page-foot"><Sparkles size={14} /> Оценка помогает выбрать объявление для проверки. Решение остаётся за вами.</div>
     </main>
-    {boot && settingsOpen && <Settings key={`${boot.setup_completed}-${settingsOpen}`} open={settingsOpen} required={settingsRequired} config={boot.config} hasKey={boot.has_key} isAdmin={!!tgUser?.is_admin} onListUsers={listAccessUsers} onSetAccess={setUserAccess} onClose={() => setSettingsOpen(false)} onSave={saveSettings} />}
+    {boot && settingsOpen && <Settings key={`${boot.setup_completed}-${settingsOpen}`} open={settingsOpen} required={settingsRequired} config={boot.config} hasKey={boot.has_key} isAdmin={!!tgUser?.is_admin} categories={categories} onSuggestCategory={suggestCategory} onListUsers={listAccessUsers} onSetAccess={setUserAccess} onClose={() => setSettingsOpen(false)} onSave={saveSettings} />}
     <ListingDetail item={selected} close={() => setSelected(null)} toggle={(item) => void toggleFavorite(item)} />
     <nav className="bottom-nav" aria-label="Основная навигация">
       <button type="button" className={page === "listings" ? "nav-active" : ""} onClick={() => { setPage("listings"); setSelectedRun(null); setFilter("all") }}><LayoutDashboard size={21} /><span>Находки</span></button>
