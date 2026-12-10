@@ -1074,8 +1074,19 @@ pub async fn resume_analysis(
     let (config, ids, owner_user_id) = db_call(&db_path, move |connection| {
         let run = storage::find_run(connection, run_id)?
             .ok_or_else(|| ServiceError::Message("Запуск не найден".into()))?;
-        let config = Config::from_profile_json(&run.profile).map_err(ServiceError::Message)?;
-        if let Some(retry_at) = &run.analysis_retry_at
+        let mut config = Config::from_profile_json(&run.profile).map_err(ServiceError::Message)?;
+        // Runs started before unlimited was granted still carry the old
+        // budgets and a daily-limit retry timestamp in their stored
+        // profile. Unlimited owners bypass both, like on a fresh scan.
+        let unlimited = run
+            .owner_user_id
+            .is_some_and(|user_id| crate::telegram::env_unlimited_ids().contains(&user_id));
+        if unlimited {
+            config.ai.max_per_run = 0;
+            config.ai.max_per_day = 0;
+        }
+        if !unlimited
+            && let Some(retry_at) = &run.analysis_retry_at
             && let Ok(retry_at) = DateTime::parse_from_rfc3339(retry_at)
             && retry_at.with_timezone(&Utc) > Utc::now()
         {
@@ -1376,6 +1387,84 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(analyser.calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// A run started under tight limits: three pending payloads, the daily
+    /// budget already burned, and a retry timestamp in the future.
+    async fn seed_limited_run(db_path: &Path, owner: i64) -> i64 {
+        let limited = Config::from_toml(
+            "query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n[ai]\nmax_per_run = 1\nmax_per_day = 1\nworkers = 2\n",
+        )
+        .unwrap();
+        db_call(db_path, move |connection| {
+            let run_id = storage::start_run(connection, &limited, Some(owner))?;
+            let mut first_id = None;
+            for index in 0..3 {
+                let listing = Listing {
+                    url: format!(
+                        "https://www.olx.kz/d/obyavlenie/thinkpad-resume-{owner}-ID{index}.html"
+                    ),
+                    title: format!("ThinkPad variant {index}"),
+                    price_kzt: Some(170_000 + i64::from(index) * 1000),
+                    city: Some("Алматы".into()),
+                    published_at: Some(Utc::now()),
+                    description: "Рабочий ноутбук".into(),
+                    ..Default::default()
+                };
+                let payload = payload_for(&listing, &limited).to_string();
+                let id = storage::save_item(
+                    connection,
+                    run_id,
+                    &listing,
+                    None,
+                    Some(&payload),
+                    None,
+                    false,
+                )?;
+                if first_id.is_none() {
+                    first_id = id;
+                }
+            }
+            storage::reserve_attempt(connection, run_id, first_id.unwrap(), "burned", 1)?;
+            let tomorrow = (Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+            connection.execute(
+                "UPDATE runs SET analysis_retry_at=? WHERE id=?",
+                rusqlite::params![tomorrow, run_id],
+            )?;
+            Ok(run_id)
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn resume_bypasses_old_limits_for_unlimited_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data/hunter.sqlite3");
+        prepare_database(db_path.clone(), false).await.unwrap();
+        let run_id = seed_limited_run(&db_path, 42).await;
+        let mock = analyser();
+        // SAFETY: only this test (owner 42) depends on the variable; the
+        // limited-owner test uses 43, which is never listed here.
+        unsafe { std::env::set_var("UNLIMITED_TELEGRAM_IDS", "42") };
+        let outcome = resume_analysis(db_path.clone(), run_id, false, mock.clone(), None).await;
+        unsafe { std::env::remove_var("UNLIMITED_TELEGRAM_IDS") };
+        let (partial, _) = outcome.unwrap();
+        assert!(!partial);
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn resume_still_blocks_limited_owner_until_retry_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data/hunter.sqlite3");
+        prepare_database(db_path.clone(), false).await.unwrap();
+        let run_id = seed_limited_run(&db_path, 43).await;
+        let error = resume_analysis(db_path, run_id, false, analyser(), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ограничивает запросы"), "{error}");
     }
 
     #[tokio::test]

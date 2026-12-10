@@ -22,6 +22,13 @@ pub struct TelegramSettings {
     pub unlimited_ids: Vec<i64>,
 }
 
+/// Telegram IDs exempt from model request limits, from the environment.
+/// Read on demand so the service layer applies the same list as the API
+/// settings, including for runs started before unlimited was granted.
+pub fn env_unlimited_ids() -> Vec<i64> {
+    parse_telegram_ids(std::env::var("UNLIMITED_TELEGRAM_IDS").ok())
+}
+
 /// Parses a comma-separated Telegram ID list from an environment variable.
 fn parse_telegram_ids(value: Option<String>) -> Vec<i64> {
     value
@@ -65,7 +72,7 @@ impl TelegramSettings {
             }
         }
         let admin_ids = parse_telegram_ids(std::env::var("ADMIN_TELEGRAM_IDS").ok());
-        let unlimited_ids = parse_telegram_ids(std::env::var("UNLIMITED_TELEGRAM_IDS").ok());
+        let unlimited_ids = env_unlimited_ids();
         Ok(Some(Self {
             bot_token,
             webhook_secret,

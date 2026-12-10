@@ -1115,7 +1115,16 @@ async fn resume_analysis(
             "Оставшиеся карточки требуют явного повтора",
         ));
     }
-    if let Some(retry_at) = &run.analysis_retry_at
+    // Unlimited users resume immediately: a retry timestamp left by the
+    // old daily limit must not block runs started before the grant.
+    let unlimited = owner.is_some_and(|user_id| {
+        state
+            .telegram
+            .as_ref()
+            .is_some_and(|settings| settings.is_unlimited(user_id))
+    });
+    if !unlimited
+        && let Some(retry_at) = &run.analysis_retry_at
         && let Ok(until) = chrono::DateTime::parse_from_rfc3339(retry_at)
         && until > chrono::Utc::now()
     {
