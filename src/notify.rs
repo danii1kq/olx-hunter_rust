@@ -555,6 +555,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn captions_contain_no_double_encoded_text() {
+        let mut sample = item(1);
+        sample.market = Some(MarketStats {
+            median: 100_000,
+            low: 90_000,
+            high: 110_000,
+            count: 12,
+            scope: "spec".into(),
+        });
+        sample.summary = "Проверить состояние".into();
+        for (text, expected) in [
+            (photo_caption(&sample), "Оценка"),
+            (
+                telegram_text(1, std::slice::from_ref(&sample)),
+                "новых объявлений",
+            ),
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+            for marker in ['\u{00d0}', '\u{00d1}', '\u{00f0}', '\u{00c2}'] {
+                assert!(!text.contains(marker), "mojibake marker {marker:?}: {text}");
+            }
+        }
+    }
     #[tokio::test]
     async fn marks_items_only_after_delivery() {
         let dir = tempfile::tempdir().unwrap();
