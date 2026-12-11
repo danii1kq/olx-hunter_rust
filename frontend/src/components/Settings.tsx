@@ -1,7 +1,6 @@
 ﻿import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import * as Dialog from "@radix-ui/react-dialog"
-import { ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, LockKeyhole, X } from "lucide-react"
-import { Button } from "./ui/button"
+import { Check, ChevronDown, ChevronLeft, ChevronRight, LockKeyhole, X } from "lucide-react"
 import { defaultConfig, type AccessUser, type CategoryNode, type CategorySuggestion, type Config } from "../types"
 
 type Props = {
@@ -9,6 +8,8 @@ type Props = {
   required: boolean
   config: Config | null
   hasKey: boolean
+  telegram: boolean
+  returnFocus: () => void
   isAdmin?: boolean
   categories?: CategoryNode[]
   onSuggestCategory?: (q: string) => Promise<CategorySuggestion | null>
@@ -25,30 +26,36 @@ function cleanInt(value: string): string {
 function AccessAdmin({ onListUsers, onSetAccess }: { onListUsers: () => Promise<AccessUser[]>; onSetAccess: (userId: number, access: boolean) => Promise<void> }) {
   const [users, setUsers] = useState<AccessUser[] | null>(null)
   const [busyId, setBusyId] = useState<number | null>(null)
+  const [error, setError] = useState("")
   async function reload() {
-    try { setUsers(await onListUsers()) } catch { setUsers([]) }
+    setError("")
+    try { setUsers(await onListUsers()) } catch { setError("Не удалось загрузить пользователей.") }
   }
   useEffect(() => { void reload() }, [])
   async function toggle(user: AccessUser) {
     setBusyId(user.user_id)
-    try { await onSetAccess(user.user_id, !user.access) } catch { /* reload below shows server state */ }
-    await reload()
-    setBusyId(null)
+    try {
+      await onSetAccess(user.user_id, !user.access)
+      await reload()
+    } catch {
+      setError("Не удалось изменить доступ.")
+    } finally { setBusyId(null) }
   }
   return <div className="access-admin">
-    <div className="form-section">Доступ пользователей</div>
-    {users === null ? <p className="form-hint">Загружаем список…</p>
+    <h3 className="form-section">Доступ пользователей</h3>
+    {error && <div className="form-error" role="alert">{error} <button type="button" className="btn btn-outline" onClick={() => void reload()}>Обновить список</button></div>}
+    {users === null ? !error && <p className="form-hint" role="status">Загружаем список…</p>
       : users.length === 0 ? <p className="form-hint">Пока никто не писал боту /start.</p>
       : users.map((user) => <div className="access-row" key={user.user_id}>
           <span>{user.first_name ?? "Без имени"}{user.username ? ` @${user.username}` : ""} · {user.user_id}</span>
-          <button type="button" className="btn btn-outline btn-small" disabled={busyId === user.user_id} onClick={() => void toggle(user)}>
-            {user.access ? "Отозвать" : "Выдать доступ"}
+          <button type="button" className="btn btn-outline" disabled={busyId !== null} onClick={() => void toggle(user)}>
+            {busyId === user.user_id ? "Сохраняем…" : user.access ? "Отозвать" : "Выдать доступ"}
           </button>
         </div>)}
   </div>
 }
 
-export function Settings({ open, required, config, hasKey, isAdmin = false, categories = [], onSuggestCategory, onListUsers, onSetAccess, onClose, onSave }: Props) {
+export function Settings({ open, required, config, hasKey, telegram, returnFocus, isAdmin = false, categories = [], onSuggestCategory, onListUsers, onSetAccess, onClose, onSave }: Props) {
   const initial = config ?? defaultConfig
   const [query, setQuery] = useState(initial.query)
   const [city, setCity] = useState(initial.city)
@@ -99,28 +106,33 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, cate
 
   useEffect(() => {
     if (!onSuggestCategory) return
+    let active = true
     const q = query.trim()
     if (!q) { setSuggestion(null); return }
+    setSuggestion(null)
     const timer = setTimeout(() => {
       void onSuggestCategory(q)
-        .then((s) => setSuggestion(s?.category_id && s.category_id !== categoryIdRef.current ? s : null))
-        .catch(() => setSuggestion(null))
+        .then((s) => { if (active) setSuggestion(s?.category_id && s.category_id !== categoryIdRef.current ? s : null) })
+        .catch(() => { if (active) setSuggestion(null) })
     }, 400)
-    return () => clearTimeout(timer)
+    return () => { active = false; clearTimeout(timer) }
   }, [query, onSuggestCategory])
   const [key, setKey] = useState("")
   const [error, setError] = useState("")
   const [saving, setSaving] = useState(false)
   const [initialSnapshot] = useState(() => JSON.stringify({ query: initial.query, city: initial.city, maxPrice: initial.max_price_kzt ? String(initial.max_price_kzt) : "", minPrice: initial.min_price_kzt ? String(initial.min_price_kzt) : "", maxAge: String(initial.max_age_hours), minScore: String(initial.min_score), reference: initial.reference_price_kzt ? String(initial.reference_price_kzt) : "", delay: String(initial.request_delay_seconds), maxPages: String(initial.max_pages), maxNav: String(initial.max_navigations), workers: String(initial.ai.workers), model: initial.ai.model, fallbackModel: initial.ai.fallback_model ?? "", desired: (config?.desired ?? []).join("\n"), flags: (config?.red_flags ?? []).join("\n"), categoryId: initial.category_id ?? null }))
-  const dirty = JSON.stringify({ query, city, maxPrice, minPrice, maxAge, minScore, reference, delay, maxPages, maxNav, workers, model, fallbackModel, desired, flags, categoryId }) !== initialSnapshot
+  const dirty = !!key || JSON.stringify({ query, city, maxPrice, minPrice, maxAge, minScore, reference, delay, maxPages, maxNav, workers, model, fallbackModel, desired, flags, categoryId }) !== initialSnapshot
 
   function handleOpenChange(next: boolean) {
-    if (!next && !required && dirty && !window.confirm("Есть несохранённые изменения. Закрыть без сохранения?")) return
+    if (next || saving) return
+    if (pickerOpen) { setPickerOpen(false); return }
+    if (!required && dirty && !window.confirm("Закрыть без сохранения изменений?")) return
     if (!next && !required) onClose()
   }
 
   async function submit(event: FormEvent) {
     event.preventDefault()
+    if (saving) return
     setError("")
     const parsedMaxPrice = maxPrice.trim() ? Number.parseInt(maxPrice, 10) : null
     const parsedMinPrice = minPrice.trim() ? Number.parseInt(minPrice, 10) : null
@@ -143,8 +155,7 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, cate
     if (!Number.isFinite(parsedPages) || parsedPages < 1 || parsedPages > 100) return setError("Страниц выдачи должно быть от 1 до 100 (50 карточек на страницу).")
     if (!Number.isFinite(parsedNav) || parsedNav < 1 || parsedNav > 500) return setError("Предел переходов должен быть от 1 до 500.")
     if (!Number.isFinite(parsedWorkers) || parsedWorkers < 1 || parsedWorkers > 16) return setError("Параллельных запросов к модели должно быть от 1 до 16.")
-    if (!hasKey && !key.trim()) return setError("Укажите ключ модели.")
-    const suggestedId = suggestion && dismissedFor !== query.trim() ? suggestion.category_id : null
+    if (!telegram && !hasKey && !key.trim()) return setError("Укажите ключ модели в разделе «Дополнительно».")
     const next: Config = {
       ...initial,
       query: query.trim(),
@@ -154,7 +165,7 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, cate
       max_age_hours: parsedAge,
       min_score: parsedScore,
       reference_price_kzt: parsedReference,
-      category_id: categoryId ?? suggestedId,
+      category_id: categoryId,
       request_delay_seconds: parsedDelay,
       max_pages: parsedPages,
       max_navigations: parsedNav,
@@ -181,15 +192,19 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, cate
   return <Dialog.Root open={open} onOpenChange={handleOpenChange}>
     <Dialog.Portal>
       <Dialog.Overlay className="dialog-overlay" />
-      <Dialog.Content className="sheet settings-sheet" onEscapeKeyDown={(event) => { if (required) event.preventDefault() }} onPointerDownOutside={(event) => { if (required) event.preventDefault() }}>
+      <Dialog.Content className="sheet settings-sheet" onEscapeKeyDown={(event) => {
+        event.preventDefault()
+        handleOpenChange(false)
+      }} onPointerDownOutside={(event) => { if (required || saving) event.preventDefault() }}
+      onOpenAutoFocus={(event) => { event.preventDefault(); event.currentTarget instanceof HTMLElement && event.currentTarget.focus() }}
+      onCloseAutoFocus={(event) => { event.preventDefault(); returnFocus() }}>
         <div className="sheet-head">
-          <strong>{required ? "Настроим ваш поиск" : "Настройки поиска"}</strong>
-          {!required && <Dialog.Close asChild><button type="button" className="icon-btn" aria-label="Закрыть"><X size={20} /></button></Dialog.Close>}
+          <div><Dialog.Title>{required ? "Настроим поиск" : "Настройки поиска"}</Dialog.Title>
+          <Dialog.Description>Что искать на OLX и по каким критериям отбирать объявления.</Dialog.Description></div>
+          {!required && <Dialog.Close asChild><button type="button" className="icon-btn" disabled={saving} aria-label="Закрыть"><X size={20} /></button></Dialog.Close>}
         </div>
-        <Dialog.Title className="sr-only">{required ? "Настроим ваш поиск" : "Настройки поиска"}</Dialog.Title>
-        <Dialog.Description className="sr-only">Укажите, что вы ищете. Настройки можно изменить в любой момент.</Dialog.Description>
         <form className="settings-form" onSubmit={submit}>
-          <div className="form-section">Что искать</div>
+          <div className="sheet-scroll settings-fields">
           <div className="field-grid">
             <label className="field field-wide"><span>Запрос</span><input className="input" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Например, ThinkPad T14" maxLength={120} required /></label>
             <label className="field field-wide"><span>Город</span><input className="input" value={city} onChange={(e) => setCity(e.target.value)} placeholder="Алматы" required /></label>
@@ -197,10 +212,10 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, cate
             <label className="field"><span>Цена до, ₸ <small>необязательно</small></span><input className="input" inputMode="numeric" value={maxPrice} onChange={(e) => setMaxPrice(cleanInt(e.target.value))} placeholder="Без верхней границы" /></label>
           </div>
 
-          <div className="field field-wide" style={{ marginTop: 12 }}>
-            <span>Категория OLX <small>необязательно - искать только в этом разделе</small></span>
+          <div className="field">
+            <span>Категория OLX</span>
             <button type="button" className="input category-input" onClick={() => setPickerOpen((v) => !v)} aria-expanded={pickerOpen}>
-              <span>{categoryPath(categoryId) || (categoryId ? `Категория ${categoryId}` : "Любая категория")}</span>
+              <span>{categoryPath(categoryId) || (categoryId ? `Категория ${categoryId}` : "Выбирать автоматически")}</span>
               <ChevronDown size={18} />
             </button>
           </div>
@@ -223,7 +238,7 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, cate
               </div>
               <div className="category-list">
                 <button type="button" className="category-row" onClick={() => { setCategoryId(null); setPickerOpen(false) }}>
-                  <span>Любая категория</span>
+                  <span>Выбирать автоматически</span>
                   {categoryId === null && <Check size={17} className="category-row-check" />}
                 </button>
                 {pickerSearch.trim()
@@ -265,7 +280,9 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, cate
             </div>
           )}
 
-          <div className="form-section">Критерии отбора</div>
+          <details className="advanced-settings">
+          <summary>Дополнительно <ChevronDown size={18} /></summary>
+          <h3 className="form-section">Критерии отбора</h3>
           <div className="field-grid">
             <label className="field"><span>Свежесть, часов</span><input className="input" inputMode="numeric" value={maxAge} onChange={(e) => setMaxAge(cleanInt(e.target.value))} /></label>
             <label className="field"><span>Порог оценки (1-10)</span><input className="input" inputMode="numeric" value={minScore} onChange={(e) => setMinScore(cleanInt(e.target.value))} /></label>
@@ -274,9 +291,7 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, cate
             <label className="field field-wide"><span>Красные флаги</span><small>Каждый с новой строки</small><textarea className="input" rows={3} value={flags} onChange={(e) => setFlags(e.target.value)} placeholder={"После ремонта\nДефекты экрана"} /></label>
           </div>
 
-          <details className="advanced-settings">
-            <summary>Расширенные настройки<small>скорость, объём и модель</small></summary>
-          <div className="form-section">Скорость и объём</div>
+          <h3 className="form-section">Скорость и объём</h3>
           <div className="field-grid">
             <label className="field"><span>Пауза между запросами, с</span><input className="input" inputMode="decimal" value={delay} onChange={(e) => setDelay(e.target.value.replace(",", "."))} /></label>
             <label className="field"><span>Страниц выдачи</span><input className="input" inputMode="numeric" value={maxPages} onChange={(e) => setMaxPages(cleanInt(e.target.value))} /></label>
@@ -285,21 +300,23 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, cate
           </div>
           <p className="form-hint">Одна страница выдачи - 50 объявлений. Больше страниц = дольше поиск и больше нагрузка на OLX.</p>
 
-          <div className="form-section">Модель</div>
+          <h3 className="form-section">Модель</h3>
           <div className="field-grid">
             <label className="field"><span>Основная модель</span><input className="input" value={model} onChange={(e) => setModel(e.target.value)} /></label>
             <label className="field"><span>Запасная модель</span><small>Если основная не ответит. Пусто - без повторной попытки</small><input className="input" value={fallbackModel} onChange={(e) => setFallbackModel(e.target.value)} placeholder="hy4-flash" /></label>
-            <label className="field field-wide"><span>Ключ API {hasKey && <span className="key-status"><Check size={14} /> ключ уже сохранён</span>}</span><input className="input" type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)} placeholder={hasKey ? "Оставьте пустым, чтобы сохранить текущий" : "Вставьте ключ"} /></label>
+            {!telegram && <label className="field field-wide"><span>Ключ API {hasKey && <span className="key-status"><Check size={14} /> ключ сохранён</span>}</span><input className="input" type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)} placeholder={hasKey ? "Оставьте пустым, чтобы сохранить текущий" : "Вставьте ключ"} /></label>}
           </div>
-          <p className="form-hint" style={{ display: "flex", gap: 6, alignItems: "center" }}><LockKeyhole size={14} />Ключ хранится только на сервере и не отображается после сохранения.</p>
+          {telegram && <p className="form-hint with-icon"><LockKeyhole size={15} />Ключ модели задаётся на сервере.</p>}
           </details>
 
-          {required && <p className="form-hint">После сохранения нажмите «Найти объявления» - или включите «Следить», и бот будет присылать новые интересные объявления с фото.</p>}
-          {error && <p className="form-error" role="alert">{error}</p>}
-          {isAdmin && onListUsers && onSetAccess && <AccessAdmin onListUsers={onListUsers} onSetAccess={onSetAccess} />}
-          <div style={{ position: "sticky", bottom: 0, background: "var(--bg)", borderTop: "1px solid var(--border)", padding: "12px 0 calc(12px + env(safe-area-inset-bottom))", display: "flex", gap: 10 }}>
-            {!required && <Button variant="outline" type="button" onClick={onClose} style={{ minHeight: 52 }}>Отмена</Button>}
-            <button type="submit" className="btn btn-primary" disabled={saving}>{saving ? "Сохраняем…" : "Сохранить настройки"} <ArrowRight size={18} /></button>
+          {isAdmin && onListUsers && onSetAccess && <details className="advanced-settings">
+            <summary>Доступ пользователей <ChevronDown size={18} /></summary>
+            <AccessAdmin onListUsers={onListUsers} onSetAccess={onSetAccess} />
+          </details>}
+          </div>
+          <div className="sheet-footer">
+            {error && <p className="form-error" role="alert">{error}</p>}
+            <button type="submit" className="btn btn-primary" disabled={saving}>{saving ? "Сохраняем…" : "Сохранить настройки"}</button>
           </div>
         </form>
       </Dialog.Content>

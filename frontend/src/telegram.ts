@@ -12,6 +12,7 @@
   }
   ready?: () => void
   expand?: () => void
+  openLink?: (url: string) => void
   setHeaderColor?: (color: string) => void
   setBackgroundColor?: (color: string) => void
   setBottomBarColor?: (color: string) => void
@@ -54,47 +55,29 @@ export function isTelegramMiniApp(): boolean {
   return telegramInitData() !== null
 }
 
-/** Applies Telegram theme params as CSS variables (with own fallbacks). */
-export function applyThemeVars(): void {
+export function syncTelegramColors(): void {
   const webApp = telegramWebApp()
-  const params = webApp?.themeParams
-  if (!webApp || !params) return
-  const root = document.documentElement.style
-  const set = (name: string, value?: string) => {
-    if (value) root.setProperty(name, value)
-  }
-  set("--tg-bg", params.bg_color)
-  set("--tg-text", params.text_color)
-  set("--tg-hint", params.hint_color)
-  set("--tg-link", params.link_color)
-  set("--tg-button", params.button_color)
-  set("--tg-button-text", params.button_text_color)
-  set("--tg-secondary-bg", params.secondary_bg_color)
-  if (params.bg_color) {
-    try {
-      webApp.setHeaderColor?.(params.bg_color)
-      webApp.setBackgroundColor?.(params.bg_color)
-      webApp.setBottomBarColor?.(params.secondary_bg_color ?? params.bg_color)
-    } catch {
-      // Older Telegram clients do not expose every color method.
-    }
+  if (!webApp?.initData) return
+  const styles = getComputedStyle(document.documentElement)
+  const background = styles.getPropertyValue("--bg").trim()
+  const surface = styles.getPropertyValue("--surface").trim()
+  try {
+    webApp.setHeaderColor?.(surface)
+    webApp.setBackgroundColor?.(background)
+    webApp.setBottomBarColor?.(surface)
+  } catch {
+    // Older Telegram clients may restrict custom chrome colors.
   }
 }
 
 /** Applies Telegram theme/expansion as early as possible. */
 export function initTelegram(): void {
   const webApp = telegramWebApp()
-  if (!webApp) return
+  if (!webApp?.initData) return
   try {
     webApp.ready?.()
     webApp.expand?.()
-    applyThemeVars()
-    if (webApp.colorScheme === "light" || webApp.colorScheme === "dark") {
-      document.documentElement.dataset.theme = webApp.colorScheme
-    }
-    if (webApp.themeParams?.bg_color) {
-      webApp.setHeaderColor?.(webApp.themeParams.bg_color)
-    }
+    syncTelegramColors()
   } catch {
     // A browser without full Mini App support keeps the regular theme.
   }
@@ -110,29 +93,27 @@ export function telegramBackButton() {
 
 export function applySafeAreas(): void {
   const webApp = telegramWebApp()
-  if (!webApp) return
+  if (!webApp?.initData) return
   const root = document.documentElement.style
-  const content = webApp.contentSafeAreaInset ?? webApp.safeAreaInset
-  root.setProperty("--tg-content-top", `${content?.top ?? 0}px`)
-  root.setProperty("--tg-safe-bottom", `${webApp.safeAreaInset?.bottom ?? 0}px`)
+  for (const side of ["top", "right", "bottom", "left"] as const) {
+    const device = webApp.safeAreaInset?.[side] ?? 0
+    const chrome = webApp.contentSafeAreaInset?.[side] ?? 0
+    root.setProperty(`--tg-inset-${side}`, `${device + chrome}px`)
+  }
 }
 
 /** Subscribes to theme and safe-area changes; returns an unsubscribe fn. */
 export function watchTelegramChrome(onTheme: () => void): () => void {
   const webApp = telegramWebApp()
-  if (!webApp?.onEvent) return () => {}
-  const themed = () => {
-    applyThemeVars()
-    onTheme()
-  }
+  if (!webApp?.initData) return () => {}
   const events: Array<[string, () => void]> = [
-    ["themeChanged", themed],
+    ["themeChanged", onTheme],
     ["safeAreaChanged", applySafeAreas],
     ["contentSafeAreaChanged", applySafeAreas],
     ["viewportChanged", applySafeAreas],
   ]
   applySafeAreas()
-  for (const [event, handler] of events) webApp.onEvent(event, handler)
+  for (const [event, handler] of events) webApp.onEvent?.(event, handler)
   return () => {
     for (const [event, handler] of events) webApp.offEvent?.(event, handler)
   }

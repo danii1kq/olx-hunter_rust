@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { Bookmark, CheckCircle2, CircleAlert, Clock3, Download, LayoutDashboard, LoaderCircle, Moon, Plus, Radar, RotateCcw, Search, Settings2, Sparkles, Square, Sun, X } from "lucide-react"
-import { initTelegram, telegramBackButton, telegramInitData, telegramMainButton, telegramWebApp, watchTelegramChrome } from "./telegram"
+import { ArrowLeft, Bookmark, ChevronRight, CircleAlert, Clock3, Download, LayoutGrid, LoaderCircle, MapPin, Moon, Radar, RotateCcw, Search, Settings2, SlidersHorizontal, Square, Sun, X } from "lucide-react"
+import { initTelegram, syncTelegramColors, telegramBackButton, telegramInitData, telegramMainButton, telegramWebApp, watchTelegramChrome } from "./telegram"
 import { ListingCards, ListingDetail, ListingSkeletons, HistorySkeleton } from "./components/Listings"
+import { ResultFilters, type ResultFilterValues } from "./components/ResultFilters"
 import { Settings } from "./components/Settings"
 import type { AccessUser, Bootstrap, CategoryNode, CategorySuggestion, Config, Job, Listing, Run, TelegramAuth } from "./types"
 
@@ -11,6 +12,11 @@ const pageSize = 24
 type Results = { path: string; items: Listing[]; offset: number; hasMore: boolean; revision: string }
 const activePhases = new Set(["queued", "starting", "searching", "analyzing", "watching"])
 const idleJob: Job = { phase: "idle", run_id: null, run: null, processed: 0, error: null, watch: false }
+const navItems = [
+  { id: "listings", name: "Находки", Icon: LayoutGrid },
+  { id: "favorites", name: "Избранное", Icon: Bookmark },
+  { id: "history", name: "История", Icon: Clock3 },
+] as const
 
 class ApiError extends Error {
   constructor(message: string, readonly status: number) { super(message) }
@@ -27,6 +33,28 @@ async function api<T>(path: string, token: string, options: RequestInit = {}): P
 
 function fmtPrice(value: number): string {
   return new Intl.NumberFormat("ru-RU").format(value)
+}
+
+function priceRange(min: number | null, max: number | null) {
+  if (min && max) return fmtPrice(min) + "–" + fmtPrice(max) + " ₸"
+  if (min) return "от " + fmtPrice(min) + " ₸"
+  if (max) return "до " + fmtPrice(max) + " ₸"
+  return "Любой бюджет"
+}
+
+function preferredTheme() {
+  const webApp = telegramWebApp()
+  if (webApp?.initData && (webApp.colorScheme === "light" || webApp.colorScheme === "dark")) return webApp.colorScheme
+  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"
+}
+
+function savedTheme() {
+  try {
+    const saved = localStorage.getItem("olx-hunter-theme")
+    return saved === "light" || saved === "dark" ? saved : null
+  } catch {
+    return null
+  }
 }
 
 function phaseLabel(phase: string) {
@@ -47,9 +75,9 @@ function App() {
   const [savingFavorites, setSavingFavorites] = useState<ReadonlySet<number>>(new Set())
   const [authToken, setAuthToken] = useState<string | null>(null)
   const [tgUser, setTgUser] = useState<{ user_id: number; access: boolean; is_admin: boolean } | null>(null)
-  const startScanRef = useRef<(() => Promise<void>) | null>(null)
-  const selectedRef = useRef<Listing | null>(null)
-  const pageRef = useRef<Page>("listings")
+  const dialogTrigger = useRef<HTMLElement | null>(null)
+  const executing = useRef(false)
+  const [command, setCommand] = useState("")
   const [results, setResults] = useState<Results | null>(null)
   const moreRequest = useRef<AbortController | null>(null)
   const [loadingMore, setLoadingMore] = useState(false)
@@ -62,19 +90,22 @@ function App() {
   const [query, setQuery] = useState("")
   const [priceMin, setPriceMin] = useState("")
   const [priceMax, setPriceMax] = useState("")
+  const [filtersOpen, setFiltersOpen] = useState(false)
   const [refreshTick, setRefreshTick] = useState(0)
   const [listLoading, setListLoading] = useState(false)
   const [runsLoading, setRunsLoading] = useState(false)
+  const [statusRetry, setStatusRetry] = useState(0)
+  const [historyRetry, setHistoryRetry] = useState(0)
+  const [statusIssue, setStatusIssue] = useState(false)
+  const [historyIssue, setHistoryIssue] = useState(false)
+  const [listIssue, setListIssue] = useState<string | null>(null)
   const [selected, setSelected] = useState<Listing | null>(null)
   const [selectedRun, setSelectedRun] = useState<number | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [categories, setCategories] = useState<CategoryNode[]>([])
   const [error, setError] = useState("")
-  const [theme, setTheme] = useState<"light" | "dark">(() => {
-    const saved = localStorage.getItem("olx-hunter-theme")
-    if (saved === "light" || saved === "dark") return saved
-    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"
-  })
+  const manualTheme = useRef(savedTheme())
+  const [theme, setTheme] = useState(() => manualTheme.current ?? preferredTheme())
 
   const request = useCallback(async <T,>(path: string, token: string, options?: RequestInit) => {
     try {
@@ -89,19 +120,38 @@ function App() {
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
+    syncTelegramColors()
   }, [theme])
 
   useEffect(() => {
-    if (localStorage.getItem("olx-hunter-theme")) return
     const media = window.matchMedia("(prefers-color-scheme: dark)")
-    const handler = () => setTheme(media.matches ? "dark" : "light")
+    const handler = () => { if (!manualTheme.current) setTheme(preferredTheme()) }
     media.addEventListener("change", handler)
     return () => media.removeEventListener("change", handler)
   }, [])
 
+  useEffect(() => {
+    const viewport = window.visualViewport
+    if (!viewport) return
+    const root = document.documentElement
+    const resize = () => {
+      const obscured = Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop)
+      const keyboard = viewport.scale === 1 && obscured > 100
+      root.style.setProperty("--keyboard", keyboard ? obscured + "px" : "0px")
+      root.toggleAttribute("data-keyboard", keyboard)
+    }
+    viewport.addEventListener("resize", resize)
+    viewport.addEventListener("scroll", resize)
+    return () => {
+      viewport.removeEventListener("resize", resize)
+      viewport.removeEventListener("scroll", resize)
+    }
+  }, [])
+
   function toggleTheme() {
     const next = theme === "dark" ? "light" : "dark"
-    localStorage.setItem("olx-hunter-theme", next)
+    manualTheme.current = next
+    try { localStorage.setItem("olx-hunter-theme", next) } catch { /* Theme remains set for this session. */ }
     setTheme(next)
   }
 
@@ -177,7 +227,6 @@ function App() {
   const viewingActiveRun = running && (selectedRun === null
     ? job.run_id === null || job.run_id === latestRun?.id
     : selectedRun === job.run_id)
-  const invalidPrice = !!(priceMin && priceMax && Number(priceMin) > Number(priceMax))
   const parameters = new URLSearchParams({ sort, limit: String(pageSize + 1) })
   if (page === "favorites") parameters.set("favorites", "true")
   else if (viewingRun) parameters.set("run_id", String(viewingRun.id))
@@ -186,7 +235,7 @@ function App() {
   if (query) parameters.set("q", query)
   if (priceMin) parameters.set("min_price_kzt", priceMin)
   if (priceMax) parameters.set("max_price_kzt", priceMax)
-  const listPath = page !== "history" && (page === "favorites" || viewingRun) && !invalidPrice
+  const listPath = page !== "history" && (page === "favorites" || viewingRun)
     ? `/api/listings?${parameters}` : null
   const currentResults = results?.path === listPath ? results : null
   const items = currentResults?.items ?? []
@@ -209,11 +258,12 @@ function App() {
         const current = await request<Job>("/api/scans/current", token ?? "", { signal: controller.signal })
         if (!controller.signal.aborted) {
           setJob(current)
+          setStatusIssue(false)
           if (activePhases.has(current.phase)) timer = window.setTimeout(check, 2000)
         }
       } catch {
         if (!controller.signal.aborted) {
-          setError("Не удалось обновить состояние поиска.")
+          setStatusIssue(true)
           if (running) timer = window.setTimeout(check, 2000)
         }
       }
@@ -223,18 +273,18 @@ function App() {
       controller.abort()
       window.clearTimeout(timer)
     }
-  }, [request, token, running])
+  }, [request, token, running, statusRetry])
 
   useEffect(() => {
     if (!token) return
     const controller = new AbortController()
     setRunsLoading(true)
     request<Run[]>("/api/runs", token, { signal: controller.signal })
-      .then((value) => { if (!controller.signal.aborted) setRuns(value) })
-      .catch(() => { if (!controller.signal.aborted) setError("Не удалось загрузить историю.") })
+      .then((value) => { if (!controller.signal.aborted) { setRuns(value); setHistoryIssue(false) } })
+      .catch(() => { if (!controller.signal.aborted) setHistoryIssue(true) })
       .finally(() => { if (!controller.signal.aborted) setRunsLoading(false) })
     return () => controller.abort()
-  }, [request, token, historyPhase, job.run_id])
+  }, [request, token, historyPhase, job.run_id, historyRetry])
 
   useEffect(() => () => moreRequest.current?.abort(), [listPath, refreshTick])
 
@@ -242,11 +292,12 @@ function App() {
     if (!token || !listPath) { setListLoading(false); return }
     const controller = new AbortController()
     setListLoading(true)
+    setListIssue(null)
     request<Listing[]>(listPath, token, { signal: controller.signal })
       .then((value) => {
         if (!controller.signal.aborted) setResults({ path: listPath, items: value.slice(0, pageSize), offset: pageSize, hasMore: value.length > pageSize, revision: refreshRevision })
       })
-      .catch(() => { if (!controller.signal.aborted) setError("Не удалось загрузить объявления.") })
+      .catch(() => { if (!controller.signal.aborted) setListIssue(listPath) })
       .finally(() => { if (!controller.signal.aborted) setListLoading(false) })
     return () => controller.abort()
   }, [request, token, listPath, refreshRevision, refreshTick])
@@ -279,56 +330,61 @@ function App() {
   }
 
   async function saveSettings(config: Config, key: string) {
-    if (!boot) return
-    await request("/api/settings", (token ?? ""), { method: "PUT", body: JSON.stringify({ config, api_key: key || null }) })
-    setBoot({ ...boot, config, has_key: true, setup_completed: true })
+    if (!boot || !token) return
+    const update = await request<{ has_key: boolean }>("/api/settings", token, {
+      method: "PUT", body: JSON.stringify({ config, api_key: key || null }),
+    })
+    setBoot({ ...boot, config, has_key: update.has_key, setup_completed: true })
     setSettingsOpen(false)
   }
 
-  async function startScan() {
-    if (!boot) return
-    if (!boot.setup_completed) { setSettingsOpen(true); return }
+  const openPage = useCallback((next: Page, runId: number | null = null) => {
+    setPage(next)
+    setSelectedRun(runId)
+    setFilter(next === "listings" && runId === null ? "interesting" : "all")
+    setSearch("")
+    setQuery("")
+    setPriceMin("")
+    setPriceMax("")
+    setSort("score")
     setError("")
-    setSelectedRun(null)
-    setFilter("interesting")
-    try {
-      await request("/api/scans", (token ?? ""), { method: "POST", body: "{}" })
-      setJob({ ...idleJob, phase: "starting" })
-      setPage("listings")
-    } catch (err) { setError(err instanceof Error ? err.message : "Не удалось запустить поиск") }
+    setNotice("")
+    window.scrollTo(0, 0)
+  }, [])
+
+  async function runCommand(label: string, work: (token: string) => Promise<void>) {
+    if (!token || executing.current) return
+    executing.current = true
+    setCommand(label)
+    setError("")
+    try { await work(token) }
+    catch (err) { setError(err instanceof Error ? err.message : "Не удалось выполнить действие.") }
+    finally { executing.current = false; setCommand("") }
   }
 
-  async function startWatch() {
-    if (!boot) return
-    if (!boot.setup_completed) { setSettingsOpen(true); return }
-    setError("")
-    setSelectedRun(null)
-    setFilter("interesting")
-    try {
-      await request("/api/watch", (token ?? ""), { method: "POST", body: "{}" })
-      setJob({ ...idleJob, phase: "starting", watch: true })
-      setPage("listings")
-    } catch (err) { setError(err instanceof Error ? err.message : "Не удалось запустить фоновый поиск") }
+  function startSearch(watch: boolean) {
+    void runCommand(watch ? "watch" : "scan", async (token) => {
+      await request(watch ? "/api/watch" : "/api/scans", token, { method: "POST", body: "{}" })
+      openPage("listings")
+      setJob({ ...idleJob, phase: "queued", watch })
+    })
   }
 
-  async function stopWatch() {
-    if (!boot) return
-    try {
-      await request("/api/watch/stop", (token ?? ""), { method: "POST" })
-    } catch (err) { setError(err instanceof Error ? err.message : "Не удалось остановить фоновый поиск") }
+  function stopWatch() {
+    void runCommand("stop", async (token) => {
+      await request("/api/watch/stop", token, { method: "POST" })
+      setNotice("Останавливаем наблюдение…")
+      setStatusRetry((value) => value + 1)
+    })
   }
 
-  async function continueAnalysis(run: Run, retryFailed: boolean) {
-    if (!boot) return
-    setError("")
-    try {
-      await request(`/api/runs/${run.id}/resume-analysis`, (token ?? ""), {
+  function continueAnalysis(run: Run, retryFailed: boolean) {
+    void runCommand("resume", async (token) => {
+      await request("/api/runs/" + run.id + "/resume-analysis", token, {
         method: "POST", body: JSON.stringify({ retry_failed: retryFailed }),
       })
-      setJob({ ...idleJob, phase: "analyzing", run_id: run.id, run })
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Не удалось продолжить анализ")
-    }
+      setJob({ ...idleJob, phase: "queued", run_id: run.id, run })
+    })
   }
 
   async function toggleFavorite(item: Listing) {
@@ -340,9 +396,14 @@ function App() {
         method: "PUT", body: JSON.stringify({ favorite: !item.favorite }),
       })
       const ids = new Set(saved.ids)
-      setResults((current) => current && ({
-        ...current, items: current.items.map((entry) => ids.has(entry.id) ? { ...entry, favorite: saved.favorite } : entry),
-      }))
+      if (!saved.favorite && page === "favorites") moreRequest.current?.abort()
+      setResults((current) => {
+        if (!current) return current
+        const removing = !saved.favorite && current.path.includes("favorites=true")
+        const items = removing ? current.items.filter((entry) => !ids.has(entry.id))
+          : current.items.map((entry) => ids.has(entry.id) ? { ...entry, favorite: saved.favorite } : entry)
+        return { ...current, items, offset: removing ? Math.max(0, current.offset - (current.items.length - items.length)) : current.offset }
+      })
       setSelected((current) => current && ids.has(current.id) ? { ...current, favorite: saved.favorite } : current)
     } catch { setError("Не удалось обновить избранное.") }
     finally {
@@ -380,242 +441,237 @@ function App() {
     })
   }
 
-  useEffect(() => { startScanRef.current = startScan })
-  useEffect(() => { selectedRef.current = selected })
-  useEffect(() => { pageRef.current = page })
-
   useEffect(() => watchTelegramChrome(() => {
-    const scheme = telegramWebApp()?.colorScheme
-    if (scheme === "light" || scheme === "dark") setTheme(scheme)
+    if (!manualTheme.current) setTheme(preferredTheme())
   }), [])
 
   useEffect(() => {
-    if (!boot?.setup_completed) return
+    if (!telegramInitData()) return
     const button = telegramBackButton()
     if (!button) return
-    const handler = () => {
-      if (selectedRef.current) setSelected(null)
-      else if (pageRef.current !== "listings") { setPage("listings"); setSelectedRun(null); setFilter("all") }
+    const available = !!selected || filtersOpen || (settingsOpen && !!boot?.setup_completed)
+      || selectedRun !== null || page !== "listings"
+    if (!available || sessionExpired) { button.hide?.(); return }
+    const back = () => {
+      if (selected) setSelected(null)
+      else if (filtersOpen) setFiltersOpen(false)
+      else if (settingsOpen) document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+      else if (selectedRun !== null) openPage("history")
+      else openPage("listings")
     }
-    button.onClick?.(handler)
-    return () => { button.offClick?.(handler) }
-  }, [boot?.setup_completed])
+    button.onClick?.(back)
+    button.show?.()
+    return () => { button.offClick?.(back); button.hide?.() }
+  }, [boot?.setup_completed, filtersOpen, openPage, page, selected, selectedRun, sessionExpired, settingsOpen])
 
+  useEffect(() => { telegramMainButton()?.hide?.() }, [])
   useEffect(() => {
-    const button = telegramBackButton()
-    if (!button) return
-    if (selected || page !== "listings") button.show?.()
-    else button.hide?.()
-  }, [page, selected])
+    if (!watching) setNotice((value) => value === "Останавливаем наблюдение…" ? "Наблюдение остановлено." : value)
+  }, [watching])
 
-
-
-  // The page owns the primary action; hide Telegram's duplicate MainButton.
-  useEffect(() => { telegramMainButton()?.hide?.() })
-
-  const visible = items.filter((item) => item.listing && (page !== "favorites" || item.favorite))
-
-  const profile = selectedRun === null ? boot?.config : viewingRun?.profile
-  const canContinue = !running && !!viewingRun?.pending
-  const settingsRequired = !!boot && !boot.setup_completed
-  const filtersActive = search || priceMin || priceMax || filter !== "all"
-
-  function resetFilters() {
-    setSearch(""); setQuery(""); setPriceMin(""); setPriceMax(""); setFilter("all")
+  function returnFocus() {
+    const trigger = dialogTrigger.current
+    if (trigger?.isConnected) trigger.focus({ preventScroll: true })
+    else document.querySelector<HTMLElement>('[aria-current="page"]')?.focus({ preventScroll: true })
   }
 
-  if (tgUser && !tgUser.access) {
-    return <div className="app">
-      <main className="welcome">
-        <div className="welcome-card">
-          <div className="empty-icon"><Search size={30} /></div>
-          <h1>Доступ пока не выдан</h1>
-          <p>Ваш Telegram ID: {tgUser.user_id}. Отправьте его владельцу приложения - он откроет доступ.</p>
-        </div>
-      </main>
-    </div>
+  function openSettings(trigger: HTMLElement) {
+    dialogTrigger.current = trigger
+    setSettingsOpen(true)
   }
+
+  function applyFilters(values: ResultFilterValues) {
+    setPriceMin(values.min)
+    setPriceMax(values.max)
+    setSort(values.sort)
+    setFiltersOpen(false)
+  }
+
+  if (tgUser && !tgUser.access) return <Welcome kind="access" title="Доступ пока не выдан">
+    <p>Отправьте этот Telegram ID владельцу приложения, чтобы он мог выдать доступ.</p>
+    <code className="telegram-id">{tgUser.user_id}</code>
+  </Welcome>
 
   if (!boot || sessionExpired || needsTelegram) {
-    return <main className="welcome">
-      <div className="welcome-card" role={bootError || sessionExpired ? "alert" : "status"}>
-        <h1>{sessionExpired ? "Сеанс завершён" : needsTelegram ? "Откройте OLX Hunter в Telegram" : bootError ? "Не удалось подключиться" : "Загружаем OLX Hunter"}</h1>
-        {sessionExpired && <p>Закройте Mini App и снова откройте его из чата с ботом.</p>}
-        {bootError && !sessionExpired && <button type="button" className="btn btn-primary" onClick={() => {
-          setBootError(false)
-          setBootAttempt((value) => value + 1)
-        }}>Повторить вход</button>}
-      </div>
-    </main>
+    const title = sessionExpired ? "Сеанс завершён" : needsTelegram ? "Откройте OLX Hunter в Telegram"
+      : bootError ? "Не удалось подключиться" : "Загружаем OLX Hunter"
+    return <Welcome kind={bootError || sessionExpired ? "error" : "start"} title={title} role={bootError || sessionExpired ? "alert" : "status"}>
+      {sessionExpired && <p>Закройте приложение и откройте его из чата с ботом.</p>}
+      {bootError && !sessionExpired && <button type="button" className="btn btn-primary" onClick={() => {
+        setBootError(false)
+        setBootAttempt((value) => value + 1)
+      }}><RotateCcw size={18} /> Повторить вход</button>}
+    </Welcome>
   }
 
-  if (boot && !boot.setup_completed) {
-    return <div className="app">
-      <main className="welcome">
-        <div className="welcome-card">
-          <div className="empty-icon"><Search size={30} /></div>
-          <h1>Настроим ваш поиск</h1>
-          <p>Это займёт минуту. Потом приложение само будет находить и оценивать объявления.</p>
-          <div className="welcome-steps">
-            <div><Search size={20} /><span>Укажите товар и город</span></div>
-            <div><Sparkles size={20} /><span>Задайте бюджет и свежесть</span></div>
-            <div><Radar size={20} /><span>Нажмите «Найти объявления» или включите «Следить»</span></div>
-          </div>
-          <button type="button" className="btn btn-primary" onClick={() => setSettingsOpen(true)}>Настроить поиск</button>
-          {error && <div className="notice notice-error" role="alert" style={{ textAlign: "left" }}>{error}</div>}
-        </div>
-      </main>
-      <Settings open={settingsOpen} required config={boot.config} hasKey={boot.has_key} isAdmin={!!tgUser?.is_admin} categories={categories} onSuggestCategory={suggestCategory} onListUsers={listAccessUsers} onSetAccess={setUserAccess} onClose={() => setSettingsOpen(false)} onSave={saveSettings} />
-    </div>
-  }
+  const telegram = boot.mode === "telegram"
+  const settings = settingsOpen && <Settings open required={!boot.setup_completed} config={boot.config}
+    hasKey={boot.has_key} telegram={telegram} isAdmin={!!tgUser?.is_admin} categories={categories}
+    onSuggestCategory={suggestCategory} onListUsers={listAccessUsers} onSetAccess={setUserAccess}
+    onClose={() => setSettingsOpen(false)} onSave={saveSettings} returnFocus={returnFocus} />
 
-  const headerActions = <div className="hero-actions">
-    <button type="button" className="icon-btn" aria-label={theme === "dark" ? "Светлая тема" : "Тёмная тема"} onClick={toggleTheme}>{theme === "dark" ? <Sun size={19} /> : <Moon size={19} />}</button>
-    <button type="button" className="icon-btn" aria-label="Настройки" onClick={() => setSettingsOpen(true)}><Settings2 size={19} /></button>
-  </div>
+  if (!boot.setup_completed) return <>
+    <Welcome kind="start" title="Что ищем на OLX?">
+      <p>Укажите товар, город и бюджет. Hunter соберёт объявления и оценит, какие стоит проверить.</p>
+      <button type="button" className="btn btn-primary" onClick={(event) => openSettings(event.currentTarget)}>Настроить поиск <ChevronRight size={18} /></button>
+    </Welcome>
+    {settings}
+  </>
+
+  const onHome = page === "listings" && selectedRun === null
+  const profile = onHome ? boot.config : viewingRun?.profile
+  const profileCategory = profile?.category_id ? categoryById.get(profile.category_id)?.name : ""
+  const busy = !!command || running
+  const detailRun = page === "listings" ? viewingRun : null
+  const canContinue = !busy && !!detailRun?.pending
+  const visible = items.filter((item) => item.listing && (page !== "favorites" || item.favorite))
+  const filtersActive = !!(query || priceMin || priceMax || sort !== "score" || filter !== (onHome ? "interesting" : "all"))
+  const title = page === "favorites" ? "Избранное" : page === "history" ? "История поисков" : selectedRun ? "Поиск #" + selectedRun : "Находки"
+  const loadingFeed = (listPath && !currentResults && listIssue !== listPath) || (!viewingRun && onHome && (running || runsLoading))
 
   return <div className="app">
+    <header className="app-header">
+      <div className="header-inner">
+        <div className="wordmark"><span className="brand-mark"><Radar size={20} /></span><span>OLX Hunter</span></div>
+        <div className="header-actions">
+          <button type="button" className="icon-btn" aria-label={theme === "dark" ? "Светлая тема" : "Тёмная тема"} onClick={toggleTheme}>{theme === "dark" ? <Sun size={20} /> : <Moon size={20} />}</button>
+          <button type="button" className="icon-btn" aria-label="Настройки" onClick={(event) => openSettings(event.currentTarget)}><Settings2 size={20} /></button>
+        </div>
+      </div>
+    </header>
+
     <main className="container">
-      {notice && <div className="notice" role="status">{notice}</div>}
-      {error && <div className="notice notice-error" role="alert">
-        <CircleAlert size={18} /><span>{error}</span>
-        <div className="notice-actions">
-          <button type="button" className="btn btn-outline btn-small" onClick={() => { setError(""); setRefreshTick((v) => v + 1) }}><RotateCcw size={15} /> Повторить</button>
-          <button type="button" className="btn btn-ghost btn-small" onClick={() => setError("")} aria-label="Скрыть сообщение"><X size={16} /></button>
-        </div>
+      {notice && <p className="notice notice-success" role="status">{notice}</p>}
+      {error && <div className="notice notice-error" role="alert"><CircleAlert size={18} /><span>{error}</span>
+        <button type="button" className="icon-btn" aria-label="Скрыть сообщение" onClick={() => setError("")}><X size={18} /></button>
       </div>}
-      {job.error && !running && job.error !== viewingRun?.collection_error && <div className="notice notice-error"><CircleAlert size={18} />{job.error}</div>}
+      {selectedRun !== null && <button type="button" className="btn btn-ghost back-link" onClick={() => openPage("history")}><ArrowLeft size={17} /> К истории</button>}
 
-      {page === "history" ? <>
-        <div className="hero">
-          <div className="hero-row">
-            <div><h1 className="hero-title">История поисков</h1><p className="hero-sub">Результаты предыдущих запусков всегда под рукой.</p></div>
-            {headerActions}
-          </div>
-        </div>
-        {runsLoading && runs.length === 0 ? <HistorySkeleton /> : runs.length === 0 ? <div className="empty"><div className="empty-icon"><Clock3 size={26} /></div><h3>История пока пуста</h3><p>Здесь появятся ваши запуски поиска.</p></div> :
-          <div className="history-list">{runs.map((run) => <div className="history-card" key={run.id}>
-            <div className="history-card-top">
-              <div>
-                <strong>Поиск #{run.id} · {run.profile.query || "Без запроса"}</strong>
-                <div className="history-meta">{new Date(run.started_at).toLocaleString("ru-RU")} · сохранено {run.saved} · оценено {run.analyzed}{run.stats?.collection_seconds != null ? ` · сбор ${run.stats.collection_seconds.toFixed(1)} с` : ""}</div>
-              </div>
-              <span className={`history-status ${run.status === "completed" ? "done" : run.status === "partial" ? "partial" : ""}`}>{phaseLabel(run.status)}</span>
-            </div>
-            <div className="history-actions">
-              <button type="button" className="btn btn-outline btn-small" onClick={() => { setSelectedRun(run.id); setPage("listings"); setFilter("all") }}>Посмотреть</button>
-              {boot.mode === "telegram"
-                ? <button type="button" className="btn btn-outline btn-small" disabled={exporting !== null} onClick={() => void exportRun(run.id)}><Download size={16} />{exporting === run.id ? "Отправляем…" : "Отправить CSV в чат"}</button>
-                : <a className="btn btn-outline btn-small" href={`/api/runs/${run.id}/export`} download><Download size={16} /> Скачать CSV</a>}
-            </div>
-          </div>)}</div>}
-      </> : <>
-        <div className="hero">
-          <div className="hero-row">
-            <div>
-              <h1 className="hero-title">{page === "favorites" ? "Избранное" : selectedRun ? `Поиск #${selectedRun}` : "Хорошие находки"}</h1>
-              <p className="hero-sub">{page === "favorites" ? "Объявления, которые вы сохранили." : "Новые объявления, которые стоит проверить."}</p>
-            </div>
-            {headerActions}
-          </div>
-          {profile && page === "listings" && <div className="profile-line">
-            <span className="profile-query">{profile.query}</span>
-            {profile.city && <span>{profile.city}</span>}
-            {profile.min_price_kzt && profile.max_price_kzt ? <span>{fmtPrice(profile.min_price_kzt)}–{fmtPrice(profile.max_price_kzt)} ₸</span> : profile.min_price_kzt ? <span>от {fmtPrice(profile.min_price_kzt)} ₸</span> : profile.max_price_kzt ? <span>до {fmtPrice(profile.max_price_kzt)} ₸</span> : null}
-            {profile.category_id && categoryById.get(profile.category_id) ? <span className="profile-chip">{categoryById.get(profile.category_id)?.name}</span> : null}
-          </div>}
-        </div>
-
+      {onHome && <>
+        {profile && <button type="button" className="profile-card" onClick={(event) => openSettings(event.currentTarget)} aria-label="Изменить профиль поиска">
+          <span className="profile-icon"><Search size={20} /></span>
+          <span className="profile-info">
+            <strong>{profile.query}</strong>
+            <span className="profile-meta">{profile.city && <span><MapPin size={13} />{profile.city}</span>}<span>{priceRange(profile.min_price_kzt, profile.max_price_kzt)}</span>{profileCategory && <span>{profileCategory}</span>}</span>
+          </span>
+          <ChevronRight size={18} />
+        </button>}
         <div className="actions-row">
-          <button type="button" className="btn btn-outline" onClick={() => watching ? void stopWatch() : void startWatch()} disabled={!watching && (running || !boot?.setup_completed)}>
-            {watching ? <Square size={17} /> : <Radar size={17} />}{watching ? "Стоп" : "Следить"}
+          <button type="button" className="btn btn-primary" disabled={busy} onClick={() => startSearch(false)}>
+            {command === "scan" ? <LoaderCircle className="spin" size={18} /> : <Search size={18} />} Найти
           </button>
-          <button type="button" className="btn btn-primary" onClick={() => void startScan()} disabled={running || !boot?.setup_completed}>
-            {running ? <LoaderCircle size={18} className="spin" /> : <Plus size={18} />}{running ? "Ищу…" : "Найти"}
+          <button type="button" className="btn btn-outline" disabled={!!command || (running && !watching) || notice === "Останавливаем наблюдение…"}
+            onClick={() => watching ? stopWatch() : startSearch(true)}>
+            {watching ? <Square size={16} /> : <Radar size={19} />}{watching ? "Остановить" : "Следить"}
           </button>
         </div>
-
-        {viewingRun && <div className="stat-strip" role="status">
-          <span><b>{viewingRun.saved}</b> сохранено</span>
-          <span><b>{viewingRun.analyzed}</b> оценено</span>
-          <span><b>{viewingRun.included}</b> подходит</span>
-        </div>}
-
-        {(viewingActiveRun || (viewingRun && (viewingRun.status !== "completed" || viewingRun.pending > 0))) && <div className="status-card" role="status" aria-live="polite">
-          {running && viewingActiveRun ? <LoaderCircle size={18} className="spin" /> : viewingRun?.status === "completed" ? <CheckCircle2 size={18} /> : <CircleAlert size={18} />}
-          <span>{phaseLabel(viewingActiveRun ? job.phase : viewingRun?.status ?? "idle")}</span>
-          {viewingRun && viewingRun.pending > 0 && <span>· в очереди {viewingRun.pending}</span>}
-          {viewingRun && !viewingActiveRun && !viewingRun.collection_finished && !viewingRun.collection_error && <span>· выдача просмотрена частично</span>}
-        </div>}
-
-        {viewingRun && !viewingActiveRun && <>
-          {viewingRun.collection_error && <div className="notice notice-error"><CircleAlert size={18} />{viewingRun.collection_error}</div>}
-          {viewingRun.analysis_error && <div className="notice notice-error"><CircleAlert size={18} />{viewingRun.analysis_error}</div>}
-          {viewingRun.analysis_retry_at && Date.parse(viewingRun.analysis_retry_at) > Date.now() && <p className="form-hint">Продолжение анализа доступно после {new Date(viewingRun.analysis_retry_at).toLocaleString("ru-RU")}.</p>}
-          {canContinue && <div className="notice-actions">
-            {viewingRun.pending > viewingRun.needs_retry && <button type="button" className="btn btn-primary btn-small" onClick={() => void continueAnalysis(viewingRun, false)}>Продолжить анализ</button>}
-            {viewingRun.needs_retry > 0 && <button type="button" className="btn btn-outline btn-small" onClick={() => void continueAnalysis(viewingRun, true)}>Повторить неудачные оценки</button>}
-          </div>}
-        </>}
-
-        <div className="filters">
-          <label className="search-box"><Search size={18} /><span className="sr-only">Поиск по результатам</span><input maxLength={200} value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Найти в результатах" /></label>
-          <div className="price-row">
-            <label className="field-box"><span className="sr-only">Цена от</span><input maxLength={12} inputMode="numeric" value={priceMin} onChange={(e) => setPriceMin(e.target.value.replace(/\D/g, "").replace(/^0+(?=\d)/, ""))} placeholder="Цена от, ₸" /></label>
-            <label className="field-box"><span className="sr-only">Цена до</span><input maxLength={12} inputMode="numeric" value={priceMax} onChange={(e) => setPriceMax(e.target.value.replace(/\D/g, "").replace(/^0+(?=\d)/, ""))} placeholder="До, ₸" /></label>
-          </div>
-        </div>
-
-        <div className="chips" aria-label="Фильтр объявлений">
-          {([["all", "Все"], ["interesting", "Подходят"], ["clarify", "Уточнить"]] as const).map(([value, label]) => <button type="button" key={value} className={`chip ${filter === value ? "chip-active" : ""}`} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}
-          <label className="chip-select">
-            <span className="sr-only">Сортировка</span>
-            <select value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Сортировка">
-              <option value="score">По оценке</option>
-              <option value="price">Дешевле</option>
-              <option value="recent">Новые</option>
-            </select>
-          </label>
-          {filtersActive && <button type="button" className="chip chip-reset" onClick={resetFilters}>Сбросить</button>}
-        </div>
-
-        <div className="section-title">
-          <h2>{page === "favorites" ? "Сохранённые" : selectedRun === null ? "Подборка" : "Карточки запуска"}</h2>
-          <span className="count-pill">{visible.length}</span>
-        </div>
-        {page === "listings" && selectedRun === null && viewingRun && !viewingActiveRun &&
-          <button type="button" className="btn btn-ghost btn-small" style={{ marginBottom: 8 }} onClick={() => { setSelectedRun(viewingRun.id); setFilter("all") }}>Показать все сохранённые</button>}
-
-        {currentResults && currentResults.revision !== liveRevision && <button type="button" className="btn btn-outline" onClick={refreshListings}>Обновить результаты</button>}
-        {invalidPrice ? <p role="alert">Цена «от» должна быть меньше или равна цене «до».</p>
-          : visible.length ? <ListingCards items={visible} select={setSelected} toggle={(item) => void toggleFavorite(item)} saving={savingFavorites} />
-          : listLoading && results?.path !== listPath ? <ListingSkeletons />
-          : <div className="empty">
-              <div className="empty-icon"><Search size={26} /></div>
-              <h3>{viewingActiveRun && page === "listings" ? "Идёт поиск"
-                : page === "favorites" ? "В избранном пока пусто"
-                  : !viewingRun ? "Начните с поиска"
-                    : items.length ? "Ничего не нашлось по фильтрам"
-                      : viewingRun.saved ? "Подходящих оценок пока нет" : "В этом запуске объявлений нет"}</h3>
-              <p>{viewingActiveRun && page === "listings" ? "Результаты будут появляться по мере обработки."
-                : !viewingRun ? "Нажмите «Найти объявления» - приложение соберёт свежие карточки и оценит их."
-                : items.length ? "Попробуйте сбросить фильтры или расширить цену." : "Попробуйте другой запрос или увеличьте окно свежести в настройках."}</p>
-              {!viewingRun && page === "listings" && <button type="button" className="btn btn-primary" onClick={() => void startScan()}><Plus size={18} /> Найти объявления</button>}
-              {items.length > 0 && visible.length === 0 && <button type="button" className="btn btn-outline" onClick={resetFilters}>Сбросить фильтры</button>}
-            </div>}
-        {currentResults?.hasMore && <div className="loadmore"><button type="button" className="btn btn-outline" disabled={listLoading || loadingMore} onClick={() => void loadMore()}>{loadingMore ? "Загружаем…" : "Показать ещё"}</button></div>}
       </>}
 
-      <div className="page-foot"><Sparkles size={14} /> Оценка помогает выбрать объявление для проверки. Решение остаётся за вами.</div>
+      <div className="section-title">
+        <h1>{title}</h1>
+        {onHome && viewingRun && <span className="section-meta">{viewingRun.included} подходит</span>}
+      </div>
+
+      {selectedRun !== null && profile && <p className="run-profile">{[profile.query, profile.city, priceRange(profile.min_price_kzt, profile.max_price_kzt), profileCategory].filter(Boolean).join(" · ")}</p>}
+      {statusIssue && page === "listings" && <Retry text="Не удалось обновить статус поиска." retry={() => setStatusRetry((value) => value + 1)} />}
+      {onHome && running && <div className="status-card" role="status"><LoaderCircle size={16} className="spin" /><span>{phaseLabel(job.phase)}</span></div>}
+      {page === "listings" && !running && job.error && job.error !== detailRun?.collection_error && job.error !== detailRun?.analysis_error && <p className="notice notice-error" role="alert">{job.error}</p>}
+      {detailRun && !viewingActiveRun && <>
+        {detailRun.status !== "completed" && detailRun.status !== "watching" && <p className="status-card">{phaseLabel(detailRun.status)}{detailRun.pending > 0 && " · в очереди " + detailRun.pending}</p>}
+        {detailRun.collection_error && <p className="notice notice-error" role="alert">{detailRun.collection_error}</p>}
+        {detailRun.analysis_error && <p className="notice notice-error" role="alert">{detailRun.analysis_error}</p>}
+        {detailRun.analysis_retry_at && Date.parse(detailRun.analysis_retry_at) > Date.now() && <p className="form-hint">Повтор после {new Date(detailRun.analysis_retry_at).toLocaleString("ru-RU")}.</p>}
+        {canContinue && <div className="inline-actions">
+          {detailRun.pending > detailRun.needs_retry && <button type="button" className="btn btn-outline" onClick={() => continueAnalysis(detailRun, false)}>Продолжить анализ</button>}
+          {detailRun.needs_retry > 0 && <button type="button" className="btn btn-outline" onClick={() => continueAnalysis(detailRun, true)}>Повторить оценки</button>}
+        </div>}
+      </>}
+
+      {page === "history" ? <>
+        {historyIssue && <Retry text="Не удалось загрузить историю." retry={() => setHistoryRetry((value) => value + 1)} />}
+        {runsLoading && !runs.length ? <HistorySkeleton /> : !runs.length && !historyIssue ? <Empty icon="history" title="Поисков ещё не было">
+          <p>Результаты появятся после первого запуска.</p><button type="button" className="btn btn-outline" onClick={() => openPage("listings")}>К поиску</button>
+        </Empty> : <div className="history-list">{runs.map((run) => <article className="history-card" key={run.id}>
+          <button type="button" className="history-open" onClick={() => openPage("listings", run.id)}>
+            <span className="history-icon"><Clock3 size={18} /></span>
+            <span><strong>{run.profile.query || "Поиск #" + run.id}</strong>
+              <span className="history-meta">{new Date(run.started_at).toLocaleString("ru-RU", { dateStyle: "medium", timeStyle: "short" })}</span>
+              <span className="history-meta">{run.saved} объявлений · {run.included} подходит</span>
+            </span><ChevronRight size={18} />
+          </button>
+          <div className="history-actions"><span className={"history-status " + (run.status === "completed" ? "done" : "")}>{phaseLabel(run.status)}</span>
+            {telegram
+              ? <button type="button" className="btn btn-ghost" disabled={exporting !== null} onClick={() => void exportRun(run.id)}><Download size={16} />{exporting === run.id ? "Отправляем…" : "Отправить CSV в чат"}</button>
+              : <a className="btn btn-ghost" href={"/api/runs/" + run.id + "/export"} download><Download size={16} /> Скачать CSV</a>}
+          </div>
+        </article>)}</div>}
+      </> : <>
+        {(viewingRun || page === "favorites") && <div className="feed-tools">
+          <div className="search-toolbar">
+            <label className="search-box"><Search size={18} /><span className="sr-only">Поиск по результатам</span><input type="search" maxLength={200} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Найти в результатах" /></label>
+            <button type="button" className={"icon-btn filter-button " + (priceMin || priceMax || sort !== "score" ? "is-filtered" : "")} aria-label="Фильтры и сортировка" onClick={(event) => {
+              dialogTrigger.current = event.currentTarget
+              setFiltersOpen(true)
+            }}><SlidersHorizontal size={20} /></button>
+          </div>
+          <div className="chips" role="group" aria-label="Отбор по оценке">
+            {([["interesting", "Подходят"], ["all", "Все"], ["clarify", "Уточнить"]] as const).map(([value, label]) => <button type="button" key={value}
+              className={"chip " + (filter === value ? "chip-active" : "")} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}
+          </div>
+        </div>}
+        {currentResults && currentResults.revision !== liveRevision && currentResults.offset > pageSize &&
+          <button type="button" className="btn btn-outline refresh-results" onClick={refreshListings}><RotateCcw size={16} /> Обновить результаты</button>}
+        {listPath && listIssue === listPath && <Retry text="Не удалось загрузить объявления." retry={refreshListings} />}
+        {visible.length ? <ListingCards items={visible} saving={savingFavorites} select={(item, trigger) => {
+          dialogTrigger.current = trigger
+          setSelected(item)
+        }} toggle={(item) => void toggleFavorite(item)} />
+          : loadingFeed ? <ListingSkeletons count={3} />
+            : listPath && listIssue === listPath ? null : <Empty icon={page === "favorites" ? "favorite" : "search"} title={
+              page === "favorites" && !filtersActive ? "В избранном пока пусто"
+                : !viewingRun && page !== "favorites" ? "Запустите первый поиск"
+                  : viewingActiveRun && page === "listings" ? "Готовим результаты"
+                    : filtersActive ? "Совпадений нет" : "Здесь пока нет объявлений"
+            }>
+              <p>{page === "favorites" && !filtersActive ? "Сохранённые объявления появятся здесь."
+                : !viewingRun && page !== "favorites" ? "Нажмите «Найти», чтобы собрать объявления по вашему профилю."
+                  : viewingActiveRun && page === "listings" ? "Карточки появятся по мере обработки."
+                    : filtersActive ? "Измените фильтры или запрос в результатах."
+                      : onHome ? "Попробуйте изменить профиль или посмотреть все собранные карточки." : "В этом запуске нет карточек с выбранной оценкой."}</p>
+              {filtersActive ? <button type="button" className="btn btn-outline" onClick={() => {
+                setSearch(""); setQuery(""); setFilter("all"); applyFilters({ min: "", max: "", sort: "score" })
+              }}>Сбросить фильтры</button>
+                : page === "favorites" ? <button type="button" className="btn btn-outline" onClick={() => openPage("listings")}>К находкам</button>
+                  : onHome && viewingRun && filter === "interesting" && !viewingActiveRun && <button type="button" className="btn btn-outline" onClick={() => setFilter("all")}>Показать все объявления</button>}
+            </Empty>}
+        {currentResults?.hasMore && <div className="loadmore"><button type="button" className="btn btn-outline" disabled={listLoading || loadingMore} onClick={() => void loadMore()}>{loadingMore ? "Загружаем…" : "Показать ещё"}</button></div>}
+      </>}
     </main>
-    {boot && settingsOpen && <Settings key={`${boot.setup_completed}-${settingsOpen}`} open={settingsOpen} required={settingsRequired} config={boot.config} hasKey={boot.has_key} isAdmin={!!tgUser?.is_admin} categories={categories} onSuggestCategory={suggestCategory} onListUsers={listAccessUsers} onSetAccess={setUserAccess} onClose={() => setSettingsOpen(false)} onSave={saveSettings} />}
-    <ListingDetail item={selected} close={() => setSelected(null)} toggle={(item) => void toggleFavorite(item)} saving={!!selected && savingFavorites.has(selected.id)} />
+    {settings}
+    {filtersOpen && <ResultFilters initial={{ min: priceMin, max: priceMax, sort }} apply={applyFilters} close={() => setFiltersOpen(false)} returnFocus={returnFocus} />}
+    <ListingDetail item={selected} close={() => setSelected(null)} toggle={(item) => void toggleFavorite(item)} saving={!!selected && savingFavorites.has(selected.id)} returnFocus={returnFocus} />
     <nav className="bottom-nav" aria-label="Основная навигация">
-      <button type="button" className={page === "listings" ? "nav-active" : ""} onClick={() => { setPage("listings"); setSelectedRun(null); setFilter("interesting") }}><LayoutDashboard size={21} /><span>Находки</span></button>
-      <button type="button" className={page === "favorites" ? "nav-active" : ""} onClick={() => { setPage("favorites"); setSelectedRun(null); setFilter("all") }}><Bookmark size={21} /><span>Избранное</span></button>
-      <button type="button" className={page === "history" ? "nav-active" : ""} onClick={() => setPage("history")}><Clock3 size={21} /><span>История</span></button>
+      <div className="nav-inner">{navItems.map(({ id, name, Icon }) => <button key={id} type="button" aria-current={page === id ? "page" : undefined} onClick={() => openPage(id)}>
+        <span className="nav-icon"><Icon size={21} /></span><span>{name}</span>
+      </button>)}</div>
     </nav>
   </div>
+}
+
+function Retry({ text, retry }: { text: string; retry: () => void }) {
+  return <div className="notice notice-error" role="alert"><span>{text}</span><button type="button" className="btn btn-outline" onClick={retry}>Повторить</button></div>
+}
+
+function Welcome({ title, kind, role, children }: { title: string; kind: "start" | "access" | "error"; role?: string; children?: React.ReactNode }) {
+  const Icon = kind === "error" ? CircleAlert : kind === "access" ? Settings2 : Radar
+  return <main className="welcome"><div className="welcome-card" role={role}>
+    <div className="brand-mark welcome-mark"><Icon size={32} /></div><h1>{title}</h1>{children}
+  </div></main>
+}
+
+function Empty({ title, icon, children }: { title: string; icon: "favorite" | "history" | "search"; children?: React.ReactNode }) {
+  const Icon = icon === "favorite" ? Bookmark : icon === "history" ? Clock3 : Search
+  return <section className="empty"><span className="empty-icon"><Icon size={24} /></span><h2>{title}</h2>{children}</section>
 }
 
 export default App
