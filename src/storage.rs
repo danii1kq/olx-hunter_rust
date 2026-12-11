@@ -980,10 +980,15 @@ pub fn set_favorite(
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if let Some(owner) = owner_user_id {
+        // Only listings from the owner's own runs can be favorited;
+        // otherwise sequential ids become an existence oracle.
         let exists: bool = transaction
             .query_row(
-                "SELECT 1 FROM listings WHERE id=?",
-                [listing_id],
+                "SELECT 1 FROM listings l
+                 JOIN run_items i ON i.listing_id=l.id
+                 JOIN runs r ON r.id=i.run_id
+                 WHERE l.id=? AND r.owner_user_id=? LIMIT 1",
+                params![listing_id, owner],
                 |_| Ok(()),
             )
             .optional()?

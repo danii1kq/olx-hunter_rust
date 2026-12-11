@@ -55,11 +55,23 @@ impl TelegramSettings {
             .ok()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
+        // Never derive the session secret from the bot token: a leaked
+        // token must not double as a session forgery key. Without an
+        // explicit secret each process gets an ephemeral random one
+        // (sessions simply restart with the app; initData re-auth is
+        // transparent to users).
         let session_secret = std::env::var("TELEGRAM_SESSION_SECRET")
             .ok()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| bot_token.clone());
+            .unwrap_or_else(|| {
+                eprintln!("TELEGRAM_SESSION_SECRET не задан: используется эфемерный секрет сессии");
+                format!(
+                    "{}{}",
+                    uuid::Uuid::new_v4().simple(),
+                    uuid::Uuid::new_v4().simple()
+                )
+            });
         let public_base_url = std::env::var("PUBLIC_BASE_URL")
             .ok()
             .map(|value| value.trim().trim_end_matches('/').to_string())

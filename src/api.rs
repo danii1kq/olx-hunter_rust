@@ -407,17 +407,22 @@ async fn telegram_security(
 ) -> Response {
     let path = request.uri().path().to_string();
     if path == "/telegram/webhook" {
-        if let Some(settings) = &state.telegram
-            && let Some(secret) = &settings.webhook_secret
-        {
-            let presented = request
-                .headers()
-                .get("x-telegram-bot-api-secret-token")
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default();
-            if !constant_time_eq(presented, secret) {
-                return StatusCode::FORBIDDEN.into_response();
-            }
+        // Fail closed: without a webhook secret anyone could forge
+        // Telegram updates (registering users, fake favorites callbacks).
+        let Some(secret) = state
+            .telegram
+            .as_ref()
+            .and_then(|settings| settings.webhook_secret.as_ref())
+        else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let presented = request
+            .headers()
+            .get("x-telegram-bot-api-secret-token")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        if !constant_time_eq(presented, secret) {
+            return StatusCode::FORBIDDEN.into_response();
         }
         let mut response = next.run(request).await;
         apply_security_headers(response.headers_mut());
