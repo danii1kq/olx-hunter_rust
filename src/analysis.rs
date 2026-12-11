@@ -26,7 +26,8 @@ pros (массив строк), risks (массив строк), verdict (inspec
 skip - при оценке не выше 6. Если к сообщению приложены фото объявления, определи по ним предмет, \
 модель и видимые дефекты и сверь фото с заголовком и описанием. Не придумывай характеристики, \
 которых не видно на фото. Если фото противоречит описанию или модель по фото не читается, \
-укажи это в summary и risks.";
+укажи это в summary и risks. Пиши кратко и по делу: summary - не длиннее 180 символов, \
+pros и risks - не более 3 пунктов, каждый не длиннее 90 символов, без повторов и воды.";
 
 /// Model verdict; the string values match the original JSON contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,7 +414,9 @@ const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 /// Upper bound for the model's JSON answer.
 const MAX_MODEL_OUTPUT_BYTES: usize = 8 * 1024;
 
-/// Photo URLs attached to a payload, capped at three.
+/// Photo URLs attached to a payload. At most two, resized to 800x600:
+/// the first photo carries almost all identification value, and large
+/// images dominate per-call latency and prefill cost.
 fn payload_photos(payload: &Value) -> Vec<String> {
     payload
         .get("listing")
@@ -424,8 +427,8 @@ fn payload_photos(payload: &Value) -> Vec<String> {
                 .iter()
                 .filter_map(Value::as_str)
                 .filter(|url| url.starts_with("https://"))
-                .take(3)
-                .map(str::to_string)
+                .take(2)
+                .map(|url| url.replace(";s=1000x750", ";s=800x600"))
                 .collect()
         })
         .unwrap_or_default()
@@ -475,7 +478,7 @@ fn request_body(payload: &Value, model: &str, with_images: bool) -> Result<Value
             {"role": "user", "content": user_content},
         ],
         "reasoning_effort": effort,
-        "max_tokens": 1200,
+        "max_tokens": 800,
     }))
 }
 
@@ -844,7 +847,7 @@ mod tests {
             parts[1]["image_url"]["url"]
                 .as_str()
                 .unwrap()
-                .starts_with("https://")
+                .ends_with(";s=800x600")
         );
         // Text-only retry drops the parts again.
         let text_only = request_body(&payload, "test", false).unwrap();

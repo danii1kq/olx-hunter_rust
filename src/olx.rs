@@ -20,8 +20,8 @@ use crate::config::Config;
 use crate::listing::{Listing, filter_reason, matches_query, olx_id};
 
 const API_ROOT: &str = "https://www.olx.kz/api/v1/offers/";
-const PAGE_SIZE: usize = 40;
-const PREFETCH: usize = 4;
+const PAGE_SIZE: usize = 50;
+const PREFETCH: usize = 8;
 /// OLX answers HTTP 400 for offsets above this value.
 const MAX_OFFSET: usize = 1000;
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
@@ -335,6 +335,7 @@ async fn collect_with(
     let mut pages = 0usize;
     let mut navigations = 0usize;
     let mut selected = 0usize;
+    let mut empty_batches = 0usize;
     let max_pages = config.max_pages as usize;
     let max_navigations = config.max_navigations as usize;
     // A generic query naming the selected category itself ("телефон" in
@@ -362,6 +363,7 @@ async fn collect_with(
             result.limited = true;
             break;
         }
+        let batch_start_selected = selected;
         let requests = requested
             .iter()
             .map(|request_offset| fetcher.fetch(search_query, config.category_id, *request_offset));
@@ -435,6 +437,18 @@ async fn collect_with(
         offset += count * PAGE_SIZE;
         if end_of_feed || !batch_has_offers {
             break;
+        }
+        // The feed is newest-first: two full batches without a single new
+        // candidate (watch mode with everything already known, or filters
+        // rejecting everything fresh) mean deeper pages will not help.
+        if selected == batch_start_selected {
+            empty_batches += 1;
+            if empty_batches >= 2 {
+                result.limited = true;
+                break;
+            }
+        } else {
+            empty_batches = 0;
         }
         if pages >= max_pages {
             result.limited = true;
@@ -709,12 +723,12 @@ mod tests {
     #[tokio::test]
     async fn walks_full_pages_until_a_partial_one() {
         let (count, result) = run_canned(
-            vec![page(0..40), page(40..80), page(80..85)],
+            vec![page(0..50), page(50..100), page(100..105)],
             10,
             HashSet::new(),
         )
         .await;
-        assert_eq!(count, 85);
+        assert_eq!(count, 105);
         assert!(result.error.is_none());
         assert!(!result.limited);
     }
@@ -722,12 +736,12 @@ mod tests {
     #[tokio::test]
     async fn empty_page_does_not_hide_later_pages() {
         let (count, result) = run_canned(
-            vec![page(0..40), Vec::new(), page(40..80)],
+            vec![page(0..50), Vec::new(), page(50..100)],
             10,
             HashSet::new(),
         )
         .await;
-        assert_eq!(count, 80);
+        assert_eq!(count, 100);
         assert!(result.error.is_none());
     }
 
@@ -740,16 +754,16 @@ mod tests {
 
     #[tokio::test]
     async fn page_limit_marks_the_result_limited() {
-        let (count, result) = run_canned(vec![page(0..40), page(40..80)], 1, HashSet::new()).await;
-        assert_eq!(count, 40);
+        let (count, result) = run_canned(vec![page(0..50), page(50..100)], 1, HashSet::new()).await;
+        assert_eq!(count, 50);
         assert!(result.limited);
     }
 
     #[tokio::test]
     async fn known_ids_are_not_emitted() {
         let known = HashSet::from(["1".to_string()]);
-        let (count, _) = run_canned(vec![page(0..40)], 10, known).await;
-        assert_eq!(count, 39);
+        let (count, _) = run_canned(vec![page(0..50)], 10, known).await;
+        assert_eq!(count, 49);
     }
 
     #[test]
@@ -782,5 +796,43 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn two_newless_batches_stop_the_walk() {
+        let pages: Vec<Vec<Value>> = (0..30)
+            .map(|page_index| {
+                (0..50)
+                    .map(|index| {
+                        let mut offer = api_offer(page_index * 50 + index);
+                        offer["title"] = Value::String("MacBook Air".into());
+                        offer
+                    })
+                    .collect()
+            })
+            .collect();
+        let fetcher = CannedFetcher {
+            pages: std::sync::Mutex::new(pages),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let config = Config::from_toml(
+            "query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\nmax_age_hours = 168\nrequest_delay_seconds = 0\nmax_pages = 30\n",
+        )
+        .unwrap();
+        let result = collect_with(
+            &fetcher,
+            config,
+            CollectOptions {
+                limit: None,
+                known: HashSet::new(),
+                stop: CancellationToken::new(),
+            },
+            sender,
+        )
+        .await;
+        // Two prefetch batches of eight pages, not all twelve.
+        assert!(result.limited);
+        assert!(fetcher.calls.load(std::sync::atomic::Ordering::SeqCst) <= 16);
     }
 }

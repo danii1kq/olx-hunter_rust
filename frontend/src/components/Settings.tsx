@@ -140,9 +140,9 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, cate
     if (!Number.isFinite(parsedScore) || parsedScore < 1 || parsedScore > 10) return setError("Порог оценки должен быть от 1 до 10.")
     if (parsedReference !== null && (!Number.isFinite(parsedReference) || parsedReference <= 0)) return setError("Ориентир цены должен быть больше нуля или пустым.")
     if (!Number.isFinite(parsedDelay) || parsedDelay < 0 || parsedDelay > 10) return setError("Пауза между запросами должна быть от 0 до 10 секунд.")
-    if (!Number.isFinite(parsedPages) || parsedPages < 1 || parsedPages > 100) return setError("Страниц выдачи должно быть от 1 до 100 (40 карточек на страницу).")
+    if (!Number.isFinite(parsedPages) || parsedPages < 1 || parsedPages > 100) return setError("Страниц выдачи должно быть от 1 до 100 (50 карточек на страницу).")
     if (!Number.isFinite(parsedNav) || parsedNav < 1 || parsedNav > 500) return setError("Предел переходов должен быть от 1 до 500.")
-    if (!Number.isFinite(parsedWorkers) || parsedWorkers < 1 || parsedWorkers > 8) return setError("Параллельных запросов к модели должно быть от 1 до 8.")
+    if (!Number.isFinite(parsedWorkers) || parsedWorkers < 1 || parsedWorkers > 16) return setError("Параллельных запросов к модели должно быть от 1 до 16.")
     if (!hasKey && !key.trim()) return setError("Укажите ключ модели.")
     const suggestedId = suggestion && dismissedFor !== query.trim() ? suggestion.category_id : null
     const next: Config = {
@@ -283,7 +283,7 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, cate
             <label className="field"><span>Предел переходов</span><input className="input" inputMode="numeric" value={maxNav} onChange={(e) => setMaxNav(cleanInt(e.target.value))} /></label>
             <label className="field"><span>Запросов к модели параллельно</span><input className="input" inputMode="numeric" value={workers} onChange={(e) => setWorkers(cleanInt(e.target.value))} /></label>
           </div>
-          <p className="form-hint">Одна страница выдачи - 40 объявлений. Больше страниц = дольше поиск и больше нагрузка на OLX.</p>
+          <p className="form-hint">Одна страница выдачи - 50 объявлений. Больше страниц = дольше поиск и больше нагрузка на OLX.</p>
 
           <div className="form-section">Модель</div>
           <div className="field-grid">

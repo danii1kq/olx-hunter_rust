@@ -53,5 +53,5 @@ export const defaultConfig: Config = {
   query: "", city: "", min_price_kzt: null, max_price_kzt: 200000, max_age_hours: 72, min_score: 8,
   desired: [], red_flags: [], reference_price_kzt: null, category_id: null,
   request_delay_seconds: 0.2, max_pages: 50, max_navigations: 500, watch_interval_seconds: 120,
-  ai: { model: "muse-ember-1.1-free", fallback_model: "hy4-flash", max_per_run: 20, max_per_day: 50, workers: 6 },
+  ai: { model: "muse-ember-1.1-free", fallback_model: "hy4-flash", max_per_run: 20, max_per_day: 50, workers: 8 },
 }

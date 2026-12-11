@@ -53,8 +53,8 @@ impl AiConfig {
         if self.max_per_day > 1000 {
             return Err("ai.max_per_day должен быть от 0 до 1000 (0 - без лимита)".into());
         }
-        if !(1..=8).contains(&self.workers) {
-            return Err("ai.workers должен быть от 1 до 8".into());
+        if !(1..=16).contains(&self.workers) {
+            return Err("ai.workers должен быть от 1 до 16".into());
         }
         Ok(())
     }
@@ -73,7 +73,7 @@ fn default_max_per_day() -> u32 {
     50
 }
 fn default_workers() -> u32 {
-    6
+    8
 }
 
 /// One search profile: what to look for and how much crawling is allowed.
@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(config.max_pages, 50);
         assert_eq!(config.ai.model, "muse-ember-1.1-free");
         assert_eq!(config.ai.fallback_model.as_deref(), Some("hy4-flash"));
-        assert_eq!(config.ai.workers, 6);
+        assert_eq!(config.ai.workers, 8);
     }
 
     #[test]
