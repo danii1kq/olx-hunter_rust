@@ -192,7 +192,7 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, cate
           <div className="form-section">Что искать</div>
           <div className="field-grid">
             <label className="field field-wide"><span>Запрос</span><input className="input" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Например, ThinkPad T14" maxLength={120} required /></label>
-            <label className="field"><span>Город</span><input className="input" value={city} onChange={(e) => setCity(e.target.value)} placeholder="Алматы" required /></label>
+            <label className="field field-wide"><span>Город</span><input className="input" value={city} onChange={(e) => setCity(e.target.value)} placeholder="Алматы" required /></label>
             <label className="field"><span>Цена от, ₸ <small>необязательно</small></span><input className="input" inputMode="numeric" value={minPrice} onChange={(e) => setMinPrice(cleanInt(e.target.value))} placeholder="Без нижней границы" /></label>
             <label className="field"><span>Цена до, ₸ <small>необязательно</small></span><input className="input" inputMode="numeric" value={maxPrice} onChange={(e) => setMaxPrice(cleanInt(e.target.value))} placeholder="Без верхней границы" /></label>
           </div>
@@ -274,6 +274,8 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, cate
             <label className="field field-wide"><span>Красные флаги</span><small>Каждый с новой строки</small><textarea className="input" rows={3} value={flags} onChange={(e) => setFlags(e.target.value)} placeholder={"После ремонта\nДефекты экрана"} /></label>
           </div>
 
+          <details className="advanced-settings">
+            <summary>Расширенные настройки<small>скорость, объём и модель</small></summary>
           <div className="form-section">Скорость и объём</div>
           <div className="field-grid">
             <label className="field"><span>Пауза между запросами, с</span><input className="input" inputMode="decimal" value={delay} onChange={(e) => setDelay(e.target.value.replace(",", "."))} /></label>
@@ -290,11 +292,12 @@ export function Settings({ open, required, config, hasKey, isAdmin = false, cate
             <label className="field field-wide"><span>Ключ API {hasKey && <span className="key-status"><Check size={14} /> ключ уже сохранён</span>}</span><input className="input" type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)} placeholder={hasKey ? "Оставьте пустым, чтобы сохранить текущий" : "Вставьте ключ"} /></label>
           </div>
           <p className="form-hint" style={{ display: "flex", gap: 6, alignItems: "center" }}><LockKeyhole size={14} />Ключ хранится только на сервере и не отображается после сохранения.</p>
+          </details>
 
           {required && <p className="form-hint">После сохранения нажмите «Найти объявления» - или включите «Следить», и бот будет присылать новые интересные объявления с фото.</p>}
           {error && <p className="form-error" role="alert">{error}</p>}
           {isAdmin && onListUsers && onSetAccess && <AccessAdmin onListUsers={onListUsers} onSetAccess={onSetAccess} />}
-          <div style={{ position: "sticky", bottom: 0, background: "var(--bg)", padding: "16px 0 8px", display: "flex", gap: 10 }}>
+          <div style={{ position: "sticky", bottom: 0, background: "var(--bg)", borderTop: "1px solid var(--border)", padding: "12px 0 calc(12px + env(safe-area-inset-bottom))", display: "flex", gap: 10 }}>
             {!required && <Button variant="outline" type="button" onClick={onClose} style={{ minHeight: 52 }}>Отмена</Button>}
             <button type="submit" className="btn btn-primary" disabled={saving}>{saving ? "Сохраняем…" : "Сохранить настройки"} <ArrowRight size={18} /></button>
           </div>

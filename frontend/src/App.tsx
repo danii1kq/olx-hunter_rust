@@ -406,9 +406,9 @@ function App() {
             {headerActions}
           </div>
           {profile && page === "listings" && <div className="profile-line">
-            <span className="profile-chip">{profile.query}</span>
-            {profile.city && <span className="profile-chip">{profile.city}</span>}
-            {profile.min_price_kzt && profile.max_price_kzt ? <span className="profile-chip">{fmtPrice(profile.min_price_kzt)}–{fmtPrice(profile.max_price_kzt)} ₸</span> : profile.min_price_kzt ? <span className="profile-chip">от {fmtPrice(profile.min_price_kzt)} ₸</span> : profile.max_price_kzt ? <span className="profile-chip">до {fmtPrice(profile.max_price_kzt)} ₸</span> : null}
+            <span className="profile-query">{profile.query}</span>
+            {profile.city && <span>{profile.city}</span>}
+            {profile.min_price_kzt && profile.max_price_kzt ? <span>{fmtPrice(profile.min_price_kzt)}–{fmtPrice(profile.max_price_kzt)} ₸</span> : profile.min_price_kzt ? <span>от {fmtPrice(profile.min_price_kzt)} ₸</span> : profile.max_price_kzt ? <span>до {fmtPrice(profile.max_price_kzt)} ₸</span> : null}
             {boot?.config?.category_id && categoryById.get(boot.config.category_id) ? <span className="profile-chip">{categoryById.get(boot.config.category_id)?.name}</span> : null}
           </div>}
         </div>
@@ -422,13 +422,13 @@ function App() {
           </button>
         </div>
 
-        {viewingRun && <div className="stat-row">
-          <div className="stat"><b>{viewingRun.saved}</b><span>Сохранено</span></div>
-          <div className="stat"><b>{viewingRun.analyzed}</b><span>Оценено</span></div>
-          <div className="stat"><b>{viewingRun.included}</b><span>Стоит проверить</span></div>
+        {viewingRun && <div className="stat-strip" role="status">
+          <span><b>{viewingRun.saved}</b> сохранено</span>
+          <span><b>{viewingRun.analyzed}</b> оценено</span>
+          <span><b>{viewingRun.included}</b> подходит</span>
         </div>}
 
-        {(viewingActiveRun || viewingRun) && <div className="status-card" role="status" aria-live="polite">
+        {(viewingActiveRun || (viewingRun && (viewingRun.status !== "completed" || viewingRun.pending > 0))) && <div className="status-card" role="status" aria-live="polite">
           {running && viewingActiveRun ? <LoaderCircle size={18} className="spin" /> : viewingRun?.status === "completed" ? <CheckCircle2 size={18} /> : <CircleAlert size={18} />}
           <span>{phaseLabel(viewingActiveRun ? job.phase : viewingRun?.status ?? "idle")}</span>
           {viewingRun && viewingRun.pending > 0 && <span>· в очереди {viewingRun.pending}</span>}
@@ -446,9 +446,11 @@ function App() {
         </>}
 
         <div className="filters">
-          <label className="search-box"><Search size={17} /><span className="sr-only">Поиск по результатам</span><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Найти в результатах" /></label>
-          <label className="field-box"><span className="sr-only">Цена от</span><input inputMode="numeric" value={priceMin} onChange={(e) => setPriceMin(e.target.value.replace(/\D/g, "").replace(/^0+(?=\d)/, ""))} placeholder="Цена от, ₸" /></label>
-          <label className="field-box"><span className="sr-only">Цена до</span><input inputMode="numeric" value={priceMax} onChange={(e) => setPriceMax(e.target.value.replace(/\D/g, "").replace(/^0+(?=\d)/, ""))} placeholder="До, ₸" /></label>
+          <label className="search-box"><Search size={18} /><span className="sr-only">Поиск по результатам</span><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Найти в результатах" /></label>
+          <div className="price-row">
+            <label className="field-box"><span className="sr-only">Цена от</span><input inputMode="numeric" value={priceMin} onChange={(e) => setPriceMin(e.target.value.replace(/\D/g, "").replace(/^0+(?=\d)/, ""))} placeholder="Цена от, ₸" /></label>
+            <label className="field-box"><span className="sr-only">Цена до</span><input inputMode="numeric" value={priceMax} onChange={(e) => setPriceMax(e.target.value.replace(/\D/g, "").replace(/^0+(?=\d)/, ""))} placeholder="До, ₸" /></label>
+          </div>
         </div>
 
         <div className="chips" aria-label="Фильтр объявлений">
