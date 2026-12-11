@@ -14,6 +14,7 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::analysis::{Analyser, HttpAnalyser};
@@ -25,7 +26,7 @@ use crate::service::{
 use crate::storage::{self, RunSummary, StorageError};
 use crate::telegram::{self, TelegramSettings};
 
-const ACTIVE_PHASES: [&str; 4] = ["starting", "searching", "analyzing", "watching"];
+const ACTIVE_PHASES: [&str; 5] = ["queued", "starting", "searching", "analyzing", "watching"];
 
 /// How the server is exposed: trusted loopback UI or public Telegram Mini App.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,8 +89,10 @@ pub struct Job {
     pub error: Option<String>,
     pub watch: bool,
     pub metrics: Option<Value>,
-    pub owner_user_id: Option<i64>,
+    stop: Option<CancellationToken>,
 }
+
+type JobHandle = Arc<Mutex<Job>>;
 
 impl Job {
     fn idle() -> Self {
@@ -126,8 +129,8 @@ pub struct AppState {
     pub config_path: PathBuf,
     pub env_path: PathBuf,
     pub dist: PathBuf,
-    pub job: Arc<Mutex<Job>>,
-    pub watch_stop: Arc<Mutex<HashMap<i64, CancellationToken>>>,
+    jobs: Arc<Mutex<HashMap<Option<i64>, JobHandle>>>,
+    scan_slot: Arc<Semaphore>,
     pub collector: Arc<dyn Collector>,
     pub analyser: Arc<dyn Analyser>,
     pub mode: RuntimeMode,
@@ -271,8 +274,8 @@ pub fn create_app(options: AppOptions) -> Router {
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         )),
-        job: Arc::new(Mutex::new(Job::idle())),
-        watch_stop: Arc::new(Mutex::new(HashMap::new())),
+        jobs: Arc::new(Mutex::new(HashMap::new())),
+        scan_slot: Arc::new(Semaphore::new(1)),
         collector,
         analyser,
         mode,
@@ -761,6 +764,9 @@ async fn set_access(
             "Пользователь не найден",
         ));
     }
+    if !access && let Some(stop) = current_watch(state, Some(user_id)) {
+        stop.cancel();
+    }
     Ok(Json(json!({"user_id": user_id, "access": access})))
 }
 
@@ -876,14 +882,16 @@ async fn update_settings(
     ))
 }
 
-fn progress_updater(job: Arc<Mutex<Job>>) -> ProgressFn {
+fn progress_updater(job: JobHandle) -> ProgressFn {
     Arc::new(move |progress: Progress| {
         let mut job = job.lock().expect("job mutex is not poisoned");
         if let Some(phase) = progress.phase {
-            if matches!(phase.as_str(), "completed" | "partial" | "failed") {
-                job.watch = false;
+            if ACTIVE_PHASES.contains(&phase.as_str()) {
+                job.phase = phase;
             }
-            job.phase = phase;
+            if job.phase == "searching" {
+                job.error = None;
+            }
         }
         if let Some(run_id) = progress.run_id {
             job.run_id = Some(run_id);
@@ -903,28 +911,50 @@ fn progress_updater(job: Arc<Mutex<Job>>) -> ProgressFn {
 fn begin_job(
     state: &AppState,
     run_id: Option<i64>,
-    watch: bool,
-    owner_user_id: Option<i64>,
-) -> Result<(), ApiError> {
-    let mut job = state.job.lock().expect("job mutex is not poisoned");
-    if job.active() {
+    stop: Option<CancellationToken>,
+    owner: Option<i64>,
+) -> Result<JobHandle, ApiError> {
+    let mut jobs = state.jobs.lock().expect("jobs mutex is not poisoned");
+    if jobs
+        .get(&owner)
+        .is_some_and(|job| job.lock().expect("job mutex is not poisoned").active())
+    {
         return Err(ApiError::conflict("Поиск уже выполняется"));
     }
-    *job = Job {
-        phase: "starting".into(),
+    let job = Arc::new(Mutex::new(Job {
+        phase: "queued".into(),
         run_id,
-        watch,
-        owner_user_id,
+        watch: stop.is_some(),
+        stop,
         ..Default::default()
-    };
-    Ok(())
+    }));
+    jobs.insert(owner, job.clone());
+    Ok(job)
 }
 
-fn fail_job(job: &Arc<Mutex<Job>>, message: &str) {
+fn owner_job(state: &AppState, owner: Option<i64>) -> Option<JobHandle> {
+    state
+        .jobs
+        .lock()
+        .expect("jobs mutex is not poisoned")
+        .get(&owner)
+        .cloned()
+}
+
+fn current_watch(state: &AppState, owner: Option<i64>) -> Option<CancellationToken> {
+    owner_job(state, owner)?
+        .lock()
+        .expect("job mutex is not poisoned")
+        .stop
+        .clone()
+}
+
+fn fail_job(job: &JobHandle, message: &str) {
     let mut job = job.lock().expect("job mutex is not poisoned");
     job.phase = "failed".into();
     job.error = Some(message.to_string());
     job.watch = false;
+    job.stop = None;
 }
 
 async fn start_scan(
@@ -940,17 +970,21 @@ async fn start_scan(
         return Err(ApiError::bad_request("Сначала завершите настройку"));
     }
     let config = load_request_config(&state, owner).await?;
-    begin_job(&state, None, false, owner)?;
+    let job = begin_job(&state, None, None, owner)?;
     let mut request = ScanRequest::new(config, state.db_path.clone());
     request.owner_user_id = owner;
     request.use_ai = true;
     request.limit = options.limit;
     request.retry_failed = options.retry_failed;
-    let job = state.job.clone();
+    let scan_slot = state.scan_slot.clone();
     let progress = progress_updater(job.clone());
     let collector = state.collector.clone();
     let analyser = state.analyser.clone();
     tokio::spawn(async move {
+        let Ok(_permit) = scan_slot.acquire().await else {
+            fail_job(&job, "Очередь поиска закрыта");
+            return;
+        };
         match service::run_scan(request, collector, analyser, Some(progress)).await {
             Ok(outcome) => {
                 let mut job = job.lock().expect("job mutex is not poisoned");
@@ -984,20 +1018,17 @@ async fn start_watch(
         return Err(ApiError::bad_request("Сначала завершите настройку"));
     }
     let config = load_request_config(&state, owner).await?;
-    begin_job(&state, None, true, owner)?;
     let stop = CancellationToken::new();
-    let watch_key = owner.unwrap_or(0);
-    state
-        .watch_stop
-        .lock()
-        .expect("watch mutex is not poisoned")
-        .insert(watch_key, stop.clone());
-    let job = state.job.clone();
+    let job = begin_job(&state, None, Some(stop.clone()), owner)?;
     let progress = progress_updater(job.clone());
     let collector = state.collector.clone();
     let analyser = state.analyser.clone();
     let db_path = state.db_path.clone();
-    let watch_stop = state.watch_stop.clone();
+    let watch_options = service::WatchOptions {
+        interval_seconds: options.interval_seconds,
+        scan_slot: Some(state.scan_slot.clone()),
+        admin: context.as_ref().is_some_and(|ctx| ctx.is_admin),
+    };
     tokio::spawn(async move {
         let result = service::run_watch(
             config,
@@ -1005,20 +1036,18 @@ async fn start_watch(
             collector,
             analyser,
             Some(progress),
-            stop.clone(),
-            options.interval_seconds,
+            stop,
+            watch_options,
             owner,
         )
         .await;
-        let mut current = watch_stop.lock().expect("watch mutex is not poisoned");
-        if current.get(&watch_key).is_some_and(|token| token == &stop) {
-            current.remove(&watch_key);
-        }
         match result {
             Ok(()) => {
                 let mut job = job.lock().expect("job mutex is not poisoned");
                 job.phase = "completed".into();
                 job.watch = false;
+                job.stop = None;
+                job.error = None;
             }
             Err(error) => fail_job(&job, &error.to_string()),
         }
@@ -1031,12 +1060,7 @@ async fn stop_watch(
     context: Option<axum::Extension<TelegramContext>>,
 ) -> Result<Json<Value>, ApiError> {
     let owner = request_owner(&state, &context);
-    let token = state
-        .watch_stop
-        .lock()
-        .expect("watch mutex is not poisoned")
-        .get(&owner.unwrap_or(0))
-        .cloned();
+    let token = current_watch(&state, owner);
     let Some(token) = token else {
         return Err(ApiError::conflict("Фоновый поиск не запущен"));
     };
@@ -1049,10 +1073,9 @@ async fn scan_status(
     context: Option<axum::Extension<TelegramContext>>,
 ) -> Json<Value> {
     let owner = request_owner(&state, &context);
-    let mut job = state.job.lock().expect("job mutex is not poisoned").clone();
-    if owner.is_some() && job.owner_user_id != owner {
-        return Json(Job::idle().to_json());
-    }
+    let mut job = owner_job(&state, owner)
+        .map(|job| job.lock().expect("job mutex is not poisoned").clone())
+        .unwrap_or_else(Job::idle);
     if job.phase.is_empty() {
         job.phase = "idle".into();
     }
@@ -1198,12 +1221,16 @@ async fn resume_analysis(
     {
         return Err(ApiError::conflict("Сервис модели ещё ограничивает запросы"));
     }
-    begin_job(&state, Some(run_id), false, owner)?;
-    let job = state.job.clone();
+    let job = begin_job(&state, Some(run_id), None, owner)?;
     let progress = progress_updater(job.clone());
     let analyser = state.analyser.clone();
     let db_path = state.db_path.clone();
+    let scan_slot = state.scan_slot.clone();
     tokio::spawn(async move {
+        let Ok(_permit) = scan_slot.acquire().await else {
+            fail_job(&job, "Очередь поиска закрыта");
+            return;
+        };
         match service::resume_analysis(
             db_path,
             run_id,

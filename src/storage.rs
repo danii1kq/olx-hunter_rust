@@ -264,27 +264,31 @@ pub fn timestamp() -> String {
 
 /// Marks unfinished runs as interrupted after a crash.
 pub fn recover_runs(connection: &mut Connection, keep_id: Option<i64>) -> StorageResult<()> {
+    recover_open_runs(connection, keep_id, true)
+}
+
+pub(crate) fn recover_scans(
+    connection: &mut Connection,
+    keep_id: Option<i64>,
+) -> StorageResult<()> {
+    recover_open_runs(connection, keep_id, false)
+}
+
+fn recover_open_runs(
+    connection: &mut Connection,
+    keep_id: Option<i64>,
+    include_watches: bool,
+) -> StorageResult<()> {
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if let Some(keep) = keep_id {
-        transaction.execute(
-            "UPDATE runs SET status='interrupted',
-                collection_error=CASE WHEN collection_finished=0
-                    THEN coalesce(collection_error, 'Сбор объявлений был прерван.')
-                    ELSE collection_error END
-            WHERE status IN ('running', 'watching') AND id!=?",
-            [keep],
-        )?;
-    } else {
-        transaction.execute(
-            "UPDATE runs SET status='interrupted',
-                collection_error=CASE WHEN collection_finished=0
-                    THEN coalesce(collection_error, 'Сбор объявлений был прерван.')
-                    ELSE collection_error END
-            WHERE status IN ('running', 'watching')",
-            [],
-        )?;
-    }
+    transaction.execute(
+        "UPDATE runs SET status='interrupted',
+            collection_error=CASE WHEN collection_finished=0
+                THEN coalesce(collection_error, 'Сбор объявлений был прерван.')
+                ELSE collection_error END
+        WHERE (status='running' OR (?2 AND status='watching')) AND (?1 IS NULL OR id!=?1)",
+        params![keep_id, include_watches],
+    )?;
     recover_reserved_attempts(&transaction)?;
     transaction.commit()?;
     Ok(())
@@ -415,8 +419,11 @@ pub fn reserve_attempt(
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let daily: i64 = transaction.query_row(
-        "SELECT count(*) FROM attempts WHERE started_at>=? AND started_at<?",
-        params![today, tomorrow],
+        "SELECT count(*) FROM attempts a JOIN runs r ON r.id=a.run_id
+         WHERE a.started_at>=? AND a.started_at<? AND r.owner_user_id IS (
+             SELECT owner_user_id FROM runs WHERE id=?
+         )",
+        params![today, tomorrow, run_id],
         |row| row.get(0),
     )?;
     // A per-day budget of 0 means unlimited: attempts are still recorded.
@@ -578,13 +585,17 @@ pub fn pending_listing_ids(connection: &Connection, run_id: i64) -> StorageResul
 }
 
 /// Distinct OLX ids that already have a saved analysis.
-pub fn known_olx_ids(connection: &Connection) -> StorageResult<std::collections::HashSet<String>> {
+pub fn known_olx_ids(
+    connection: &Connection,
+    owner_user_id: Option<i64>,
+) -> StorageResult<std::collections::HashSet<String>> {
     let mut statement = connection.prepare(
         "SELECT DISTINCT l.olx_id FROM listings l JOIN run_items i ON i.listing_id=l.id
-         WHERE i.result IS NOT NULL AND l.olx_id IS NOT NULL",
+         JOIN runs r ON r.id=i.run_id
+         WHERE r.owner_user_id IS ? AND i.result IS NOT NULL AND l.olx_id IS NOT NULL",
     )?;
     let rows = statement
-        .query_map([], |row| row.get::<_, String>(0))?
+        .query_map([owner_user_id], |row| row.get::<_, String>(0))?
         .collect::<Result<std::collections::HashSet<_>, _>>()?;
     Ok(rows)
 }

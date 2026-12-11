@@ -217,7 +217,10 @@ async fn main() -> Result<()> {
                 Arc::new(HttpAnalyser::new()),
                 None,
                 stop,
-                interval,
+                service::WatchOptions {
+                    interval_seconds: interval,
+                    ..Default::default()
+                },
                 None,
             )
             .await?;

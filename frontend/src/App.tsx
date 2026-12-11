@@ -9,7 +9,7 @@ type Page = "listings" | "favorites" | "history"
 type Filter = "all" | "interesting" | "clarify"
 const pageSize = 24
 type Results = { path: string; items: Listing[]; offset: number; hasMore: boolean; revision: string }
-const activePhases = new Set(["starting", "searching", "analyzing", "watching"])
+const activePhases = new Set(["queued", "starting", "searching", "analyzing", "watching"])
 const idleJob: Job = { phase: "idle", run_id: null, run: null, processed: 0, error: null, watch: false }
 
 class ApiError extends Error {
@@ -30,7 +30,7 @@ function fmtPrice(value: number): string {
 }
 
 function phaseLabel(phase: string) {
-  return ({ starting: "Запускаем поиск…", searching: "Собираем объявления…", analyzing: "Оценивает модель…", watching: "Следим за новыми объявлениями", completed: "Готово", partial: "Готово частично", failed: "Ошибка", interrupted: "Прервано", running: "Идёт поиск", idle: "Готов к поиску" } as Record<string, string>)[phase] ?? "Готов к поиску"
+  return ({ queued: "В очереди", starting: "Запускаем поиск…", searching: "Собираем объявления…", analyzing: "Оценивает модель…", watching: "Следим за новыми объявлениями", completed: "Готово", partial: "Готово частично", failed: "Ошибка", interrupted: "Прервано", running: "Идёт поиск", idle: "Готов к поиску" } as Record<string, string>)[phase] ?? "Готов к поиску"
 }
 
 function App() {

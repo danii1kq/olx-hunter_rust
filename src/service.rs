@@ -13,7 +13,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::Value;
 use thiserror::Error;
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::analysis::{Analyser, Analysis, AnalysisError, cache_key, llm_api_key, payload_for};
@@ -224,7 +224,7 @@ pub async fn run_scan(
 
     let run_config = config.clone();
     let run_id = db_call(&db_path, move |connection| {
-        storage::recover_runs(connection, run_id)?;
+        storage::recover_scans(connection, run_id)?;
         match run_id {
             None => Ok(storage::start_run(connection, &run_config, owner_user_id)?),
             Some(id) => {
@@ -247,8 +247,8 @@ pub async fn run_scan(
     });
 
     let known: HashSet<String> = if skip_known {
-        db_call(&db_path, |connection| {
-            Ok(storage::known_olx_ids(connection)?)
+        db_call(&db_path, move |connection| {
+            Ok(storage::known_olx_ids(connection, owner_user_id)?)
         })
         .await?
     } else {
@@ -1009,6 +1009,13 @@ async fn finish_run(
     .await
 }
 
+#[derive(Default)]
+pub struct WatchOptions {
+    pub interval_seconds: Option<u64>,
+    pub scan_slot: Option<Arc<Semaphore>>,
+    pub admin: bool,
+}
+
 /// Repeats scans in one run until `stop` is cancelled.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_watch(
@@ -1018,13 +1025,38 @@ pub async fn run_watch(
     analyser: Arc<dyn Analyser>,
     progress: Option<ProgressFn>,
     stop: CancellationToken,
-    interval_seconds: Option<u64>,
+    options: WatchOptions,
     owner_user_id: Option<i64>,
 ) -> Result<(), ServiceError> {
     let progress = progress.unwrap_or_else(no_progress);
-    let interval = interval_seconds.unwrap_or(config.watch_interval_seconds);
+    let interval = options
+        .interval_seconds
+        .unwrap_or(config.watch_interval_seconds);
     let mut run_id: Option<i64> = None;
     while !stop.is_cancelled() {
+        let permit = if let Some(slot) = &options.scan_slot {
+            progress(Progress {
+                phase: Some("queued".into()),
+                run_id,
+                ..Default::default()
+            });
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => break,
+                acquired = slot.acquire() => Some(acquired.map_err(|_| ServiceError::Busy)?),
+            }
+        } else {
+            None
+        };
+        if let Some(owner) = owner_user_id.filter(|_| !options.admin) {
+            let allowed = db_call(&db_path, move |connection| {
+                Ok(storage::telegram_user(connection, owner)?.is_some_and(|user| user.access))
+            })
+            .await?;
+            if !allowed || stop.is_cancelled() {
+                break;
+            }
+        }
         let mut request = ScanRequest::new(config.clone(), db_path.clone());
         request.use_ai = true;
         request.run_id = run_id;
@@ -1032,14 +1064,15 @@ pub async fn run_watch(
         request.skip_known = true;
         request.stop = stop.clone();
         request.owner_user_id = owner_user_id;
-        match run_scan(
+        let outcome = run_scan(
             request,
             collector.clone(),
             analyser.clone(),
             Some(progress.clone()),
         )
-        .await
-        {
+        .await;
+        drop(permit);
+        match outcome {
             Ok(outcome) => run_id = Some(outcome.run_id),
             Err(ServiceError::Busy) => progress(Progress {
                 phase: Some("watching".into()),
@@ -1509,6 +1542,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn watches_share_scan_slot_and_cancel_while_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data/hunter.sqlite3");
+        prepare_database(db_path.clone(), false).await.unwrap();
+        let connection = storage::connect(&db_path).unwrap();
+        for owner in [11, 22] {
+            storage::upsert_telegram_user(&connection, owner, owner, None, None, false).unwrap();
+            storage::set_telegram_access(&connection, owner, true).unwrap();
+        }
+        drop(connection);
+        let collector = Arc::new(MockCollector {
+            calls: AtomicUsize::new(0),
+            seen_known: Mutex::new(Vec::new()),
+        });
+        let slot = Arc::new(Semaphore::new(1));
+        let held = slot.acquire().await.unwrap();
+        let (events, mut updates) = tokio::sync::mpsc::unbounded_channel();
+        let start = |owner, stop: CancellationToken| {
+            let events = events.clone();
+            let progress: ProgressFn = Arc::new(move |progress| {
+                if let Some(phase) = progress.phase {
+                    let _ = events.send((owner, phase));
+                }
+            });
+            tokio::spawn(run_watch(
+                config(),
+                db_path.clone(),
+                collector.clone(),
+                analyser(),
+                Some(progress),
+                stop,
+                WatchOptions {
+                    interval_seconds: Some(60),
+                    scan_slot: Some(slot.clone()),
+                    admin: false,
+                },
+                Some(owner),
+            ))
+        };
+        let first_stop = CancellationToken::new();
+        let second_stop = CancellationToken::new();
+        let first = start(11, first_stop.clone());
+        let second = start(22, second_stop.clone());
+        let mut queued = HashSet::new();
+        for _ in 0..2 {
+            let (owner, phase) =
+                tokio::time::timeout(std::time::Duration::from_secs(3), updates.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(phase, "queued");
+            queued.insert(owner);
+        }
+        assert_eq!(queued, HashSet::from([11, 22]));
+        assert_eq!(collector.calls.load(Ordering::SeqCst), 0);
+        first_stop.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(3), first)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(held);
+        while let Some((owner, phase)) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), updates.recv())
+                .await
+                .unwrap()
+        {
+            if owner == 22 && phase == "watching" {
+                break;
+            }
+        }
+        let first_stop = CancellationToken::new();
+        let first = start(11, first_stop.clone());
+        while let Some((owner, phase)) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), updates.recv())
+                .await
+                .unwrap()
+        {
+            if owner == 11 && phase == "watching" {
+                break;
+            }
+        }
+        let second_runs = summaries(&db_path, None, 10, Some(22)).await.unwrap();
+        assert_eq!(second_runs[0].status, "watching");
+        assert_eq!(
+            collector.seen_known.lock().unwrap().as_slice(),
+            &[HashSet::new(), HashSet::new()]
+        );
+        first_stop.cancel();
+        second_stop.cancel();
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn watch_reuses_one_run_and_skips_known_listings() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("data/hunter.sqlite3");
@@ -1524,7 +1652,10 @@ mod tests {
             analyser(),
             None,
             stop.clone(),
-            Some(1),
+            WatchOptions {
+                interval_seconds: Some(1),
+                ..Default::default()
+            },
             None,
         ));
         for _ in 0..200 {
