@@ -258,10 +258,11 @@ impl BotClient {
 
     async fn call(&self, method: &str, body: Value) -> Result<Value, String> {
         let url = format!("https://api.telegram.org/bot{}/{method}", self.token);
-        let mut response = self
-            .client
-            .post(&url)
-            .json(&body)
+        Self::send(self.client.post(&url).json(&body)).await
+    }
+
+    async fn send(request: reqwest::RequestBuilder) -> Result<Value, String> {
+        let mut response = request
             .send()
             .await
             .map_err(|_| "Telegram API недоступен".to_string())?;
@@ -313,6 +314,24 @@ impl BotClient {
             body["reply_markup"] = markup;
         }
         self.call("sendPhoto", body).await
+    }
+
+    pub async fn send_document(
+        &self,
+        chat_id: i64,
+        name: String,
+        csv: String,
+    ) -> Result<(), String> {
+        let url = format!("https://api.telegram.org/bot{}/sendDocument", self.token);
+        let document = reqwest::multipart::Part::bytes(csv.into_bytes())
+            .file_name(name)
+            .mime_str("text/csv; charset=utf-8")
+            .map_err(|_| "Не удалось подготовить CSV".to_string())?;
+        let form = reqwest::multipart::Form::new()
+            .text("chat_id", chat_id.to_string())
+            .part("document", document);
+        Self::send(self.client.post(&url).multipart(form)).await?;
+        Ok(())
     }
 
     pub async fn answer_callback(&self, callback_id: &str, text: &str) -> Result<Value, String> {

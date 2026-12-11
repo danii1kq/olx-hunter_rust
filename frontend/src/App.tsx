@@ -10,11 +10,15 @@ type Filter = "all" | "interesting" | "clarify"
 const activePhases = new Set(["starting", "searching", "analyzing", "watching"])
 const idleJob: Job = { phase: "idle", run_id: null, run: null, processed: 0, error: null, watch: false }
 
-async function request<T>(path: string, token: string, options: RequestInit = {}): Promise<T> {
+class ApiError extends Error {
+  constructor(message: string, readonly status: number) { super(message) }
+}
+
+async function api<T>(path: string, token: string, options: RequestInit = {}): Promise<T> {
   const response = await fetch(path, { ...options, headers: { ...(options.body ? { "Content-Type": "application/json" } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(options.method && options.method !== "GET" ? { "X-Local-Token": token } : {}), ...options.headers } })
   if (!response.ok) {
     const data = await response.json().catch(() => ({}))
-    throw new Error(typeof data.detail === "string" ? data.detail : "Не удалось выполнить запрос")
+    throw new ApiError(typeof data.detail === "string" ? data.detail : "Не удалось выполнить запрос", response.status)
   }
   return response.json() as Promise<T>
 }
@@ -29,6 +33,16 @@ function phaseLabel(phase: string) {
 
 function App() {
   const [boot, setBoot] = useState<Bootstrap | null>(null)
+  const authRequest = useRef<Promise<TelegramAuth> | null>(null)
+  const [bootAttempt, setBootAttempt] = useState(0)
+  const [bootError, setBootError] = useState(false)
+  const [sessionExpired, setSessionExpired] = useState(false)
+  const [needsTelegram, setNeedsTelegram] = useState(false)
+  const [notice, setNotice] = useState("")
+  const exportRequest = useRef(false)
+  const [exporting, setExporting] = useState<number | null>(null)
+  const favoriteRequests = useRef(new Set<number>())
+  const [savingFavorites, setSavingFavorites] = useState<ReadonlySet<number>>(new Set())
   const [authToken, setAuthToken] = useState<string | null>(null)
   const [tgUser, setTgUser] = useState<{ user_id: number; access: boolean; is_admin: boolean } | null>(null)
   const startScanRef = useRef<(() => Promise<void>) | null>(null)
@@ -58,6 +72,17 @@ function App() {
     return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"
   })
 
+  const request = useCallback(async <T,>(path: string, token: string, options?: RequestInit) => {
+    try {
+      return await api<T>(path, token, options)
+    } catch (error) {
+      if (token && error instanceof ApiError && error.status === 401 && !options?.signal?.aborted) {
+        setSessionExpired(true)
+      }
+      throw error
+    }
+  }, [])
+
   useEffect(() => {
     document.documentElement.dataset.theme = theme
   }, [theme])
@@ -80,31 +105,42 @@ function App() {
     let cancelled = false
     async function load() {
       initTelegram()
+      const initData = telegramInitData()
       try {
         let bearer = ""
-        const initData = telegramInitData()
         if (initData) {
-          const auth = await request<TelegramAuth>("/api/telegram/auth", "", {
+          authRequest.current ??= api<TelegramAuth>("/api/telegram/auth", "", {
             method: "POST",
             body: JSON.stringify({ init_data: initData }),
+          }).catch((error: unknown) => {
+            authRequest.current = null
+            throw error
           })
+          const auth = await authRequest.current
           if (cancelled) return
-          setAuthToken(auth.token)
           setTgUser({ user_id: auth.user_id, access: auth.access, is_admin: auth.is_admin })
+          if (!auth.access) return
           bearer = auth.token
         }
-        const value = await request<Bootstrap>("/api/bootstrap", bearer)
+        const value = await api<Bootstrap>("/api/bootstrap", bearer)
         if (cancelled) return
+        if (bearer) setAuthToken(bearer)
         setBoot(value)
-      } catch {
-        if (!cancelled) setError("Не удалось подключиться к сервису. Проверьте соединение и попробуйте ещё раз.")
+      } catch (error) {
+        if (cancelled) return
+        if (error instanceof ApiError && error.status === 401) {
+          if (initData) setSessionExpired(true)
+          else setNeedsTelegram(true)
+        } else {
+          setBootError(true)
+        }
       }
     }
     void load()
     return () => { cancelled = true }
-  }, [])
+  }, [bootAttempt])
 
-  const token = tgUser && !tgUser.access ? undefined : (authToken ?? boot?.token)
+  const token = sessionExpired || (tgUser && !tgUser.access) ? undefined : (authToken ?? boot?.token)
 
   useEffect(() => {
     if (!token) return
@@ -113,7 +149,7 @@ function App() {
       .then((value) => { if (!cancelled) setCategories(value.categories) })
       .catch(() => { /* picker falls back to auto-suggestion only */ })
     return () => { cancelled = true }
-  }, [token])
+  }, [request, token])
 
   const categoryById = useMemo(
     () => new Map(categories.map((category) => [category.id, category])),
@@ -127,7 +163,7 @@ function App() {
     } catch {
       return null
     }
-  }, [token])
+  }, [request, token])
   const running = activePhases.has(job.phase)
   const watching = !!job.watch
   const latestRun = (job.run?.id ?? 0) >= (runs[0]?.id ?? 0) ? job.run : runs[0]
@@ -245,7 +281,9 @@ function App() {
   }
 
   async function toggleFavorite(item: Listing) {
-    if (!boot) return
+    if (!boot || favoriteRequests.current.has(item.id)) return
+    favoriteRequests.current.add(item.id)
+    setSavingFavorites(new Set(favoriteRequests.current))
     try {
       const saved = await request<{ ids: number[]; favorite: boolean }>(`/api/listings/${item.id}/favorite`, (token ?? ""), {
         method: "PUT", body: JSON.stringify({ favorite: !item.favorite }),
@@ -256,6 +294,27 @@ function App() {
       }))
       setSelected((current) => current && ids.has(current.id) ? { ...current, favorite: saved.favorite } : current)
     } catch { setError("Не удалось обновить избранное.") }
+    finally {
+      favoriteRequests.current.delete(item.id)
+      setSavingFavorites(new Set(favoriteRequests.current))
+    }
+  }
+
+  async function exportRun(runId: number) {
+    if (!token || exportRequest.current) return
+    exportRequest.current = true
+    setExporting(runId)
+    setNotice("")
+    setError("")
+    try {
+      await request(`/api/runs/${runId}/export`, token, { method: "POST" })
+      setNotice("CSV отправлен в чат с ботом.")
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Не удалось отправить CSV.")
+    } finally {
+      exportRequest.current = false
+      setExporting(null)
+    }
   }
 
   async function listAccessUsers(): Promise<AccessUser[]> {
@@ -339,6 +398,19 @@ function App() {
     </div>
   }
 
+  if (!boot || sessionExpired || needsTelegram) {
+    return <main className="welcome">
+      <div className="welcome-card" role={bootError || sessionExpired ? "alert" : "status"}>
+        <h1>{sessionExpired ? "Сеанс завершён" : needsTelegram ? "Откройте OLX Hunter в Telegram" : bootError ? "Не удалось подключиться" : "Загружаем OLX Hunter"}</h1>
+        {sessionExpired && <p>Закройте Mini App и снова откройте его из чата с ботом.</p>}
+        {bootError && !sessionExpired && <button type="button" className="btn btn-primary" onClick={() => {
+          setBootError(false)
+          setBootAttempt((value) => value + 1)
+        }}>Повторить вход</button>}
+      </div>
+    </main>
+  }
+
   if (boot && !boot.setup_completed) {
     return <div className="app">
       <main className="welcome">
@@ -366,6 +438,7 @@ function App() {
 
   return <div className="app">
     <main className="container">
+      {notice && <div className="notice" role="status">{notice}</div>}
       {error && <div className="notice notice-error" role="alert">
         <CircleAlert size={18} /><span>{error}</span>
         <div className="notice-actions">
@@ -393,7 +466,9 @@ function App() {
             </div>
             <div className="history-actions">
               <button type="button" className="btn btn-outline btn-small" onClick={() => { setSelectedRun(run.id); setPage("listings"); setFilter("all") }}>Посмотреть</button>
-              <a className="btn btn-outline btn-small" href={`/api/runs/${run.id}/export`} download style={{ textDecoration: "none" }}><Download size={16} /> CSV</a>
+              {boot.mode === "telegram"
+                ? <button type="button" className="btn btn-outline btn-small" disabled={exporting !== null} onClick={() => void exportRun(run.id)}><Download size={16} />{exporting === run.id ? "Отправляем…" : "Отправить CSV в чат"}</button>
+                : <a className="btn btn-outline btn-small" href={`/api/runs/${run.id}/export`} download><Download size={16} /> Скачать CSV</a>}
             </div>
           </div>)}</div>}
       </> : <>
@@ -473,7 +548,7 @@ function App() {
         {page === "listings" && selectedRun === null && viewingRun && !viewingActiveRun &&
           <button type="button" className="btn btn-ghost btn-small" style={{ marginBottom: 8 }} onClick={() => { setSelectedRun(viewingRun.id); setFilter("all") }}>Показать все сохранённые</button>}
 
-        {visible.length ? <ListingCards items={visible} select={setSelected} toggle={(item) => void toggleFavorite(item)} />
+        {visible.length ? <ListingCards items={visible} select={setSelected} toggle={(item) => void toggleFavorite(item)} saving={savingFavorites} />
           : listLoading && results?.path !== listPath ? <ListingSkeletons />
           : <div className="empty">
               <div className="empty-icon"><Search size={26} /></div>
@@ -494,7 +569,7 @@ function App() {
       <div className="page-foot"><Sparkles size={14} /> Оценка помогает выбрать объявление для проверки. Решение остаётся за вами.</div>
     </main>
     {boot && settingsOpen && <Settings key={`${boot.setup_completed}-${settingsOpen}`} open={settingsOpen} required={settingsRequired} config={boot.config} hasKey={boot.has_key} isAdmin={!!tgUser?.is_admin} categories={categories} onSuggestCategory={suggestCategory} onListUsers={listAccessUsers} onSetAccess={setUserAccess} onClose={() => setSettingsOpen(false)} onSave={saveSettings} />}
-    <ListingDetail item={selected} close={() => setSelected(null)} toggle={(item) => void toggleFavorite(item)} />
+    <ListingDetail item={selected} close={() => setSelected(null)} toggle={(item) => void toggleFavorite(item)} saving={!!selected && savingFavorites.has(selected.id)} />
     <nav className="bottom-nav" aria-label="Основная навигация">
       <button type="button" className={page === "listings" ? "nav-active" : ""} onClick={() => { setPage("listings"); setSelectedRun(null); setFilter("all") }}><LayoutDashboard size={21} /><span>Находки</span></button>
       <button type="button" className={page === "favorites" ? "nav-active" : ""} onClick={() => { setPage("favorites"); setSelectedRun(null); setFilter("all") }}><Bookmark size={21} /><span>Избранное</span></button>

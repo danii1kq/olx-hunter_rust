@@ -99,13 +99,13 @@ export function HistorySkeleton({ count = 4 }: { count?: number }) {
   </div>)}</div>
 }
 
-export function ListingCards({ items, select, toggle }: { items: Listing[]; select: (item: Listing) => void; toggle: (item: Listing) => void }) {
+export function ListingCards({ items, select, toggle, saving }: { items: Listing[]; select: (item: Listing) => void; toggle: (item: Listing) => void; saving: ReadonlySet<number> }) {
   return <div className="feed">{items.map((item) => <article className="card" key={`${item.run_id}-${item.id}`}>
     <button type="button" style={{ display: "block", width: "100%", padding: 0, border: 0, background: "none" }} onClick={() => select(item)} aria-label={`Подробнее: ${item.listing.title}`}>
       <Picture item={item} />
       {item.analysis && <span className={`score-badge ${scoreClass(item.analysis.score)}`}><Sparkles size={14} /> {item.analysis.score}/10</span>}
     </button>
-    <button type="button" className={`fav-btn ${item.favorite ? "saved" : ""}`} onClick={() => toggle(item)} aria-label={item.favorite ? "Убрать из избранного" : "В избранное"} aria-pressed={item.favorite}>
+    <button type="button" className={`fav-btn ${item.favorite ? "saved" : ""}`} disabled={saving.has(item.id)} onClick={() => toggle(item)} aria-label={item.favorite ? "Убрать из избранного" : "В избранное"} aria-pressed={item.favorite}>
       <Bookmark size={20} fill={item.favorite ? "currentColor" : "none"} />
     </button>
     <div className="card-body">
@@ -120,7 +120,7 @@ export function ListingCards({ items, select, toggle }: { items: Listing[]; sele
   </article>)}</div>
 }
 
-export function ListingDetail({ item, close, toggle }: { item: Listing | null; close: () => void; toggle: (item: Listing) => void }) {
+export function ListingDetail({ item, close, toggle, saving }: { item: Listing | null; close: () => void; toggle: (item: Listing) => void; saving: boolean }) {
   const attributes = item?.listing.attributes ? Object.entries(item.listing.attributes).filter(([, value]) => value !== null && value !== "") : []
   const olxUrl = item ? safeOlxLink(item.listing.url) : null
   return <Dialog.Root open={!!item} onOpenChange={(open) => { if (!open) close() }}><Dialog.Portal><Dialog.Overlay className="dialog-overlay" /><Dialog.Content className="sheet" aria-describedby={undefined}>
@@ -150,7 +150,7 @@ export function ListingDetail({ item, close, toggle }: { item: Listing | null; c
         </div>}
         <div className="detail-actions">
           {olxUrl && <a className="btn btn-primary" href={olxUrl} target="_blank" rel="noopener noreferrer" style={{ textDecoration: "none" }}>Открыть на OLX <ArrowUpRight size={18} /></a>}
-          <button type="button" className="btn btn-outline" onClick={() => toggle(item)}>
+          <button type="button" className="btn btn-outline" disabled={saving} aria-pressed={item.favorite} onClick={() => toggle(item)}>
             <Bookmark size={18} fill={item.favorite ? "currentColor" : "none"} />{item.favorite ? "В избранном" : "Сохранить"}
           </button>
         </div>

@@ -933,18 +933,20 @@ pub fn listing_rows(
         }
     };
     let sql = format!(
-        "SELECT i.listing_id, i.run_id, i.snapshot, i.result, i.reason, i.included, l.favorite, l.olx_id
+        "SELECT i.listing_id, i.run_id, i.snapshot, i.result, i.reason, i.included,
+                CASE WHEN ?1 IS NULL THEN l.favorite ELSE EXISTS (
+                    SELECT 1 FROM user_favorites f WHERE f.telegram_user_id=?1 AND f.listing_id=l.id
+                ) END, l.olx_id
          FROM run_items i JOIN listings l ON l.id=i.listing_id JOIN runs r ON r.id=i.run_id
-         WHERE i.run_id=? AND (?=0 OR i.included=1) AND (?=0 OR r.owner_user_id=?)
+         WHERE i.run_id=?2 AND (?3=0 OR i.included=1) AND (?1 IS NULL OR r.owner_user_id=?1)
          ORDER BY {} LIMIT ? OFFSET ?",
         query.sort.order_by()
     );
     let mut statement = connection.prepare(&sql)?;
     let mut rows = statement.query(params![
+        query.owner_user_id,
         run_id,
         query.included_only,
-        i64::from(query.owner_user_id.is_some()),
-        query.owner_user_id.unwrap_or(0),
         limit,
         offset
     ])?;
@@ -1796,6 +1798,56 @@ mod tests {
         .unwrap();
         assert_eq!(included.len(), 1);
         assert_eq!(included[0].listing["price_kzt"], 300);
+    }
+
+    #[test]
+    fn telegram_favorite_is_visible_only_to_its_owner() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let mut connection = connect(&path).unwrap();
+        let config = Config::from_toml("query = \"ThinkPad\"\ncity = \"Алматы\"\n").unwrap();
+        let first = start_run(&mut connection, &config, Some(11)).unwrap();
+        let second = start_run(&mut connection, &config, Some(22)).unwrap();
+        let id = save_item(&mut connection, first, &listing(1), None, None, None, false)
+            .unwrap()
+            .unwrap();
+        save_item(
+            &mut connection,
+            second,
+            &listing(1),
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        set_favorite(&mut connection, id, true, Some(11)).unwrap();
+
+        for (owner, run_id, expected) in [(11, first, true), (22, second, false)] {
+            let rows = listing_rows(
+                &connection,
+                &ListingQuery {
+                    run_id: Some(run_id),
+                    owner_user_id: Some(owner),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(rows[0].favorite, expected);
+        }
+        set_favorite(&mut connection, id, false, Some(11)).unwrap();
+        assert!(
+            !listing_rows(
+                &connection,
+                &ListingQuery {
+                    run_id: Some(first),
+                    owner_user_id: Some(11),
+                    ..Default::default()
+                }
+            )
+            .unwrap()[0]
+                .favorite
+        );
     }
 
     #[test]

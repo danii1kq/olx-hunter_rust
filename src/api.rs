@@ -288,7 +288,10 @@ pub fn create_app(options: AppOptions) -> Router {
         .route("/api/runs", get(runs))
         .route("/api/listings", get(listings))
         .route("/api/listings/{listing_id}/favorite", put(favorite))
-        .route("/api/runs/{run_id}/export", get(export))
+        .route(
+            "/api/runs/{run_id}/export",
+            get(export).post(export_to_telegram),
+        )
         .route("/api/runs/{run_id}/resume-analysis", post(resume_analysis))
         .route("/api/watch", post(start_watch))
         .route("/api/watch/stop", post(stop_watch))
@@ -1197,10 +1200,48 @@ async fn export(
     AxumPath(run_id): AxumPath<i64>,
 ) -> Result<Response, ApiError> {
     let owner = request_owner(&state, &context);
-    if service::summaries(&state.db_path, Some(run_id), 1, owner)
+    let csv = run_csv(&state, run_id, owner).await?;
+    let mut response = Response::new(Body::from(csv));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename=\"olx-run-{run_id}.csv\""))
+            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+    );
+    Ok(response)
+}
+
+async fn export_to_telegram(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+    AxumPath(run_id): AxumPath<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let (Some(owner), Some(settings)) = (request_owner(&state, &context), &state.telegram) else {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Откройте приложение в Telegram",
+        ));
+    };
+    let csv = run_csv(&state, run_id, Some(owner)).await?;
+    let bot = telegram::BotClient::new(&settings.bot_token).map_err(internal)?;
+    bot.send_document(owner, format!("olx-run-{run_id}.csv"), csv)
         .await
-        .map(|rows| rows.is_empty())
-        .unwrap_or(true)
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "Не удалось отправить файл. Откройте чат с ботом, нажмите /start и повторите.",
+            )
+        })?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn run_csv(state: &AppState, run_id: i64, owner: Option<i64>) -> Result<String, ApiError> {
+    if service::summaries(&state.db_path, Some(run_id), 1, owner)
+        .await?
+        .is_empty()
     {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "Запуск не найден"));
     }
@@ -1212,18 +1253,7 @@ async fn export(
         ServiceError::Message(message) => ApiError::new(StatusCode::NOT_FOUND, message),
         other => other.into(),
     })?;
-    let body = export_csv(&rows).map_err(internal)?;
-    let mut response = Response::new(Body::from(body));
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/csv; charset=utf-8"),
-    );
-    response.headers_mut().insert(
-        header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(&format!("attachment; filename=\"olx-run-{run_id}.csv\""))
-            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
-    );
-    Ok(response)
+    export_csv(&rows).map_err(internal)
 }
 
 /// Builds the UTF-8 BOM CSV shared by the HTTP endpoint and the CLI export.
@@ -1577,7 +1607,16 @@ mod tests {
     async fn telegram_mode_requires_valid_session_and_webhook_secret() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("data")).unwrap();
-        storage::initialize(&dir.path().join("data").join("hunter.sqlite3")).unwrap();
+        let db_path = dir.path().join("data").join("hunter.sqlite3");
+        storage::initialize(&db_path).unwrap();
+        let config = Config::from_toml("query = \"ThinkPad\"\ncity = \"Алматы\"\n").unwrap();
+        let (own_run, other_run) = {
+            let mut connection = storage::connect(&db_path).unwrap();
+            (
+                storage::start_run(&mut connection, &config, Some(42)).unwrap(),
+                storage::start_run(&mut connection, &config, Some(73)).unwrap(),
+            )
+        };
         let app = create_app(AppOptions {
             root: dir.path().to_path_buf(),
             host: "example.com".into(),
@@ -1675,6 +1714,7 @@ mod tests {
         assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
 
         let authorized = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/runs")
@@ -1686,5 +1726,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(authorized.status(), StatusCode::OK);
+
+        for (method, run_id, expected) in [
+            ("GET", own_run, StatusCode::OK),
+            ("GET", other_run, StatusCode::NOT_FOUND),
+            ("POST", other_run, StatusCode::NOT_FOUND),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(format!("/api/runs/{run_id}/export"))
+                        .header("Host", "example.com")
+                        .header("Authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
     }
 }
