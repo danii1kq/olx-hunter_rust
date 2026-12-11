@@ -36,15 +36,9 @@ CLOUDFLARE_TUNNEL_TOKEN=...
 
 Пользователи из `UNLIMITED_TELEGRAM_IDS` не ограничены лимитами `ai.max_per_run` и `ai.max_per_day`: сервер подставляет для них нулевые бюджеты (без лимита) при каждом запуске, независимо от сохранённого профиля. В локальном конфиге `0` в этих полях тоже означает безлимит.
 
-## 4. Деплой по SSH
+## 4. Первый запуск и обновления по SSH
 
-С локальной машины (нужны `ssh` и `rsync`):
-
-```bash
-scripts/deploy.sh user@y.y.y.y ~/olx-hunter_rust tunnel
-```
-
-Или вручную на сервере:
+Первый запуск выполните на сервере:
 
 ```bash
 git clone https://github.com/danii1kq/olx-hunter_rust.git ~/olx-hunter_rust
@@ -53,6 +47,14 @@ docker compose --profile tunnel up -d --build
 docker compose exec app ./olx-hunter telegram set-webhook
 curl -fsS http://127.0.0.1:8765/healthz
 ```
+
+Обновления существующего приложения запускайте из корня локального репозитория (нужны Git, Bash, SSH и SCP):
+
+```bash
+bash scripts/deploy.sh vds /root/olx-hunter_rust <проверенный-SHA>
+```
+
+Скрипт собирает образ из указанного коммита, сохраняет SQLite и образ текущего контейнера, затем обновляет сервис `app`. Если проверка готовности или публичного адреса не проходит, скрипт возвращает предыдущий образ. Статусы и данные запусков хранятся в SQLite. Активное наблюдение после перезапуска можно включить снова в Mini App.
 
 Порт наружу не открывается: только loopback `127.0.0.1:8765` и туннель Cloudflare.
 
