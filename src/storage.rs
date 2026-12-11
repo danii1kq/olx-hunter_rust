@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use chrono::{SecondsFormat, Utc};
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 use serde_json::Value;
@@ -467,6 +468,7 @@ fn run_summary_from_row(row: &Row<'_>) -> rusqlite::Result<RunSummary> {
         "city": profile.get("city").cloned().unwrap_or(Value::Null),
         "min_price_kzt": profile.get("min_price_kzt").cloned().unwrap_or(Value::Null),
         "max_price_kzt": profile.get("max_price_kzt").cloned().unwrap_or(Value::Null),
+        "category_id": profile.get("category_id").cloned().unwrap_or(Value::Null),
         "min_score": profile.get("min_score").cloned().unwrap_or(Value::Null),
     });
     Ok(RunSummary {
@@ -850,6 +852,10 @@ pub struct ListingQuery {
     pub offset: i64,
     pub sort: ListingSort,
     pub owner_user_id: Option<i64>,
+    pub title: Option<String>,
+    pub min_price_kzt: Option<i64>,
+    pub max_price_kzt: Option<i64>,
+    pub clarify_only: bool,
 }
 
 impl Default for ListingQuery {
@@ -862,6 +868,10 @@ impl Default for ListingQuery {
             offset: 0,
             sort: ListingSort::default(),
             owner_user_id: None,
+            title: None,
+            min_price_kzt: None,
+            max_price_kzt: None,
+            clarify_only: false,
         }
     }
 }
@@ -874,79 +884,82 @@ pub fn listing_rows(
 ) -> StorageResult<Vec<ListingRow>> {
     let limit = query.limit.clamp(1, 500);
     let offset = query.offset.max(0);
-    if query.favorites {
-        let (sql, fav_params): (&str, Vec<rusqlite::types::Value>) = match query.owner_user_id {
-            Some(owner) => (
-                "SELECT i.listing_id, i.run_id, i.snapshot, i.result, i.reason, i.included, 1, l.olx_id
-                 FROM user_favorites f JOIN listings l ON l.id=f.listing_id
-                 JOIN run_items i ON l.id=i.listing_id
-                 WHERE f.telegram_user_id=? AND i.run_id=(
-                     SELECT max(j.run_id) FROM run_items j JOIN runs r ON r.id=j.run_id
-                     WHERE j.listing_id=l.id AND r.owner_user_id=?
-                 ) ORDER BY i.run_id DESC, i.listing_id DESC",
-                vec![owner.into(), owner.into()],
-            ),
-            None => (
-                "SELECT i.listing_id, i.run_id, i.snapshot, i.result, i.reason, i.included, l.favorite, l.olx_id
-                 FROM listings l JOIN run_items i ON l.id=i.listing_id
-                 WHERE l.favorite=1 AND i.run_id=(
-                     SELECT max(j.run_id) FROM run_items j WHERE j.listing_id=l.id
-                 ) ORDER BY i.run_id DESC, i.listing_id DESC",
-                Vec::new(),
-            ),
+    let (source, run_id, order_by) = if query.favorites {
+        let order_by = match query.sort {
+            ListingSort::Newest => "i.run_id DESC, i.listing_id DESC",
+            sort => sort.order_by(),
         };
-        let mut statement = connection.prepare(sql)?;
-        let mut rows = statement.query(rusqlite::params_from_iter(fav_params))?;
-        let mut result = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        while let Some(row) = rows.next()? {
-            let identity: String = row.get::<_, Option<String>>(7)?.unwrap_or_else(|| {
-                row.get::<_, i64>(0)
-                    .map(|id| id.to_string())
-                    .unwrap_or_default()
-            });
-            if !seen.insert(identity) {
-                continue;
+        let favorites_source = match query.owner_user_id {
+            Some(_) => {
+                "FROM user_favorites f JOIN listings l ON l.id=f.listing_id
+                JOIN run_items i ON i.listing_id=l.id JOIN runs r ON r.id=i.run_id
+                WHERE f.telegram_user_id=?1 AND r.owner_user_id=?1"
             }
-            result.push(listing_row_from(row)?);
-        }
-        return Ok(result
-            .into_iter()
-            .skip(offset as usize)
-            .take(limit as usize)
-            .collect());
-    }
-    let run_id = match query.run_id {
-        Some(id) => id,
-        None => {
-            let latest = match query.owner_user_id {
-                Some(owner) => connection.query_row(
-                    "SELECT max(id) FROM runs WHERE owner_user_id=?",
-                    [owner],
-                    |row| row.get::<_, Option<i64>>(0),
-                )?,
-                None => connection.query_row("SELECT max(id) FROM runs", [], |row| {
-                    row.get::<_, Option<i64>>(0)
-                })?,
-            };
-            latest.unwrap_or(0)
-        }
+            None => "FROM listings l JOIN run_items i ON l.id=i.listing_id WHERE l.favorite=1",
+        };
+        (
+            format!(
+                "SELECT * FROM (
+                SELECT i.*, 1 AS favorite, row_number() OVER (
+                    PARTITION BY COALESCE('olx:' || l.olx_id, 'row:' || l.id)
+                    ORDER BY i.run_id DESC, i.listing_id DESC
+                ) AS position
+                {favorites_source}
+            ) WHERE position=1"
+            ),
+            None,
+            order_by,
+        )
+    } else {
+        let run_id = match query.run_id {
+            Some(id) => Some(id),
+            None => connection.query_row(
+                "SELECT max(id) FROM runs WHERE (?1 IS NULL OR owner_user_id=?1)",
+                [query.owner_user_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )?,
+        };
+        (
+            "SELECT i.*, CASE WHEN ?1 IS NULL THEN l.favorite ELSE EXISTS (
+                  SELECT 1 FROM user_favorites f WHERE f.telegram_user_id=?1 AND f.listing_id=l.id
+              ) END AS favorite
+             FROM run_items i JOIN listings l ON l.id=i.listing_id JOIN runs r ON r.id=i.run_id
+             WHERE i.run_id=?2 AND (?1 IS NULL OR r.owner_user_id=?1)"
+                .to_owned(),
+            run_id,
+            query.sort.order_by(),
+        )
     };
+    // SQLite's built-in lower() only handles ASCII.
+    connection.create_scalar_function(
+        "lower_title",
+        1,
+        FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            Ok(ctx
+                .get::<Option<String>>(0)?
+                .map(|title| title.to_lowercase()))
+        },
+    )?;
     let sql = format!(
-        "SELECT i.listing_id, i.run_id, i.snapshot, i.result, i.reason, i.included,
-                CASE WHEN ?1 IS NULL THEN l.favorite ELSE EXISTS (
-                    SELECT 1 FROM user_favorites f WHERE f.telegram_user_id=?1 AND f.listing_id=l.id
-                ) END, l.olx_id
-         FROM run_items i JOIN listings l ON l.id=i.listing_id JOIN runs r ON r.id=i.run_id
-         WHERE i.run_id=?2 AND (?3=0 OR i.included=1) AND (?1 IS NULL OR r.owner_user_id=?1)
-         ORDER BY {} LIMIT ? OFFSET ?",
-        query.sort.order_by()
+        "SELECT i.listing_id, i.run_id, i.snapshot, i.result, i.reason, i.included, i.favorite
+         FROM ({source}) i
+         WHERE (?3=0 OR i.included=1)
+           AND (?4 IS NULL OR instr(lower_title(json_extract(i.snapshot, '$.title')), ?4)>0)
+           AND (?5 IS NULL OR json_extract(i.snapshot, '$.price_kzt')>=?5)
+           AND (?6 IS NULL OR json_extract(i.snapshot, '$.price_kzt')<=?6)
+           AND (?7=0 OR json_extract(i.result, '$.verdict')='clarify')
+         ORDER BY {order_by} LIMIT ?8 OFFSET ?9"
     );
     let mut statement = connection.prepare(&sql)?;
     let mut rows = statement.query(params![
         query.owner_user_id,
         run_id,
         query.included_only,
+        query.title.as_deref().map(str::to_lowercase),
+        query.min_price_kzt,
+        query.max_price_kzt,
+        query.clarify_only,
         limit,
         offset
     ])?;
@@ -1798,6 +1811,64 @@ mod tests {
         .unwrap();
         assert_eq!(included.len(), 1);
         assert_eq!(included[0].listing["price_kzt"], 300);
+    }
+
+    #[test]
+    fn filters_before_paginating_runs_and_favorites() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let mut connection = connect(&path).unwrap();
+        let config = Config::from_toml("query = \"Ноутбук\"\ncity = \"Алматы\"\n").unwrap();
+        let run_id = start_run(&mut connection, &config, Some(11)).unwrap();
+        for index in 1..=30 {
+            let item = Listing {
+                title: if index <= 3 {
+                    "НОУТБУК"
+                } else {
+                    "Клавиатура"
+                }
+                .into(),
+                price_kzt: Some(index * 100),
+                ..listing(index)
+            };
+            let id = save_item(
+                &mut connection,
+                run_id,
+                &item,
+                None,
+                None,
+                Some(r#"{"verdict":"clarify"}"#),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+            set_favorite(&mut connection, id, true, Some(11)).unwrap();
+        }
+        for favorites in [false, true] {
+            let mut query = ListingQuery {
+                favorites,
+                run_id: Some(run_id),
+                owner_user_id: Some(11),
+                title: Some("ноутбук".into()),
+                min_price_kzt: Some(200),
+                max_price_kzt: Some(300),
+                clarify_only: true,
+                limit: 1,
+                sort: ListingSort::PriceAsc,
+                ..Default::default()
+            };
+            assert_eq!(
+                listing_rows(&connection, &query).unwrap()[0].listing["price_kzt"],
+                200
+            );
+            query.offset = 1;
+            assert_eq!(
+                listing_rows(&connection, &query).unwrap()[0].listing["price_kzt"],
+                300
+            );
+            query.offset = 2;
+            assert!(listing_rows(&connection, &query).unwrap().is_empty());
+        }
     }
 
     #[test]

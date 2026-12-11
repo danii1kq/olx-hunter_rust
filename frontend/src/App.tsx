@@ -7,6 +7,8 @@ import type { AccessUser, Bootstrap, CategoryNode, CategorySuggestion, Config, J
 
 type Page = "listings" | "favorites" | "history"
 type Filter = "all" | "interesting" | "clarify"
+const pageSize = 24
+type Results = { path: string; items: Listing[]; offset: number; hasMore: boolean; revision: string }
 const activePhases = new Set(["starting", "searching", "analyzing", "watching"])
 const idleJob: Job = { phase: "idle", run_id: null, run: null, processed: 0, error: null, watch: false }
 
@@ -48,16 +50,18 @@ function App() {
   const startScanRef = useRef<(() => Promise<void>) | null>(null)
   const selectedRef = useRef<Listing | null>(null)
   const pageRef = useRef<Page>("listings")
-  const [results, setResults] = useState<{ path: string; items: Listing[] } | null>(null)
+  const [results, setResults] = useState<Results | null>(null)
+  const moreRequest = useRef<AbortController | null>(null)
+  const [loadingMore, setLoadingMore] = useState(false)
   const [runs, setRuns] = useState<Run[]>([])
   const [job, setJob] = useState<Job>(idleJob)
   const [page, setPage] = useState<Page>("listings")
-  const [filter, setFilter] = useState<Filter>("all")
+  const [filter, setFilter] = useState<Filter>("interesting")
   const [sort, setSort] = useState("score")
   const [search, setSearch] = useState("")
+  const [query, setQuery] = useState("")
   const [priceMin, setPriceMin] = useState("")
   const [priceMax, setPriceMax] = useState("")
-  const [pageLimit, setPageLimit] = useState(60)
   const [refreshTick, setRefreshTick] = useState(0)
   const [listLoading, setListLoading] = useState(false)
   const [runsLoading, setRunsLoading] = useState(false)
@@ -173,11 +177,28 @@ function App() {
   const viewingActiveRun = running && (selectedRun === null
     ? job.run_id === null || job.run_id === latestRun?.id
     : selectedRun === job.run_id)
-  const listPath = page === "favorites" ? `/api/listings?favorites=true&limit=${pageLimit}`
-    : page === "history" || !viewingRun ? null
-      : `/api/listings?run_id=${viewingRun.id}${selectedRun === null ? "&included=true" : ""}&limit=${pageLimit}`
-  const items = results?.path === listPath ? results.items : []
+  const invalidPrice = !!(priceMin && priceMax && Number(priceMin) > Number(priceMax))
+  const parameters = new URLSearchParams({ sort, limit: String(pageSize + 1) })
+  if (page === "favorites") parameters.set("favorites", "true")
+  else if (viewingRun) parameters.set("run_id", String(viewingRun.id))
+  if (filter === "interesting") parameters.set("included", "true")
+  if (filter === "clarify") parameters.set("verdict", "clarify")
+  if (query) parameters.set("q", query)
+  if (priceMin) parameters.set("min_price_kzt", priceMin)
+  if (priceMax) parameters.set("max_price_kzt", priceMax)
+  const listPath = page !== "history" && (page === "favorites" || viewingRun) && !invalidPrice
+    ? `/api/listings?${parameters}` : null
+  const currentResults = results?.path === listPath ? results : null
+  const items = currentResults?.items ?? []
+  const liveRevision = page === "listings" && viewingRun
+    ? `${viewingRun.id}/${viewingRun.saved}/${viewingRun.analyzed}/${viewingRun.pending}/${viewingRun.status}` : ""
+  const refreshRevision = currentResults && currentResults.offset > pageSize ? currentResults.revision : liveRevision
   const historyPhase = running ? "active" : job.phase
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setQuery(search.trim()), 220)
+    return () => window.clearTimeout(timer)
+  }, [search])
 
   useEffect(() => {
     if (!token) return
@@ -188,7 +209,6 @@ function App() {
         const current = await request<Job>("/api/scans/current", token ?? "", { signal: controller.signal })
         if (!controller.signal.aborted) {
           setJob(current)
-          setRefreshTick((value) => value + 1)
           if (activePhases.has(current.phase)) timer = window.setTimeout(check, 2000)
         }
       } catch {
@@ -203,7 +223,7 @@ function App() {
       controller.abort()
       window.clearTimeout(timer)
     }
-  }, [token, running])
+  }, [request, token, running])
 
   useEffect(() => {
     if (!token) return
@@ -214,18 +234,49 @@ function App() {
       .catch(() => { if (!controller.signal.aborted) setError("Не удалось загрузить историю.") })
       .finally(() => { if (!controller.signal.aborted) setRunsLoading(false) })
     return () => controller.abort()
-  }, [token, historyPhase, job.run_id])
+  }, [request, token, historyPhase, job.run_id])
+
+  useEffect(() => () => moreRequest.current?.abort(), [listPath, refreshTick])
 
   useEffect(() => {
     if (!token || !listPath) { setListLoading(false); return }
     const controller = new AbortController()
     setListLoading(true)
     request<Listing[]>(listPath, token, { signal: controller.signal })
-      .then((value) => { if (!controller.signal.aborted) setResults({ path: listPath, items: value }) })
+      .then((value) => {
+        if (!controller.signal.aborted) setResults({ path: listPath, items: value.slice(0, pageSize), offset: pageSize, hasMore: value.length > pageSize, revision: refreshRevision })
+      })
       .catch(() => { if (!controller.signal.aborted) setError("Не удалось загрузить объявления.") })
       .finally(() => { if (!controller.signal.aborted) setListLoading(false) })
     return () => controller.abort()
-  }, [token, listPath, historyPhase, refreshTick])
+  }, [request, token, listPath, refreshRevision, refreshTick])
+
+  async function loadMore() {
+    if (!token || !currentResults?.hasMore || listLoading || moreRequest.current) return
+    const { path, offset } = currentResults
+    const controller = new AbortController()
+    moreRequest.current = controller
+    setLoadingMore(true)
+    try {
+      const next = await request<Listing[]>(`${path}&offset=${offset}`, token, { signal: controller.signal })
+      if (controller.signal.aborted) return
+      setResults((current) => {
+        if (current?.path !== path || current.offset !== offset) return current
+        const ids = new Set(current.items.map((item) => item.id))
+        return { ...current, items: [...current.items, ...next.slice(0, pageSize).filter((item) => !ids.has(item.id))], offset: offset + pageSize, hasMore: next.length > pageSize }
+      })
+    } catch {
+      if (!controller.signal.aborted) setError("Не удалось загрузить следующую страницу.")
+    } finally {
+      moreRequest.current = null
+      setLoadingMore(false)
+    }
+  }
+
+  function refreshListings() {
+    setResults(null)
+    setRefreshTick((value) => value + 1)
+  }
 
   async function saveSettings(config: Config, key: string) {
     if (!boot) return
@@ -239,7 +290,7 @@ function App() {
     if (!boot.setup_completed) { setSettingsOpen(true); return }
     setError("")
     setSelectedRun(null)
-    setFilter("all")
+    setFilter("interesting")
     try {
       await request("/api/scans", (token ?? ""), { method: "POST", body: "{}" })
       setJob({ ...idleJob, phase: "starting" })
@@ -252,7 +303,7 @@ function App() {
     if (!boot.setup_completed) { setSettingsOpen(true); return }
     setError("")
     setSelectedRun(null)
-    setFilter("all")
+    setFilter("interesting")
     try {
       await request("/api/watch", (token ?? ""), { method: "POST", body: "{}" })
       setJob({ ...idleJob, phase: "starting", watch: true })
@@ -362,28 +413,15 @@ function App() {
   // The page owns the primary action; hide Telegram's duplicate MainButton.
   useEffect(() => { telegramMainButton()?.hide?.() })
 
-  const visible = useMemo(() => {
-    const minimum = priceMin ? Number(priceMin) : null
-    const maximum = priceMax ? Number(priceMax) : null
-    const selectedItems = items.filter((item) => {
-      if (page === "favorites" && !item.favorite) return false
-      if (filter === "interesting" && !item.included) return false
-      if (filter === "clarify" && item.analysis?.verdict !== "clarify") return false
-      const price = item.listing.price_kzt
-      if (minimum !== null && (price === null || price < minimum)) return false
-      if (maximum !== null && (price === null || price > maximum)) return false
-      return item.listing.title.toLocaleLowerCase("ru").includes(search.toLocaleLowerCase("ru"))
-    })
-    return [...selectedItems].sort((a, b) => sort === "price" ? (a.listing.price_kzt ?? Infinity) - (b.listing.price_kzt ?? Infinity) : sort === "recent" ? (b.listing.published_at ?? "").localeCompare(a.listing.published_at ?? "") : (b.analysis?.score ?? 0) - (a.analysis?.score ?? 0))
-  }, [items, page, filter, search, sort, priceMin, priceMax])
+  const visible = items.filter((item) => item.listing && (page !== "favorites" || item.favorite))
 
-  const profile = viewingRun?.profile ?? boot?.config
+  const profile = selectedRun === null ? boot?.config : viewingRun?.profile
   const canContinue = !running && !!viewingRun?.pending
   const settingsRequired = !!boot && !boot.setup_completed
   const filtersActive = search || priceMin || priceMax || filter !== "all"
 
   function resetFilters() {
-    setSearch(""); setPriceMin(""); setPriceMax(""); setFilter("all")
+    setSearch(""); setQuery(""); setPriceMin(""); setPriceMax(""); setFilter("all")
   }
 
   if (tgUser && !tgUser.access) {
@@ -484,7 +522,7 @@ function App() {
             <span className="profile-query">{profile.query}</span>
             {profile.city && <span>{profile.city}</span>}
             {profile.min_price_kzt && profile.max_price_kzt ? <span>{fmtPrice(profile.min_price_kzt)}–{fmtPrice(profile.max_price_kzt)} ₸</span> : profile.min_price_kzt ? <span>от {fmtPrice(profile.min_price_kzt)} ₸</span> : profile.max_price_kzt ? <span>до {fmtPrice(profile.max_price_kzt)} ₸</span> : null}
-            {boot?.config?.category_id && categoryById.get(boot.config.category_id) ? <span className="profile-chip">{categoryById.get(boot.config.category_id)?.name}</span> : null}
+            {profile.category_id && categoryById.get(profile.category_id) ? <span className="profile-chip">{categoryById.get(profile.category_id)?.name}</span> : null}
           </div>}
         </div>
 
@@ -521,10 +559,10 @@ function App() {
         </>}
 
         <div className="filters">
-          <label className="search-box"><Search size={18} /><span className="sr-only">Поиск по результатам</span><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Найти в результатах" /></label>
+          <label className="search-box"><Search size={18} /><span className="sr-only">Поиск по результатам</span><input maxLength={200} value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Найти в результатах" /></label>
           <div className="price-row">
-            <label className="field-box"><span className="sr-only">Цена от</span><input inputMode="numeric" value={priceMin} onChange={(e) => setPriceMin(e.target.value.replace(/\D/g, "").replace(/^0+(?=\d)/, ""))} placeholder="Цена от, ₸" /></label>
-            <label className="field-box"><span className="sr-only">Цена до</span><input inputMode="numeric" value={priceMax} onChange={(e) => setPriceMax(e.target.value.replace(/\D/g, "").replace(/^0+(?=\d)/, ""))} placeholder="До, ₸" /></label>
+            <label className="field-box"><span className="sr-only">Цена от</span><input maxLength={12} inputMode="numeric" value={priceMin} onChange={(e) => setPriceMin(e.target.value.replace(/\D/g, "").replace(/^0+(?=\d)/, ""))} placeholder="Цена от, ₸" /></label>
+            <label className="field-box"><span className="sr-only">Цена до</span><input maxLength={12} inputMode="numeric" value={priceMax} onChange={(e) => setPriceMax(e.target.value.replace(/\D/g, "").replace(/^0+(?=\d)/, ""))} placeholder="До, ₸" /></label>
           </div>
         </div>
 
@@ -548,7 +586,9 @@ function App() {
         {page === "listings" && selectedRun === null && viewingRun && !viewingActiveRun &&
           <button type="button" className="btn btn-ghost btn-small" style={{ marginBottom: 8 }} onClick={() => { setSelectedRun(viewingRun.id); setFilter("all") }}>Показать все сохранённые</button>}
 
-        {visible.length ? <ListingCards items={visible} select={setSelected} toggle={(item) => void toggleFavorite(item)} saving={savingFavorites} />
+        {currentResults && currentResults.revision !== liveRevision && <button type="button" className="btn btn-outline" onClick={refreshListings}>Обновить результаты</button>}
+        {invalidPrice ? <p role="alert">Цена «от» должна быть меньше или равна цене «до».</p>
+          : visible.length ? <ListingCards items={visible} select={setSelected} toggle={(item) => void toggleFavorite(item)} saving={savingFavorites} />
           : listLoading && results?.path !== listPath ? <ListingSkeletons />
           : <div className="empty">
               <div className="empty-icon"><Search size={26} /></div>
@@ -563,7 +603,7 @@ function App() {
               {!viewingRun && page === "listings" && <button type="button" className="btn btn-primary" onClick={() => void startScan()}><Plus size={18} /> Найти объявления</button>}
               {items.length > 0 && visible.length === 0 && <button type="button" className="btn btn-outline" onClick={resetFilters}>Сбросить фильтры</button>}
             </div>}
-        {items.length >= pageLimit && visible.length > 0 && <div className="loadmore"><button type="button" className="btn btn-outline" onClick={() => setPageLimit((value) => value + 60)}>Показать ещё</button></div>}
+        {currentResults?.hasMore && <div className="loadmore"><button type="button" className="btn btn-outline" disabled={listLoading || loadingMore} onClick={() => void loadMore()}>{loadingMore ? "Загружаем…" : "Показать ещё"}</button></div>}
       </>}
 
       <div className="page-foot"><Sparkles size={14} /> Оценка помогает выбрать объявление для проверки. Решение остаётся за вами.</div>
@@ -571,7 +611,7 @@ function App() {
     {boot && settingsOpen && <Settings key={`${boot.setup_completed}-${settingsOpen}`} open={settingsOpen} required={settingsRequired} config={boot.config} hasKey={boot.has_key} isAdmin={!!tgUser?.is_admin} categories={categories} onSuggestCategory={suggestCategory} onListUsers={listAccessUsers} onSetAccess={setUserAccess} onClose={() => setSettingsOpen(false)} onSave={saveSettings} />}
     <ListingDetail item={selected} close={() => setSelected(null)} toggle={(item) => void toggleFavorite(item)} saving={!!selected && savingFavorites.has(selected.id)} />
     <nav className="bottom-nav" aria-label="Основная навигация">
-      <button type="button" className={page === "listings" ? "nav-active" : ""} onClick={() => { setPage("listings"); setSelectedRun(null); setFilter("all") }}><LayoutDashboard size={21} /><span>Находки</span></button>
+      <button type="button" className={page === "listings" ? "nav-active" : ""} onClick={() => { setPage("listings"); setSelectedRun(null); setFilter("interesting") }}><LayoutDashboard size={21} /><span>Находки</span></button>
       <button type="button" className={page === "favorites" ? "nav-active" : ""} onClick={() => { setPage("favorites"); setSelectedRun(null); setFilter("all") }}><Bookmark size={21} /><span>Избранное</span></button>
       <button type="button" className={page === "history" ? "nav-active" : ""} onClick={() => setPage("history")}><Clock3 size={21} /><span>История</span></button>
     </nav>

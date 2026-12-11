@@ -30,7 +30,7 @@ export type Run = {
   id: number
   started_at: string
   status: string
-  profile: Pick<Config, "query" | "city" | "min_price_kzt" | "max_price_kzt" | "min_score">
+  profile: Pick<Config, "query" | "city" | "min_price_kzt" | "max_price_kzt" | "min_score" | "category_id">
   saved: number
   analyzed: number
   included: number

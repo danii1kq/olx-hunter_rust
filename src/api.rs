@@ -243,6 +243,10 @@ struct ListingsQuery {
     limit: Option<i64>,
     offset: Option<i64>,
     sort: Option<String>,
+    q: Option<String>,
+    min_price_kzt: Option<i64>,
+    max_price_kzt: Option<i64>,
+    verdict: Option<String>,
 }
 
 /// Builds the router with all API and static routes.
@@ -1082,6 +1086,32 @@ async fn listings(
     Query(query): Query<ListingsQuery>,
 ) -> Result<Json<Vec<storage::ListingRow>>, ApiError> {
     let owner = request_owner(&state, &context);
+    let title = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty());
+    if title.is_some_and(|title| title.chars().count() > 200) {
+        return Err(ApiError::bad_request(
+            "Поиск по названию ограничен 200 символами",
+        ));
+    }
+    if query.min_price_kzt.is_some_and(|value| value < 0)
+        || query.max_price_kzt.is_some_and(|value| value < 0)
+        || query
+            .min_price_kzt
+            .zip(query.max_price_kzt)
+            .is_some_and(|(min, max)| min > max)
+    {
+        return Err(ApiError::bad_request("Проверьте диапазон цен"));
+    }
+    if query
+        .verdict
+        .as_deref()
+        .is_some_and(|verdict| verdict != "clarify")
+    {
+        return Err(ApiError::bad_request("Неизвестный фильтр оценки"));
+    }
     let request = storage::ListingQuery {
         run_id: query.run_id,
         favorites: query.favorites,
@@ -1094,6 +1124,10 @@ async fn listings(
             .and_then(storage::ListingSort::parse)
             .unwrap_or_default(),
         owner_user_id: owner,
+        title: title.map(str::to_owned),
+        min_price_kzt: query.min_price_kzt,
+        max_price_kzt: query.max_price_kzt,
+        clarify_only: query.verdict.is_some(),
     };
     let rows = service::db_call(&state.db_path, move |connection| {
         Ok(storage::listing_rows(connection, &request)?)
