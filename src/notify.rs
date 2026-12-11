@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::config::Config;
-use crate::market::{MarketStats, market_stats};
+use crate::market::{MarketStats, market_stats_min};
 use crate::service::db_call;
 use crate::storage;
 use crate::telegram::BotClient;
@@ -315,13 +315,14 @@ pub async fn notify_new_items(
             };
             let mut stats = Vec::new();
             for item in &targets {
-                let (prices, scope) = storage::market_sample(
+                let (prices, scope, min_count) = storage::market_sample(
                     connection,
                     &config.city,
                     &config.query,
+                    &item.title,
                     &item.attributes,
                 )?;
-                stats.push(market_stats(&prices, scope));
+                stats.push(market_stats_min(&prices, scope, min_count));
             }
             Ok(stats)
         })
@@ -477,10 +478,10 @@ mod tests {
 
     #[test]
     fn market_stats_needs_ten_samples_and_caption_fits() {
-        assert!(market_stats(&[100; 9], "city").is_none());
-        let prices: Vec<i64> = (1..=10).map(|value| value * 10_000).collect();
-        let stats = market_stats(&prices, "spec_city").unwrap();
-        assert_eq!(stats.median, 55_000);
+        assert!(crate::market::market_stats(&[100; 9], "city").is_none());
+        let prices: Vec<i64> = (2..=11).map(|value| value * 10_000).collect();
+        let stats = crate::market::market_stats(&prices, "spec_city").unwrap();
+        assert_eq!(stats.median, 65_000);
         assert_eq!(stats.count, 10);
         let mut rich = item(1);
         rich.market = Some(stats);

@@ -470,16 +470,18 @@ async fn store_listing(
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            let (prices, scope) = db_call(db_path, move |connection| {
+            let title = listing.title.clone();
+            let (prices, scope, min_count) = db_call(db_path, move |connection| {
                 Ok(storage::market_sample(
                     connection,
                     &city,
                     &query,
+                    &title,
                     &attributes,
                 )?)
             })
             .await?;
-            if let Some(stats) = crate::market::market_stats(&prices, scope) {
+            if let Some(stats) = crate::market::market_stats_min(&prices, scope, min_count) {
                 prepared["criteria"]["market_price_kzt"] = serde_json::json!(stats.median);
                 prepared["criteria"]["market_scope"] = serde_json::json!(stats.scope);
                 prepared["criteria"]["market_sample"] = serde_json::json!(stats.count);

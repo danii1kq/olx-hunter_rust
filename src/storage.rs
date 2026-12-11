@@ -1120,15 +1120,19 @@ pub fn unnotified_items(
     Ok(items)
 }
 
-/// Comparable price sample for one listing, widened from the city to the
-/// whole country when the local sample is small. Listings flagged as broken
-/// or bait are excluded, so they never move the median.
+/// Comparable price sample for one listing, widened from the model to
+/// the brand to the whole query, and from the city to the country.
+/// Generic pools ("all phones in the city") badly underestimate flagship
+/// prices, so tight model/brand buckets win whenever they have enough
+/// samples. Listings flagged as broken or bait are excluded, so they
+/// never move the median. Returns `(prices, scope, min_count)`.
 pub fn market_sample(
     connection: &Connection,
     city: &str,
     query: &str,
+    target_title: &str,
     target_attributes: &serde_json::Map<String, Value>,
-) -> StorageResult<(Vec<i64>, &'static str)> {
+) -> StorageResult<(Vec<i64>, &'static str, usize)> {
     let mut statement = connection.prepare(
         "SELECT i.snapshot FROM run_items i JOIN listings l ON l.id=i.listing_id
          WHERE i.run_id=(SELECT max(j.run_id) FROM run_items j WHERE j.listing_id=l.id)",
@@ -1136,10 +1140,25 @@ pub fn market_sample(
     let snapshots = statement
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    let mut city_spec = Vec::new();
+    // Seller-set flags like "в рассрочку" are not product specs; requiring
+    // them to match makes the spec bucket almost always empty. A single
+    // common attribute (just "Б/у") is not a spec either.
+    let effective: Vec<(&String, &Value)> = target_attributes
+        .iter()
+        .filter(|(key, _)| *key != "vrassrochku")
+        .collect();
+    let spec_eligible = effective.len() >= 2;
+    let target_brand = crate::market::brand_of(target_title, target_attributes);
+    let target_model = crate::market::model_token(target_title);
+    let mut model_city = Vec::new();
+    let mut spec_city = Vec::new();
+    let mut brand_city = Vec::new();
     let mut city_all = Vec::new();
-    let mut country_spec = Vec::new();
+    let mut model_country = Vec::new();
+    let mut spec_country = Vec::new();
+    let mut brand_country = Vec::new();
     let mut country_all = Vec::new();
+    let empty_attrs = serde_json::Map::new();
     for snapshot in snapshots {
         let snapshot: Value = serde_json::from_str(&snapshot).unwrap_or(Value::Null);
         if snapshot
@@ -1168,34 +1187,56 @@ pub fn market_sample(
             .and_then(Value::as_str)
             .is_some_and(|candidate| candidate.to_lowercase() == city.to_lowercase());
         let attributes = snapshot.get("attributes").and_then(Value::as_object);
-        let matches_spec = !target_attributes.is_empty()
-            && target_attributes.iter().all(|(key, value)| {
+        let matches_spec = spec_eligible
+            && effective.iter().all(|(key, value)| {
                 attributes
-                    .and_then(|attrs| attrs.get(key))
-                    .is_some_and(|candidate| candidate == value)
+                    .and_then(|attrs| attrs.get(key.as_str()))
+                    .is_some_and(|candidate| candidate == *value)
             });
+        let attrs_ref = attributes.unwrap_or(&empty_attrs);
+        let is_brand = target_brand.is_some()
+            && crate::market::brand_of(title, attrs_ref).as_deref() == target_brand.as_deref();
+        let is_model = is_brand
+            && target_model.is_some()
+            && crate::market::model_token(title).as_deref() == target_model.as_deref();
         country_all.push(price);
         if matches_spec {
-            country_spec.push(price);
+            spec_country.push(price);
+        }
+        if is_brand {
+            brand_country.push(price);
+            if is_model {
+                model_country.push(price);
+            }
         }
         if same_city {
             city_all.push(price);
             if matches_spec {
-                city_spec.push(price);
+                spec_city.push(price);
+            }
+            if is_brand {
+                brand_city.push(price);
+                if is_model {
+                    model_city.push(price);
+                }
             }
         }
     }
-    for (prices, scope) in [
-        (city_spec, "spec_city"),
-        (city_all, "city"),
-        (country_spec, "spec_country"),
-        (country_all, "country"),
+    for (prices, scope, min_count) in [
+        (model_city, "model_city", 8),
+        (spec_city, "spec_city", 10),
+        (brand_city, "brand_city", 10),
+        (model_country, "model_country", 8),
+        (spec_country, "spec_country", 10),
+        (brand_country, "brand_country", 10),
+        (city_all, "city", 10),
+        (country_all, "country", 10),
     ] {
-        if prices.len() >= 10 {
-            return Ok((prices, scope));
+        if prices.len() >= min_count {
+            return Ok((prices, scope, min_count));
         }
     }
-    Ok((Vec::new(), "country"))
+    Ok((Vec::new(), "country", 10))
 }
 /// One queued Telegram delivery.
 #[derive(Debug, Clone)]
@@ -1503,6 +1544,42 @@ mod tests {
             published_at: Some(Utc::now()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn market_sample_prefers_model_bucket_over_generic_city() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let mut connection = connect(&path).unwrap();
+        let config =
+            Config::from_toml("query = \"телефон\"\ncity = \"Алматы\"\nmax_price_kzt = 900000\n")
+                .unwrap();
+        let run_id = start_run(&mut connection, &config, None).unwrap();
+        for index in 0..9 {
+            let mut item = listing(100 + index);
+            item.title = format!("iPhone 12 128GB {index}");
+            item.price_kzt = Some(110_000 + index * 2_000);
+            save_item(&mut connection, run_id, &item, None, None, None, false).unwrap();
+        }
+        for index in 0..15 {
+            let mut item = listing(200 + index);
+            item.title = format!("Смартфон Redmi {index}");
+            item.price_kzt = Some(30_000 + index * 1_000);
+            save_item(&mut connection, run_id, &item, None, None, None, false).unwrap();
+        }
+        let (prices, scope, min_count) = market_sample(
+            &connection,
+            "Алматы",
+            "телефон",
+            "iPhone 12 Pro Max 256 GB",
+            &serde_json::Map::new(),
+        )
+        .unwrap();
+        assert_eq!(scope, "model_city");
+        assert_eq!(min_count, 8);
+        assert_eq!(prices.len(), 9);
+        let stats = crate::market::market_stats_min(&prices, scope, min_count).unwrap();
+        assert!(stats.median > 100_000, "median {}", stats.median);
     }
 
     #[test]
