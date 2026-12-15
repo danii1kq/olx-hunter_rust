@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::listing::{Listing, matches_query, olx_id};
 use sha2::{Digest, Sha256};
 
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 const BASE_SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS listings (
@@ -77,6 +77,36 @@ const BASE_SCHEMA: &[&str] = &[
         attempts INTEGER NOT NULL DEFAULT 0,
         last_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
         UNIQUE (recipient_user_id, analysis_key)
+    )",
+    "CREATE TABLE IF NOT EXISTS listing_history (
+        id INTEGER PRIMARY KEY,
+        listing_id INTEGER NOT NULL,
+        run_id INTEGER,
+        recorded_at TEXT NOT NULL,
+        price_kzt INTEGER,
+        snapshot TEXT NOT NULL,
+        result TEXT,
+        included INTEGER NOT NULL DEFAULT 0,
+        reason TEXT
+    )",
+    "CREATE TABLE IF NOT EXISTS watches (
+        owner_user_id INTEGER PRIMARY KEY,
+        run_id INTEGER,
+        profile TEXT NOT NULL,
+        interval_seconds INTEGER NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        last_cycle_at TEXT,
+        next_cycle_at TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS delivered_listings (
+        recipient_user_id INTEGER NOT NULL,
+        listing_id INTEGER NOT NULL,
+        price_kzt INTEGER,
+        delivered_at TEXT NOT NULL,
+        PRIMARY KEY (recipient_user_id, listing_id)
     )",
 ];
 
@@ -209,8 +239,18 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
                 [],
             )?;
         }
+        if !column_exists(&transaction, "telegram_outbox", "price_kzt")? {
+            transaction.execute(
+                "ALTER TABLE telegram_outbox ADD COLUMN price_kzt INTEGER",
+                [],
+            )?;
+        }
         transaction.execute(
             "CREATE INDEX IF NOT EXISTS telegram_outbox_due ON telegram_outbox(status, next_attempt_at)",
+            [],
+        )?;
+        transaction.execute(
+            "CREATE INDEX IF NOT EXISTS listing_history_listing ON listing_history(listing_id, id)",
             [],
         )?;
         for (column, definition) in [("answered_model", "TEXT"), ("fallback_reason", "TEXT")] {
@@ -331,6 +371,74 @@ pub fn start_run(
     Ok(id)
 }
 
+/// Content hash of the listing fields that matter for change detection:
+/// price, title, description, city, attributes, photos and category.
+pub fn listing_content_hash(listing: &Listing) -> String {
+    let canonical = serde_json::json!({
+        "title": listing.title,
+        "price_kzt": listing.price_kzt,
+        "city": listing.city,
+        "description": listing.description,
+        "attributes": listing.attributes,
+        "photos": listing.photos,
+        "image_url": listing.image_url,
+        "category_id": listing.category_id,
+    });
+    hex::encode(Sha256::digest(canonical.to_string().as_bytes()))
+}
+
+/// True when a stored snapshot still describes the freshly fetched listing.
+/// Legacy snapshots without `content_hash` fall back to comparing the fields
+/// they did store, so upgrading does not re-analyse every known card.
+pub fn snapshot_matches_listing(snapshot: &str, listing: &Listing) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(snapshot) else {
+        return false;
+    };
+    if let Some(hash) = value.get("content_hash").and_then(Value::as_str) {
+        return hash == listing_content_hash(listing);
+    }
+    let stored_title = value
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if stored_title != listing.title {
+        return false;
+    }
+    if value.get("price_kzt").and_then(Value::as_i64) != listing.price_kzt {
+        return false;
+    }
+    let stored_city = value.get("city").and_then(Value::as_str);
+    if stored_city != listing.city.as_deref() {
+        return false;
+    }
+    let stored_attributes = value.get("attributes").and_then(Value::as_object);
+    let current_attributes = serde_json::to_value(&listing.attributes)
+        .ok()
+        .and_then(|value| value.as_object().cloned());
+    if stored_attributes != current_attributes.as_ref() {
+        return false;
+    }
+    let stored_photos: Vec<String> = value
+        .get("photos")
+        .and_then(Value::as_array)
+        .map(|photos| {
+            photos
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if !stored_photos.is_empty() {
+        if stored_photos != listing.photos {
+            return false;
+        }
+    } else if value.get("image_url").and_then(Value::as_str) != listing.image_url.as_deref() {
+        return false;
+    }
+    true
+}
+
 fn snapshot_json(listing: &Listing) -> String {
     serde_json::json!({
         "url": listing.url,
@@ -342,6 +450,7 @@ fn snapshot_json(listing: &Listing) -> String {
         "photos": listing.photos,
         "category_id": listing.category_id,
         "attributes": listing.attributes,
+        "content_hash": listing_content_hash(listing),
         "market_eligible": crate::listing::market_exclusion(
             &format!("{} {}", listing.title, listing.description)
         ).is_none(),
@@ -404,12 +513,329 @@ pub fn save_item(
         "INSERT INTO run_items(run_id,listing_id,snapshot,reason,result,included,analysis_input)
          VALUES (?,?,?,?,?,?,?) ON CONFLICT(run_id,listing_id) DO NOTHING",
         params![
-            run_id, listing_id, snapshot, reason, result, included, payload
+            run_id, listing_id, &snapshot, reason, result, included, payload
         ],
     )?;
     let inserted = transaction.changes() > 0;
+    if inserted {
+        transaction.execute(
+            "INSERT INTO listing_history(listing_id,run_id,recorded_at,price_kzt,snapshot,result,included,reason)
+             VALUES (?,?,?,?,?,?,?,?)",
+            params![
+                listing_id,
+                run_id,
+                now,
+                listing.price_kzt,
+                snapshot,
+                result,
+                included,
+                reason
+            ],
+        )?;
+    }
     transaction.commit()?;
     Ok(inserted.then_some(listing_id))
+}
+
+/// State of one listing version inside a run.
+#[derive(Debug, Clone)]
+pub struct RunItemRecord {
+    pub snapshot: String,
+    pub reason: Option<String>,
+    pub result: Option<String>,
+    pub included: bool,
+    pub notified: bool,
+}
+
+/// Finds the stored listing id and its run item state for `listing`.
+pub fn existing_run_item(
+    connection: &Connection,
+    run_id: i64,
+    listing: &Listing,
+) -> StorageResult<Option<(i64, Option<RunItemRecord>)>> {
+    let mut listing_id: Option<i64> = None;
+    if let Some(identity) = olx_id(&listing.url) {
+        listing_id = connection
+            .query_row(
+                "SELECT id FROM listings WHERE olx_id=? ORDER BY id LIMIT 1",
+                [identity],
+                |row| row.get(0),
+            )
+            .optional()?;
+    }
+    if listing_id.is_none() {
+        listing_id = connection
+            .query_row(
+                "SELECT id FROM listings WHERE url=?",
+                [&listing.url],
+                |row| row.get(0),
+            )
+            .optional()?;
+    }
+    let Some(listing_id) = listing_id else {
+        return Ok(None);
+    };
+    let record = connection
+        .query_row(
+            "SELECT snapshot, reason, result, included, notified
+             FROM run_items WHERE run_id=? AND listing_id=?",
+            params![run_id, listing_id],
+            |row| {
+                Ok(RunItemRecord {
+                    snapshot: row.get(0)?,
+                    reason: row.get(1)?,
+                    result: row.get(2)?,
+                    included: row.get::<_, i64>(3)? != 0,
+                    notified: row.get::<_, i64>(4)? != 0,
+                })
+            },
+        )
+        .optional()?;
+    Ok(Some((listing_id, record)))
+}
+
+/// Replaces a changed listing version in a run, resetting analysis state
+/// and the notification flag, and appends the new version to price history.
+#[allow(clippy::too_many_arguments)]
+pub fn replace_run_item_snapshot(
+    connection: &mut Connection,
+    run_id: i64,
+    listing_id: i64,
+    snapshot: &str,
+    reason: Option<&str>,
+    result: Option<&str>,
+    payload: Option<&str>,
+    included: bool,
+) -> StorageResult<()> {
+    let now = timestamp();
+    let price = serde_json::from_str::<Value>(snapshot)
+        .ok()
+        .and_then(|value| value.get("price_kzt").and_then(Value::as_i64));
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    transaction.execute(
+        "UPDATE run_items SET snapshot=?, reason=?, result=?, included=?, analysis_input=?, notified=0
+         WHERE run_id=? AND listing_id=?",
+        params![snapshot, reason, result, included, payload, run_id, listing_id],
+    )?;
+    transaction.execute(
+        "INSERT INTO listing_history(listing_id,run_id,recorded_at,price_kzt,snapshot,result,included,reason)
+         VALUES (?,?,?,?,?,?,?,?)",
+        params![
+            listing_id, run_id, now, price, snapshot, result, included, reason
+        ],
+    )?;
+    transaction.execute(
+        "UPDATE listings SET last_seen=? WHERE id=?",
+        params![now, listing_id],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+/// Updates the last stored history version of a run item with its result.
+pub fn sync_history_result(
+    connection: &Connection,
+    run_id: i64,
+    listing_id: i64,
+    result: Option<&str>,
+    included: bool,
+) -> StorageResult<()> {
+    let snapshot: Option<String> = connection
+        .query_row(
+            "SELECT snapshot FROM run_items WHERE run_id=? AND listing_id=?",
+            params![run_id, listing_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(snapshot) = snapshot else {
+        return Ok(());
+    };
+    connection.execute(
+        "UPDATE listing_history SET result=?, included=?
+         WHERE id=(
+             SELECT id FROM listing_history
+             WHERE listing_id=? AND run_id=? AND snapshot=?
+             ORDER BY id DESC LIMIT 1
+         )",
+        params![result, included, listing_id, run_id, snapshot],
+    )?;
+    Ok(())
+}
+
+/// One stored version of a listing: price and analysis state at that time.
+#[derive(Debug, Clone, Serialize)]
+pub struct PricePoint {
+    pub recorded_at: String,
+    pub price_kzt: Option<i64>,
+    pub reason: Option<String>,
+    pub included: bool,
+}
+
+/// Price and version history of one listing, oldest first.
+pub fn listing_price_history(
+    connection: &Connection,
+    listing_id: i64,
+) -> StorageResult<Vec<PricePoint>> {
+    let mut statement = connection.prepare(
+        "SELECT recorded_at, price_kzt, reason, included
+         FROM listing_history WHERE listing_id=? ORDER BY id",
+    )?;
+    let points = statement
+        .query_map([listing_id], |row| {
+            Ok(PricePoint {
+                recorded_at: row.get(0)?,
+                price_kzt: row.get(1)?,
+                reason: row.get(2)?,
+                included: row.get::<_, i64>(3)? != 0,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(points)
+}
+
+/// True when the listing appears in a run of `owner` (or at all locally).
+pub fn listing_visible_to(
+    connection: &Connection,
+    listing_id: i64,
+    owner: Option<i64>,
+) -> StorageResult<bool> {
+    match owner {
+        Some(owner) => Ok(connection
+            .query_row(
+                "SELECT 1 FROM listings l
+                 JOIN run_items i ON i.listing_id=l.id
+                 JOIN runs r ON r.id=i.run_id
+                 WHERE l.id=? AND r.owner_user_id=? LIMIT 1",
+                params![listing_id, owner],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some()),
+        None => Ok(connection
+            .query_row(
+                "SELECT 1 FROM listings WHERE id=?",
+                [listing_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some()),
+    }
+}
+
+/// Saved background watch: one active watch per workspace owner.
+#[derive(Debug, Clone, Serialize)]
+pub struct WatchRow {
+    pub owner_user_id: i64,
+    pub run_id: Option<i64>,
+    pub profile: String,
+    pub interval_seconds: i64,
+    pub active: bool,
+    pub last_cycle_at: Option<String>,
+    pub next_cycle_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
+fn watch_from_row(row: &Row<'_>) -> rusqlite::Result<WatchRow> {
+    Ok(WatchRow {
+        owner_user_id: row.get(0)?,
+        run_id: row.get(1)?,
+        profile: row.get(2)?,
+        interval_seconds: row.get(3)?,
+        active: row.get::<_, i64>(4)? != 0,
+        last_cycle_at: row.get(5)?,
+        next_cycle_at: row.get(6)?,
+        last_error: row.get(7)?,
+    })
+}
+
+/// Creates or reactivates the watch row for one owner.
+pub fn save_watch(
+    connection: &Connection,
+    owner_key: i64,
+    run_id: Option<i64>,
+    profile: &str,
+    interval_seconds: u64,
+) -> StorageResult<()> {
+    let now = timestamp();
+    connection.execute(
+        "INSERT INTO watches(owner_user_id,run_id,profile,interval_seconds,active,last_cycle_at,next_cycle_at,last_error,created_at,updated_at)
+         VALUES (?,?,?,?,1,NULL,NULL,NULL,?,?)
+         ON CONFLICT(owner_user_id) DO UPDATE SET run_id=excluded.run_id, profile=excluded.profile,
+            interval_seconds=excluded.interval_seconds, active=1, next_cycle_at=NULL, last_error=NULL,
+            updated_at=excluded.updated_at",
+        params![
+            owner_key,
+            run_id,
+            profile,
+            interval_seconds as i64,
+            now,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+/// Records one finished watch cycle: last success time and next check.
+pub fn update_watch_cycle(
+    connection: &Connection,
+    owner_key: i64,
+    run_id: Option<i64>,
+    last_cycle_at: &str,
+    next_cycle_at: Option<&str>,
+    last_error: Option<&str>,
+) -> StorageResult<()> {
+    connection.execute(
+        "UPDATE watches SET run_id=?, last_cycle_at=?, next_cycle_at=?, last_error=?, updated_at=?
+         WHERE owner_user_id=?",
+        params![
+            run_id,
+            last_cycle_at,
+            next_cycle_at,
+            last_error,
+            timestamp(),
+            owner_key
+        ],
+    )?;
+    Ok(())
+}
+
+/// Stops a saved watch (user stop, revoked access or fatal error).
+pub fn set_watch_inactive(
+    connection: &Connection,
+    owner_key: i64,
+    error: Option<&str>,
+) -> StorageResult<()> {
+    connection.execute(
+        "UPDATE watches SET active=0, next_cycle_at=NULL,
+            last_error=COALESCE(?, last_error), updated_at=? WHERE owner_user_id=?",
+        params![error, timestamp(), owner_key],
+    )?;
+    Ok(())
+}
+
+pub fn watch_for(connection: &Connection, owner_key: i64) -> StorageResult<Option<WatchRow>> {
+    Ok(connection
+        .query_row(
+            "SELECT owner_user_id, run_id, profile, interval_seconds, active,
+                    last_cycle_at, next_cycle_at, last_error
+             FROM watches WHERE owner_user_id=?",
+            [owner_key],
+            watch_from_row,
+        )
+        .optional()?)
+}
+
+pub fn active_watches(connection: &Connection) -> StorageResult<Vec<WatchRow>> {
+    let mut statement = connection.prepare(
+        "SELECT owner_user_id, run_id, profile, interval_seconds, active,
+                last_cycle_at, next_cycle_at, last_error
+         FROM watches WHERE active=1 ORDER BY owner_user_id",
+    )?;
+    let rows = statement
+        .query_map([], watch_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 /// Reserves one model attempt inside the daily budget.
@@ -760,6 +1186,9 @@ pub fn finish_attempt(
          WHERE run_id=? AND listing_id=?",
         params![reason, result, included, keep_payload, run_id, listing_id],
     )?;
+    if result.is_some() {
+        sync_history_result(&transaction, run_id, listing_id, result, included)?;
+    }
     if let Some(message) = message {
         transaction.execute(
             "UPDATE runs SET analysis_error=?, analysis_retry_at=? WHERE id=?",
@@ -2330,5 +2759,109 @@ mod tests {
                 .unwrap();
             assert_eq!(stored_attempts, 1);
         }
+    }
+
+    #[test]
+    fn watch_rows_persist_reactivate_and_stop() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let connection = connect(&path).unwrap();
+        assert!(watch_for(&connection, 42).unwrap().is_none());
+        save_watch(&connection, 42, Some(7), "{\"query\":\"x\"}", 120).unwrap();
+        let row = watch_for(&connection, 42).unwrap().unwrap();
+        assert_eq!(row.run_id, Some(7));
+        assert_eq!(row.interval_seconds, 120);
+        assert!(row.active);
+        update_watch_cycle(
+            &connection,
+            42,
+            Some(8),
+            "2026-12-15T10:00:00+00:00",
+            Some("2026-12-15T10:02:00+00:00"),
+            None,
+        )
+        .unwrap();
+        let row = watch_for(&connection, 42).unwrap().unwrap();
+        assert_eq!(row.run_id, Some(8));
+        assert_eq!(
+            row.last_cycle_at.as_deref(),
+            Some("2026-12-15T10:00:00+00:00")
+        );
+        assert_eq!(
+            row.next_cycle_at.as_deref(),
+            Some("2026-12-15T10:02:00+00:00")
+        );
+        assert_eq!(active_watches(&connection).unwrap().len(), 1);
+        set_watch_inactive(&connection, 42, Some("stopped")).unwrap();
+        let row = watch_for(&connection, 42).unwrap().unwrap();
+        assert!(!row.active);
+        assert!(row.next_cycle_at.is_none());
+        assert_eq!(row.last_error.as_deref(), Some("stopped"));
+        assert!(active_watches(&connection).unwrap().is_empty());
+        save_watch(&connection, 42, Some(8), "{\"query\":\"x\"}", 60).unwrap();
+        let row = watch_for(&connection, 42).unwrap().unwrap();
+        assert!(row.active);
+        assert!(row.last_error.is_none());
+        assert_eq!(row.interval_seconds, 60);
+    }
+
+    #[test]
+    fn changed_listing_versions_are_archived_in_price_history() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let mut connection = connect(&path).unwrap();
+        let config =
+            Config::from_toml("query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n")
+                .unwrap();
+        let run_id = start_run(&mut connection, &config, None).unwrap();
+        let mut item = Listing {
+            url: "https://www.olx.kz/d/obyavlenie/phone-ID77.html".into(),
+            title: "iPhone 12".into(),
+            price_kzt: Some(180_000),
+            city: Some("Алматы".into()),
+            published_at: Some(Utc::now()),
+            description: "Отличное состояние".into(),
+            ..Default::default()
+        };
+        let snapshot = snapshot_json(&item);
+        assert!(snapshot_matches_listing(&snapshot, &item));
+        save_item(&mut connection, run_id, &item, None, None, None, false).unwrap();
+        let (listing_id, record) = existing_run_item(&connection, run_id, &item)
+            .unwrap()
+            .unwrap();
+        let record = record.unwrap();
+        assert!(snapshot_matches_listing(&record.snapshot, &item));
+        // Legacy snapshot without content_hash still matches stored fields.
+        let legacy: Value = serde_json::from_str(&record.snapshot).unwrap();
+        let mut legacy = legacy;
+        legacy.as_object_mut().unwrap().remove("content_hash");
+        assert!(snapshot_matches_listing(&legacy.to_string(), &item));
+
+        // Price drop: changed snapshot differs and history appends new version.
+        item.price_kzt = Some(158_000);
+        assert!(!snapshot_matches_listing(&record.snapshot, &item));
+        let changed_snapshot = snapshot_json(&item);
+        replace_run_item_snapshot(
+            &mut connection,
+            run_id,
+            listing_id,
+            &changed_snapshot,
+            Some("analysis_pending"),
+            None,
+            Some("{}"),
+            false,
+        )
+        .unwrap();
+        let points = listing_price_history(&connection, listing_id).unwrap();
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].price_kzt, Some(180_000));
+        assert_eq!(points[1].price_kzt, Some(158_000));
+        // A description-only change is detected too.
+        item.description = "Появилась царапина".into();
+        assert!(!snapshot_matches_listing(&changed_snapshot, &item));
+        // Result sync writes into the latest version row.
+        sync_history_result(&connection, run_id, listing_id, Some("{}"), true).unwrap();
+        let points = listing_price_history(&connection, listing_id).unwrap();
+        assert!(points.last().unwrap().included);
     }
 }
