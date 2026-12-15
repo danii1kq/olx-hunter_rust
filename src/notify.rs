@@ -24,6 +24,8 @@ pub struct NotifyItem {
     pub id: i64,
     pub title: String,
     pub price_kzt: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_price_kzt: Option<i64>,
     pub score: u8,
     pub verdict: String,
     pub summary: String,
@@ -76,6 +78,32 @@ fn listing_markup(run_id: i64, item: &NotifyItem) -> Value {
     json!({"inline_keyboard": rows})
 }
 
+/// Human-readable price drop line for notifications, when the card was
+/// previously delivered at a higher price.
+fn price_drop_line(item: &NotifyItem) -> Option<String> {
+    let (Some(previous), Some(current)) = (item.previous_price_kzt, item.price_kzt) else {
+        return None;
+    };
+    if previous <= current || previous <= 0 || current * 100 > previous * 95 {
+        return None;
+    }
+    let percent = (((previous - current) * 100 + previous / 2) / previous).max(1);
+    Some(format!(
+        "Цена снизилась на {percent}%: было {previous} ₸, стало {current} ₸"
+    ))
+}
+
+/// Notification threshold: first hit in the shortlist always notifies,
+/// later versions only when the price dropped at least 5% below the last
+/// delivered price.
+fn should_notify_price(last_delivered: Option<Option<i64>>, price: Option<i64>) -> bool {
+    match (last_delivered, price) {
+        (None, _) => true,
+        (Some(Some(previous)), Some(current)) => previous > 0 && current * 100 <= previous * 95,
+        _ => false,
+    }
+}
+
 /// Photo caption (Telegram allows 1024 characters).
 pub fn photo_caption(item: &NotifyItem) -> String {
     let price = item
@@ -83,10 +111,14 @@ pub fn photo_caption(item: &NotifyItem) -> String {
         .map(|price| format!("{price} ₸"))
         .unwrap_or_else(|| "цена не указана".into());
     let city = item.city.as_deref().unwrap_or("город не указан");
-    let mut caption = format!(
+    let mut caption = String::new();
+    if let Some(drop_line) = price_drop_line(item) {
+        caption.push_str(&format!("📉 {drop_line}\n\n"));
+    }
+    caption.push_str(&format!(
         "🔥 Оценка {}/10 · {price}\n{} ({city})",
         item.score, item.title
-    );
+    ));
     if !item.summary.trim().is_empty() {
         caption.push_str(&format!("\n\n{}", item.summary.trim()));
     }
@@ -148,14 +180,18 @@ pub fn telegram_text(run_id: i64, items: &[NotifyItem]) -> String {
 }
 
 fn telegram_item_block(item: &NotifyItem) -> String {
-    let mut block = format!(
+    let mut block = String::new();
+    if let Some(drop_line) = price_drop_line(item) {
+        block.push_str(&format!("\n📉 {drop_line}\n"));
+    }
+    block.push_str(&format!(
         "\n• {}/10 {} - {}",
         item.score,
         item.title,
         item.price_kzt
             .map(|price| format!("{price} ₸"))
             .unwrap_or_else(|| "цена не указана".into())
-    );
+    ));
     if !item.url.is_empty() {
         block.push_str(&format!("\n  {}", item.url));
     }
@@ -378,6 +414,18 @@ pub async fn deliver_outbox(db_path: &Path, run_id_filter: Option<i64>) -> Resul
                     )?;
                     item.market = market_stats_min(&prices, scope, min_count);
                 }
+                if let Some(previous) = storage::last_delivered_price(
+                    connection,
+                    row.recipient_user_id,
+                    row.listing_id,
+                )?
+                .flatten()
+                    && let Some(current) = item.price_kzt
+                    && previous > current
+                    && current * 100 <= previous * 95
+                {
+                    item.previous_price_kzt = Some(previous);
+                }
                 prepared.push(PreparedDelivery { row, chat_id, item });
             }
             Ok(prepared)
@@ -493,16 +541,32 @@ pub async fn notify_new_items(
     }
     let mut first_error: Option<String> = None;
     if token.is_some() && !recipients.is_empty() {
-        let entries: Vec<(i64, String)> = items
+        let entries: Vec<(i64, String, Option<i64>)> = items
             .iter()
-            .map(|(id, item)| (*id, item.analysis_key.clone()))
+            .map(|(id, item)| (*id, item.analysis_key.clone(), item.price_kzt))
             .collect();
         let enqueue_recipients = recipients.clone();
         let enqueued = db_call(db_path, move |connection| {
+            let mut skipped: Vec<i64> = Vec::new();
             for recipient in &enqueue_recipients {
-                for (listing_id, key) in &entries {
-                    storage::enqueue_outbox(connection, *recipient, key, run_id, *listing_id)?;
+                for (listing_id, key, price) in &entries {
+                    let last = storage::last_delivered_price(connection, *recipient, *listing_id)?;
+                    if !should_notify_price(last, *price) {
+                        skipped.push(*listing_id);
+                        continue;
+                    }
+                    storage::enqueue_outbox(
+                        connection,
+                        *recipient,
+                        key,
+                        run_id,
+                        *listing_id,
+                        *price,
+                    )?;
                 }
+            }
+            if !skipped.is_empty() {
+                storage::mark_notified(connection, run_id, &skipped)?;
             }
             Ok(())
         })
@@ -554,6 +618,7 @@ mod tests {
             id: index,
             title: format!("ThinkPad {index}"),
             price_kzt: Some(170_000),
+            previous_price_kzt: None,
             score: 8,
             verdict: "inspect".into(),
             summary: "Проверить".into(),
@@ -575,6 +640,38 @@ mod tests {
         assert!(text.contains("8/10 ThinkPad 1 - 170000 ₸"));
         assert!(text.contains("https://www.olx.kz/d/obyavlenie/x-ID2.html"));
         assert!(!text.contains('<'));
+    }
+
+    #[test]
+    fn notification_threshold_is_five_percent_below_last_delivered() {
+        assert!(should_notify_price(None, Some(100_000)));
+        assert!(should_notify_price(None, None));
+        assert!(should_notify_price(Some(Some(100_000)), Some(95_000)));
+        assert!(!should_notify_price(Some(Some(100_000)), Some(95_001)));
+        assert!(!should_notify_price(Some(Some(100_000)), Some(100_000)));
+        assert!(!should_notify_price(Some(Some(100_000)), Some(120_000)));
+        assert!(!should_notify_price(Some(None), Some(100_000)));
+    }
+
+    #[test]
+    fn price_drop_caption_and_text_include_percentage() {
+        let mut dropped = item(1);
+        dropped.price_kzt = Some(158_000);
+        dropped.previous_price_kzt = Some(180_000);
+        let caption = photo_caption(&dropped);
+        assert!(caption.contains("Цена снизилась на 12%"), "{caption}");
+        assert!(
+            caption.contains("было 180000 ₸, стало 158000 ₸"),
+            "{caption}"
+        );
+        let text = telegram_text(7, std::slice::from_ref(&dropped));
+        assert!(text.contains("Цена снизилась на 12%"), "{text}");
+        assert!(!photo_caption(&item(2)).contains("снизилась"));
+        // Drops smaller than 5% are not advertised as a drop line.
+        let mut tiny = item(1);
+        tiny.price_kzt = Some(170_000);
+        tiny.previous_price_kzt = Some(171_000);
+        assert!(!photo_caption(&tiny).contains("снизилась"));
     }
 
     #[test]

@@ -1636,6 +1636,7 @@ fn notify_item_from_parts(
         pros: string_list(result.get("pros")),
         risks: string_list(result.get("risks")),
         market: None,
+        previous_price_kzt: None,
         analysis_key: hex::encode(Sha256::digest(
             format!(
                 "{}|{}",
@@ -1828,6 +1829,7 @@ pub struct OutboxRow {
     pub telegram_message_id: Option<i64>,
     pub attempts: i64,
     pub next_attempt_at: Option<String>,
+    pub price_kzt: Option<i64>,
 }
 
 /// Queues a delivery unless the same user+analysis was already queued.
@@ -1839,14 +1841,41 @@ pub fn enqueue_outbox(
     analysis_key: &str,
     run_id: i64,
     listing_id: i64,
+    price_kzt: Option<i64>,
 ) -> StorageResult<bool> {
     let now = timestamp();
     let changed = connection.execute(
-        "INSERT OR IGNORE INTO telegram_outbox(recipient_user_id,analysis_key,run_id,listing_id,status,created_at,updated_at)
-         VALUES (?,?,?,?,'pending',?,?)",
-        params![recipient_user_id, analysis_key, run_id, listing_id, now, now],
+        "INSERT OR IGNORE INTO telegram_outbox(recipient_user_id,analysis_key,run_id,listing_id,status,price_kzt,created_at,updated_at)
+         VALUES (?,?,?,?,'pending',?,?,?)",
+        params![
+            recipient_user_id,
+            analysis_key,
+            run_id,
+            listing_id,
+            price_kzt,
+            now,
+            now
+        ],
     )?;
     Ok(changed > 0)
+}
+
+/// Last price successfully delivered to a recipient: `None` when the
+/// listing was never delivered, `Some(None)` when it was delivered
+/// without a price, `Some(Some(price))` for the last delivered price.
+pub fn last_delivered_price(
+    connection: &Connection,
+    recipient_user_id: i64,
+    listing_id: i64,
+) -> StorageResult<Option<Option<i64>>> {
+    Ok(connection
+        .query_row(
+            "SELECT price_kzt FROM delivered_listings
+             WHERE recipient_user_id=? AND listing_id=?",
+            params![recipient_user_id, listing_id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()?)
 }
 
 /// Status of one queued delivery, or `None` when it was never queued.
@@ -1873,7 +1902,7 @@ pub fn due_outbox(
     let now = timestamp();
     let mut statement = connection.prepare(
         "SELECT id, recipient_user_id, analysis_key, run_id, listing_id, status,
-                telegram_message_id, attempts, next_attempt_at
+                telegram_message_id, attempts, next_attempt_at, price_kzt
          FROM telegram_outbox
          WHERE status IN ('pending', 'failed')
            AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
@@ -1892,14 +1921,16 @@ pub fn due_outbox(
                 telegram_message_id: row.get(6)?,
                 attempts: row.get(7)?,
                 next_attempt_at: row.get(8)?,
+                price_kzt: row.get(9)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
-/// Confirms one delivery: outbox status and the run item's notified flag
-/// change in one transaction, so a crash cannot resend or lose the flag.
+/// Confirms one delivery: outbox status, the run item's notified flag and
+/// the last delivered price change in one transaction, so a crash cannot
+/// resend or lose the flag.
 pub fn mark_outbox_sent(
     connection: &mut Connection,
     outbox_id: i64,
@@ -1907,17 +1938,25 @@ pub fn mark_outbox_sent(
     run_id: i64,
     listing_id: i64,
 ) -> StorageResult<()> {
+    let now = timestamp();
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     transaction.execute(
         "UPDATE telegram_outbox SET status='sent', telegram_message_id=?,
             attempts=attempts+1, last_error=NULL, next_attempt_at=NULL, updated_at=?
          WHERE id=?",
-        params![telegram_message_id, timestamp(), outbox_id],
+        params![telegram_message_id, now, outbox_id],
     )?;
     transaction.execute(
         "UPDATE run_items SET notified=1 WHERE run_id=? AND listing_id=?",
         params![run_id, listing_id],
+    )?;
+    transaction.execute(
+        "INSERT INTO delivered_listings(recipient_user_id, listing_id, price_kzt, delivered_at)
+         SELECT recipient_user_id, listing_id, price_kzt, ? FROM telegram_outbox WHERE id=?
+         ON CONFLICT(recipient_user_id, listing_id) DO UPDATE SET
+            price_kzt=excluded.price_kzt, delivered_at=excluded.delivered_at",
+        params![now, outbox_id],
     )?;
     transaction.commit()?;
     Ok(())
@@ -2646,9 +2685,13 @@ mod tests {
         initialize(&path).unwrap();
         let mut connection = connect(&path).unwrap();
         let (run_id, listing_id) = seed_included_item(&mut connection);
-        assert!(enqueue_outbox(&connection, 42, "key-1", run_id, listing_id).unwrap());
+        assert!(
+            enqueue_outbox(&connection, 42, "key-1", run_id, listing_id, Some(170_000)).unwrap()
+        );
         // Re-enqueueing an existing pending row is a no-op, not a delivery.
-        assert!(!enqueue_outbox(&connection, 42, "key-1", run_id, listing_id).unwrap());
+        assert!(
+            !enqueue_outbox(&connection, 42, "key-1", run_id, listing_id, Some(170_000)).unwrap()
+        );
         assert_eq!(
             outbox_status(&connection, 42, "key-1").unwrap().as_deref(),
             Some("pending")
@@ -2669,7 +2712,9 @@ mod tests {
                 .is_empty()
         );
         // Re-enqueueing after a failure must not mark the item as delivered.
-        assert!(!enqueue_outbox(&connection, 42, "key-1", run_id, listing_id).unwrap());
+        assert!(
+            !enqueue_outbox(&connection, 42, "key-1", run_id, listing_id, Some(170_000)).unwrap()
+        );
         assert_eq!(unnotified_items(&connection, run_id).unwrap().len(), 1);
         // After the backoff elapses the row becomes due again.
         connection
@@ -2687,7 +2732,7 @@ mod tests {
         initialize(&path).unwrap();
         let mut connection = connect(&path).unwrap();
         let (run_id, listing_id) = seed_included_item(&mut connection);
-        enqueue_outbox(&connection, 42, "key-1", run_id, listing_id).unwrap();
+        enqueue_outbox(&connection, 42, "key-1", run_id, listing_id, Some(170_000)).unwrap();
         let row = due_outbox(&connection, None, 10).unwrap().remove(0);
         record_outbox_failure(
             &connection,
@@ -2703,14 +2748,16 @@ mod tests {
             Some("blocked")
         );
         // A blocked row stays terminal even when re-enqueued.
-        assert!(!enqueue_outbox(&connection, 42, "key-1", run_id, listing_id).unwrap());
+        assert!(
+            !enqueue_outbox(&connection, 42, "key-1", run_id, listing_id, Some(170_000)).unwrap()
+        );
         assert_eq!(
             outbox_status(&connection, 42, "key-1").unwrap().as_deref(),
             Some("blocked")
         );
 
         // Fresh row: confirm delivery atomically and mark the run item.
-        enqueue_outbox(&connection, 43, "key-2", run_id, listing_id).unwrap();
+        enqueue_outbox(&connection, 43, "key-2", run_id, listing_id, Some(150_000)).unwrap();
         let row = due_outbox(&connection, Some(run_id), 10)
             .unwrap()
             .into_iter()
@@ -2723,9 +2770,21 @@ mod tests {
         );
         assert!(due_outbox(&connection, None, 10).unwrap().is_empty());
         assert!(unnotified_items(&connection, run_id).unwrap().is_empty());
+        assert_eq!(
+            last_delivered_price(&connection, 43, listing_id).unwrap(),
+            Some(Some(150_000))
+        );
+        assert_eq!(
+            last_delivered_price(&connection, 42, listing_id).unwrap(),
+            None
+        );
         // Re-enqueue after confirmed delivery is still ignored.
-        assert!(!enqueue_outbox(&connection, 43, "key-2", run_id, listing_id).unwrap());
-        assert!(!enqueue_outbox(&connection, 43, "key-2", run_id, listing_id).unwrap());
+        assert!(
+            !enqueue_outbox(&connection, 43, "key-2", run_id, listing_id, Some(150_000)).unwrap()
+        );
+        assert!(
+            !enqueue_outbox(&connection, 43, "key-2", run_id, listing_id, Some(150_000)).unwrap()
+        );
     }
 
     #[test]
