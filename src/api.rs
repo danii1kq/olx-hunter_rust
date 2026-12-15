@@ -1429,7 +1429,7 @@ async fn asset(State(state): State<AppState>, AxumPath(asset): AxumPath<String>)
 /// Starts the local server, preparing the database first.
 pub async fn serve(root: PathBuf, bind: &str) -> anyhow::Result<()> {
     let db_path = root.join("data").join("hunter.sqlite3");
-    service::prepare_database(db_path, true).await?;
+    service::prepare_database(db_path.clone(), true).await?;
     let mode = match std::env::var("OLX_HUNTER_MODE")
         .unwrap_or_default()
         .trim()
@@ -1462,6 +1462,20 @@ pub async fn serve(root: PathBuf, bind: &str) -> anyhow::Result<()> {
         analyser: Arc::new(HttpAnalyser::new()),
         mode,
         telegram,
+    });
+    // Durable outbox worker: drains due Telegram deliveries with backoff.
+    let delivery_db = db_path;
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            match crate::notify::deliver_outbox(&delivery_db, None).await {
+                Ok(0) => {}
+                Ok(_) => {}
+                Err(error) => eprintln!("Ошибка доставки уведомлений: {error}"),
+            }
+        }
     });
     let listener = tokio::net::TcpListener::bind(bind).await?;
     println!("OLX Hunter запущен на http://{bind}");

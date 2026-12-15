@@ -204,18 +204,26 @@ fn http_client() -> Result<reqwest::Client, String> {
         .map_err(|error| error.to_string())
 }
 
+fn message_id(result: &Value) -> i64 {
+    result
+        .get("message_id")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+}
+
 async fn send_one(
     client: &BotClient,
     chat_id: i64,
     run_id: i64,
     item: &NotifyItem,
-) -> Result<i64, String> {
+) -> Result<i64, crate::telegram::TelegramError> {
     if let Some(photo_url) = item
         .image_url
         .as_deref()
         .filter(|url| valid_photo_url(url))
         .map(large_photo_url)
-        && let Ok(result) = client
+    {
+        match client
             .send_photo(
                 chat_id,
                 &photo_url,
@@ -223,11 +231,16 @@ async fn send_one(
                 Some(listing_markup(run_id, item)),
             )
             .await
-    {
-        return Ok(result
-            .get("message_id")
-            .and_then(Value::as_i64)
-            .unwrap_or(0));
+        {
+            Ok(result) => return Ok(message_id(&result)),
+            Err(error) => {
+                // Flood control or a blocked chat will fail the text
+                // fallback too; only photo-specific errors fall through.
+                if error.blocked || error.retry_after.is_some() {
+                    return Err(error);
+                }
+            }
+        }
     }
     let result = client
         .send_message(
@@ -236,11 +249,9 @@ async fn send_one(
             Some(listing_markup(run_id, item)),
         )
         .await?;
-    Ok(result
-        .get("message_id")
-        .and_then(Value::as_i64)
-        .unwrap_or(0))
+    Ok(message_id(&result))
 }
+
 async fn send_webhook(url: &str, run_id: i64, items: &[NotifyItem]) -> Result<(), String> {
     let response = http_client()?
         .post(url)
@@ -255,9 +266,187 @@ async fn send_webhook(url: &str, run_id: i64, items: &[NotifyItem]) -> Result<()
     }
 }
 
+/// Regional median comes from local comparable listings, never from the model.
+async fn fill_market(db_path: &Path, run_id: i64, items: &mut [NotifyItem]) {
+    let targets = items.to_vec();
+    let market_db = db_path.to_path_buf();
+    let markets: Vec<Option<MarketStats>> = db_call(&market_db, move |connection| {
+        let Some(run) = storage::find_run(connection, run_id)? else {
+            return Ok(Vec::new());
+        };
+        let Ok(config) = Config::from_profile_json(&run.profile) else {
+            return Ok(Vec::new());
+        };
+        let mut stats = Vec::new();
+        for item in &targets {
+            let (prices, scope, min_count) = storage::market_sample(
+                connection,
+                &config.city,
+                &config.query,
+                &item.title,
+                &item.attributes,
+            )?;
+            stats.push(market_stats_min(&prices, scope, min_count));
+        }
+        Ok(stats)
+    })
+    .await
+    .unwrap_or_default();
+    for (item, market) in items.iter_mut().zip(markets) {
+        item.market = market;
+    }
+}
+
+struct PreparedDelivery {
+    row: storage::OutboxRow,
+    chat_id: i64,
+    item: NotifyItem,
+}
+
+/// Drains due outbox rows: verifies the recipient's access right before
+/// every send, confirms each delivery atomically and schedules temporary
+/// failures with exponential backoff (honouring Telegram Retry-After).
+pub async fn deliver_outbox(db_path: &Path, run_id_filter: Option<i64>) -> Result<usize, String> {
+    let Some(token) = telegram_token() else {
+        return Ok(0);
+    };
+    let client = BotClient::new(&token)?;
+    let prepared: Vec<PreparedDelivery> = {
+        let db = db_path.to_path_buf();
+        db_call(&db, move |connection| {
+            let due = storage::due_outbox(connection, run_id_filter, 100)?;
+            let mut prepared = Vec::new();
+            let mut blocked: std::collections::HashSet<i64> = std::collections::HashSet::new();
+            let mut run_configs: std::collections::HashMap<i64, Option<Config>> =
+                std::collections::HashMap::new();
+            for row in due {
+                if blocked.contains(&row.recipient_user_id) {
+                    continue;
+                }
+                let chat_id = if row.recipient_user_id == 0 {
+                    std::env::var("TELEGRAM_CHAT_ID")
+                        .ok()
+                        .and_then(|value| value.trim().parse::<i64>().ok())
+                } else {
+                    match storage::telegram_user(connection, row.recipient_user_id)? {
+                        Some(user)
+                            if user.access || crate::telegram::is_env_admin(user.user_id) =>
+                        {
+                            Some(user.chat_id)
+                        }
+                        _ => {
+                            storage::block_outbox_recipient(
+                                connection,
+                                row.recipient_user_id,
+                                "Доступ отозван или пользователь не найден",
+                            )?;
+                            blocked.insert(row.recipient_user_id);
+                            continue;
+                        }
+                    }
+                };
+                let Some(chat_id) = chat_id else {
+                    storage::block_outbox_recipient(
+                        connection,
+                        row.recipient_user_id,
+                        "Чат Telegram не настроен",
+                    )?;
+                    blocked.insert(row.recipient_user_id);
+                    continue;
+                };
+                let Some(mut item) = storage::notify_item(connection, row.run_id, row.listing_id)?
+                else {
+                    storage::block_outbox_row(connection, row.id, "Объявление не найдено")?;
+                    continue;
+                };
+                let config = run_configs
+                    .entry(row.run_id)
+                    .or_insert_with(|| {
+                        storage::find_run(connection, row.run_id)
+                            .ok()
+                            .flatten()
+                            .and_then(|run| Config::from_profile_json(&run.profile).ok())
+                    })
+                    .clone();
+                if let Some(config) = config {
+                    let (prices, scope, min_count) = storage::market_sample(
+                        connection,
+                        &config.city,
+                        &config.query,
+                        &item.title,
+                        &item.attributes,
+                    )?;
+                    item.market = market_stats_min(&prices, scope, min_count);
+                }
+                prepared.push(PreparedDelivery { row, chat_id, item });
+            }
+            Ok(prepared)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    };
+    let mut sent = 0usize;
+    let mut first_error: Option<String> = None;
+    for delivery in prepared {
+        match send_one(
+            &client,
+            delivery.chat_id,
+            delivery.row.run_id,
+            &delivery.item,
+        )
+        .await
+        {
+            Ok(message_id) => {
+                let row = delivery.row;
+                let confirm = db_call(db_path, move |connection| {
+                    storage::mark_outbox_sent(
+                        connection,
+                        row.id,
+                        message_id,
+                        row.run_id,
+                        row.listing_id,
+                    )?;
+                    Ok(())
+                })
+                .await;
+                if let Err(error) = confirm {
+                    eprintln!("Не удалось подтвердить доставку: {error}");
+                } else {
+                    sent += 1;
+                }
+            }
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error.message.clone());
+                }
+                let outbox_id = delivery.row.id;
+                let message = error.message;
+                let blocked = error.blocked;
+                let retry_after = error.retry_after;
+                let _ = db_call(db_path, move |connection| {
+                    storage::record_outbox_failure(
+                        connection,
+                        outbox_id,
+                        &message,
+                        blocked,
+                        retry_after,
+                    )?;
+                    Ok(())
+                })
+                .await;
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(sent),
+    }
+}
+
 /// Delivers pending shortlist items, if a transport is configured.
-/// Delivers pending shortlist items through a per-recipient outbox, so a
-/// retry never resends an already delivered card. In Telegram mode the
+/// Telegram deliveries go through a durable per-recipient outbox, so a
+/// retry never resends an already delivered card and a temporary outage
+/// keeps the card queued for the background worker. In Telegram mode the
 /// recipient is the run owner; locally the legacy TELEGRAM_CHAT_ID is used.
 pub async fn notify_new_items(
     db_path: &Path,
@@ -266,7 +455,7 @@ pub async fn notify_new_items(
 ) -> Result<(), String> {
     let token = telegram_token();
     let webhook = webhook_url();
-    let mut recipients: Vec<(i64, i64)> = Vec::new();
+    let mut recipients: Vec<i64> = Vec::new();
     if token.is_some() {
         match owner_user_id {
             Some(user_id) => {
@@ -275,17 +464,18 @@ pub async fn notify_new_items(
                 })
                 .await
                 .map_err(|error| error.to_string())?;
-                if let Some(row) = row {
-                    recipients.push((user_id, row.chat_id));
+                if row.is_some() {
+                    recipients.push(user_id);
                 }
             }
             None => {
-                if let Ok(chat_id) = std::env::var("TELEGRAM_CHAT_ID")
+                if std::env::var("TELEGRAM_CHAT_ID")
                     .unwrap_or_default()
                     .trim()
                     .parse::<i64>()
+                    .is_ok()
                 {
-                    recipients.push((0, chat_id));
+                    recipients.push(0);
                 }
             }
         }
@@ -301,124 +491,54 @@ pub async fn notify_new_items(
     if items.is_empty() {
         return Ok(());
     }
-    let mut payload: Vec<NotifyItem> = items.iter().map(|(_, item)| item.clone()).collect();
-    // Regional median comes from local comparable listings, never from the model.
-    let markets: Vec<Option<MarketStats>> = {
-        let targets = payload.clone();
-        let market_db = db_path.to_path_buf();
-        db_call(&market_db, move |connection| {
-            let Some(run) = storage::find_run(connection, run_id)? else {
-                return Ok(Vec::new());
-            };
-            let Ok(config) = Config::from_profile_json(&run.profile) else {
-                return Ok(Vec::new());
-            };
-            let mut stats = Vec::new();
-            for item in &targets {
-                let (prices, scope, min_count) = storage::market_sample(
-                    connection,
-                    &config.city,
-                    &config.query,
-                    &item.title,
-                    &item.attributes,
-                )?;
-                stats.push(market_stats_min(&prices, scope, min_count));
-            }
-            Ok(stats)
-        })
-        .await
-        .unwrap_or_default()
-    };
-    for (item, market) in payload.iter_mut().zip(markets) {
-        item.market = market;
-    }
-
     let mut first_error: Option<String> = None;
-    if let Some(token) = &token {
-        let client = BotClient::new(token)?;
-        for (recipient_key, chat_id) in &recipients {
-            let enqueue_items = payload.clone();
-            let key = *recipient_key;
-            let already_sent: Vec<i64> = db_call(db_path, move |connection| {
-                let mut sent = Vec::new();
-                for item in &enqueue_items {
-                    if !storage::enqueue_outbox(
-                        connection,
-                        key,
-                        &item.analysis_key,
-                        run_id,
-                        item.id,
-                    )? {
-                        sent.push(item.id);
-                    }
+    if token.is_some() && !recipients.is_empty() {
+        let entries: Vec<(i64, String)> = items
+            .iter()
+            .map(|(id, item)| (*id, item.analysis_key.clone()))
+            .collect();
+        let enqueue_recipients = recipients.clone();
+        let enqueued = db_call(db_path, move |connection| {
+            for recipient in &enqueue_recipients {
+                for (listing_id, key) in &entries {
+                    storage::enqueue_outbox(connection, *recipient, key, run_id, *listing_id)?;
                 }
-                Ok(sent)
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-            if !already_sent.is_empty() {
-                db_call(db_path, move |connection| {
-                    storage::mark_notified(connection, run_id, &already_sent)?;
-                    Ok(())
-                })
-                .await
-                .map_err(|error| error.to_string())?;
             }
-            let pending_db = db_path.to_path_buf();
-            let pending = db_call(&pending_db, move |connection| {
-                Ok(storage::pending_outbox(connection, key, run_id)?)
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-            for row in pending {
-                let Some(item) = payload
-                    .iter()
-                    .find(|item| item.id == row.listing_id)
-                    .cloned()
-                else {
-                    continue;
-                };
-                match send_one(&client, *chat_id, run_id, &item).await {
-                    Ok(message_id) => {
-                        let outbox_id = row.id;
-                        let listing_id = row.listing_id;
-                        db_call(db_path, move |connection| {
-                            storage::mark_outbox_sent(connection, outbox_id, message_id)?;
-                            storage::mark_notified(connection, run_id, &[listing_id])?;
-                            Ok(())
-                        })
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    }
-                    Err(error) => {
-                        let blocked = error.contains("bot was blocked")
-                            || error.contains("user is deactivated")
-                            || error.contains("chat not found");
-                        let outbox_id = row.id;
-                        let error_text = error.clone();
-                        let _ = db_call(db_path, move |connection| {
-                            storage::record_outbox_failure(
-                                connection,
-                                outbox_id,
-                                &error_text,
-                                blocked,
-                            )?;
-                            Ok(())
-                        })
-                        .await;
-                        if !blocked && first_error.is_none() {
-                            first_error = Some(error);
-                        }
-                    }
+            Ok(())
+        })
+        .await;
+        match enqueued {
+            Ok(()) => {
+                if let Err(error) = deliver_outbox(db_path, Some(run_id)).await
+                    && first_error.is_none()
+                {
+                    first_error = Some(error);
+                }
+            }
+            Err(error) => first_error = Some(error.to_string()),
+        }
+    }
+    if let Some(url) = &webhook {
+        let mut payload: Vec<NotifyItem> = items.iter().map(|(_, item)| item.clone()).collect();
+        fill_market(db_path, run_id, &mut payload).await;
+        match send_webhook(url, run_id, &payload).await {
+            Ok(()) => {
+                // Webhook-only setups have no outbox marking deliveries.
+                if token.is_none() || recipients.is_empty() {
+                    let ids: Vec<i64> = items.iter().map(|(id, _)| *id).collect();
+                    let _ = db_call(db_path, move |connection| {
+                        storage::mark_notified(connection, run_id, &ids)?;
+                        Ok(())
+                    })
+                    .await;
+                }
+            }
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
                 }
             }
         }
-    }
-    if let Some(url) = &webhook
-        && let Err(error) = send_webhook(url, run_id, &payload).await
-        && first_error.is_none()
-    {
-        first_error = Some(error);
     }
     match first_error {
         Some(error) => Err(error),

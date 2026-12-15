@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::listing::{Listing, matches_query, olx_id};
 use sha2::{Digest, Sha256};
 
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 const BASE_SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS listings (
@@ -203,6 +203,16 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
                 [],
             )?;
         }
+        if !column_exists(&transaction, "telegram_outbox", "next_attempt_at")? {
+            transaction.execute(
+                "ALTER TABLE telegram_outbox ADD COLUMN next_attempt_at TEXT",
+                [],
+            )?;
+        }
+        transaction.execute(
+            "CREATE INDEX IF NOT EXISTS telegram_outbox_due ON telegram_outbox(status, next_attempt_at)",
+            [],
+        )?;
         for (column, definition) in [("answered_model", "TEXT"), ("fallback_reason", "TEXT")] {
             if !column_exists(&transaction, "attempts", column)? {
                 transaction.execute(
@@ -1069,6 +1079,69 @@ pub fn run_exists(connection: &Connection, run_id: i64) -> StorageResult<bool> {
         .is_some())
 }
 
+fn notify_item_from_parts(
+    listing_id: i64,
+    snapshot: &str,
+    result: &str,
+) -> Option<crate::notify::NotifyItem> {
+    let snapshot: Value = serde_json::from_str(snapshot).ok()?;
+    let result: Value = serde_json::from_str(result).ok()?;
+    Some(crate::notify::NotifyItem {
+        id: listing_id,
+        title: snapshot
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        price_kzt: snapshot.get("price_kzt").and_then(Value::as_i64),
+        score: result.get("score").and_then(Value::as_u64).unwrap_or(0) as u8,
+        verdict: result
+            .get("verdict")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        summary: result
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        url: snapshot
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        image_url: snapshot
+            .get("image_url")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        city: snapshot
+            .get("city")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        pros: string_list(result.get("pros")),
+        risks: string_list(result.get("risks")),
+        market: None,
+        analysis_key: hex::encode(Sha256::digest(
+            format!(
+                "{}|{}",
+                snapshot
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                result
+            )
+            .as_bytes(),
+        )),
+        attributes: snapshot
+            .get("attributes")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default(),
+    })
+}
+
 /// Shortlisted items of a run that have not been delivered yet.
 pub fn unnotified_items(
     connection: &Connection,
@@ -1088,67 +1161,28 @@ pub fn unnotified_items(
     let mut items = Vec::new();
     for row in rows {
         let (id, snapshot, result) = row?;
-        let snapshot: Value = serde_json::from_str(&snapshot).unwrap_or(Value::Null);
-        let result: Value = serde_json::from_str(&result).unwrap_or(Value::Null);
-        items.push((
-            id,
-            crate::notify::NotifyItem {
-                id,
-                title: snapshot
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                price_kzt: snapshot.get("price_kzt").and_then(Value::as_i64),
-                score: result.get("score").and_then(Value::as_u64).unwrap_or(0) as u8,
-                verdict: result
-                    .get("verdict")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                summary: result
-                    .get("summary")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                url: snapshot
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                image_url: snapshot
-                    .get("image_url")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_string),
-                city: snapshot
-                    .get("city")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_string),
-                pros: string_list(result.get("pros")),
-                risks: string_list(result.get("risks")),
-                market: None,
-                analysis_key: hex::encode(Sha256::digest(
-                    format!(
-                        "{}|{}",
-                        snapshot
-                            .get("url")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default(),
-                        result
-                    )
-                    .as_bytes(),
-                )),
-                attributes: snapshot
-                    .get("attributes")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default(),
-            },
-        ));
+        if let Some(item) = notify_item_from_parts(id, &snapshot, &result) {
+            items.push((id, item));
+        }
     }
     Ok(items)
+}
+
+/// One analyzed shortlisted item of a run, used by outbox retries.
+pub fn notify_item(
+    connection: &Connection,
+    run_id: i64,
+    listing_id: i64,
+) -> StorageResult<Option<crate::notify::NotifyItem>> {
+    let row = connection
+        .query_row(
+            "SELECT snapshot, result FROM run_items
+             WHERE run_id=? AND listing_id=? AND result IS NOT NULL",
+            params![run_id, listing_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    Ok(row.and_then(|(snapshot, result)| notify_item_from_parts(listing_id, &snapshot, &result)))
 }
 
 /// Comparable price sample for one listing, widened from the model to
@@ -1280,9 +1314,12 @@ pub struct OutboxRow {
     pub status: String,
     pub telegram_message_id: Option<i64>,
     pub attempts: i64,
+    pub next_attempt_at: Option<String>,
 }
 
 /// Queues a delivery unless the same user+analysis was already queued.
+/// Existing rows (sent, pending or failed) are left untouched; callers
+/// must not treat "already exists" as "already delivered".
 pub fn enqueue_outbox(
     connection: &Connection,
     recipient_user_id: i64,
@@ -1299,19 +1336,39 @@ pub fn enqueue_outbox(
     Ok(changed > 0)
 }
 
-pub fn pending_outbox(
+/// Status of one queued delivery, or `None` when it was never queued.
+pub fn outbox_status(
     connection: &Connection,
     recipient_user_id: i64,
-    run_id: i64,
+    analysis_key: &str,
+) -> StorageResult<Option<String>> {
+    Ok(connection
+        .query_row(
+            "SELECT status FROM telegram_outbox WHERE recipient_user_id=? AND analysis_key=?",
+            params![recipient_user_id, analysis_key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?)
+}
+
+/// Due rows (pending or failed and past their backoff), oldest first.
+pub fn due_outbox(
+    connection: &Connection,
+    run_id: Option<i64>,
+    limit: i64,
 ) -> StorageResult<Vec<OutboxRow>> {
+    let now = timestamp();
     let mut statement = connection.prepare(
-        "SELECT id, recipient_user_id, analysis_key, run_id, listing_id, status, telegram_message_id, attempts
+        "SELECT id, recipient_user_id, analysis_key, run_id, listing_id, status,
+                telegram_message_id, attempts, next_attempt_at
          FROM telegram_outbox
-         WHERE recipient_user_id=? AND run_id=? AND status IN ('pending', 'failed')
-         ORDER BY id",
+         WHERE status IN ('pending', 'failed')
+           AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+           AND (? IS NULL OR run_id = ?)
+         ORDER BY id LIMIT ?",
     )?;
     let rows = statement
-        .query_map(params![recipient_user_id, run_id], |row| {
+        .query_map(params![now, run_id, run_id, limit], |row| {
             Ok(OutboxRow {
                 id: row.get(0)?,
                 recipient_user_id: row.get(1)?,
@@ -1321,34 +1378,115 @@ pub fn pending_outbox(
                 status: row.get(5)?,
                 telegram_message_id: row.get(6)?,
                 attempts: row.get(7)?,
+                next_attempt_at: row.get(8)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
+/// Confirms one delivery: outbox status and the run item's notified flag
+/// change in one transaction, so a crash cannot resend or lose the flag.
 pub fn mark_outbox_sent(
-    connection: &Connection,
+    connection: &mut Connection,
     outbox_id: i64,
     telegram_message_id: i64,
+    run_id: i64,
+    listing_id: i64,
 ) -> StorageResult<()> {
-    connection.execute(
-        "UPDATE telegram_outbox SET status='sent', telegram_message_id=?, attempts=attempts+1, last_error=NULL, updated_at=? WHERE id=?",
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    transaction.execute(
+        "UPDATE telegram_outbox SET status='sent', telegram_message_id=?,
+            attempts=attempts+1, last_error=NULL, next_attempt_at=NULL, updated_at=?
+         WHERE id=?",
         params![telegram_message_id, timestamp(), outbox_id],
     )?;
+    transaction.execute(
+        "UPDATE run_items SET notified=1 WHERE run_id=? AND listing_id=?",
+        params![run_id, listing_id],
+    )?;
+    transaction.commit()?;
     Ok(())
 }
 
+/// Exponential retry delay with a one-hour cap: 30s, 60s, 120s, ...
+pub fn retry_delay_seconds(attempt: i64) -> i64 {
+    let exponent = attempt.saturating_sub(1).clamp(0, 7) as u32;
+    (30i64 * 2i64.pow(exponent)).min(3600)
+}
+
+fn retry_timestamp(delay_seconds: i64) -> String {
+    (Utc::now() + chrono::Duration::seconds(delay_seconds))
+        .to_rfc3339_opts(SecondsFormat::Micros, false)
+}
+
+/// Records a failed delivery. Blocked recipients are terminal; temporary
+/// errors become `failed` with a backoff, honouring Telegram's Retry-After.
 pub fn record_outbox_failure(
     connection: &Connection,
     outbox_id: i64,
     error: &str,
     blocked: bool,
+    retry_after_seconds: Option<u64>,
 ) -> StorageResult<()> {
-    let status = if blocked { "blocked" } else { "failed" };
+    let attempts: i64 = connection
+        .query_row(
+            "SELECT attempts FROM telegram_outbox WHERE id=?",
+            [outbox_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let next_attempt = attempts + 1;
+    if blocked {
+        connection.execute(
+            "UPDATE telegram_outbox SET status='blocked', attempts=?, last_error=?,
+                next_attempt_at=NULL, updated_at=? WHERE id=?",
+            params![next_attempt, error, timestamp(), outbox_id],
+        )?;
+    } else {
+        let delay = retry_after_seconds
+            .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX).min(3600))
+            .unwrap_or_else(|| retry_delay_seconds(next_attempt));
+        connection.execute(
+            "UPDATE telegram_outbox SET status='failed', attempts=?, last_error=?,
+                next_attempt_at=?, updated_at=? WHERE id=?",
+            params![
+                next_attempt,
+                error,
+                retry_timestamp(delay),
+                timestamp(),
+                outbox_id
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Stops further deliveries for a recipient (revoked access or missing chat).
+pub fn block_outbox_recipient(
+    connection: &Connection,
+    recipient_user_id: i64,
+    reason: &str,
+) -> StorageResult<usize> {
+    let changed = connection.execute(
+        "UPDATE telegram_outbox SET status='blocked', last_error=?, updated_at=?
+         WHERE recipient_user_id=? AND status IN ('pending', 'failed')",
+        params![reason, timestamp(), recipient_user_id],
+    )?;
+    Ok(changed)
+}
+
+/// Marks one undeliverable row as blocked (e.g. the run item vanished).
+pub fn block_outbox_row(
+    connection: &Connection,
+    outbox_id: i64,
+    reason: &str,
+) -> StorageResult<()> {
     connection.execute(
-        "UPDATE telegram_outbox SET status=?, attempts=attempts+1, last_error=?, updated_at=? WHERE id=?",
-        params![status, error, timestamp(), outbox_id],
+        "UPDATE telegram_outbox SET status='blocked', last_error=?, updated_at=? WHERE id=?",
+        params![reason, timestamp(), outbox_id],
     )?;
     Ok(())
 }
@@ -1965,5 +2103,166 @@ mod tests {
         upsert_telegram_user(&connection, 7, 7, None, None, true).unwrap();
         let admin = telegram_user(&connection, 7).unwrap().unwrap();
         assert!(admin.access && admin.is_admin);
+    }
+
+    fn seed_included_item(connection: &mut Connection) -> (i64, i64) {
+        let config =
+            Config::from_toml("query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n")
+                .unwrap();
+        let run_id = start_run(connection, &config, None).unwrap();
+        let item = Listing {
+            url: "https://www.olx.kz/d/obyavlenie/outbox-ID1.html".into(),
+            title: "ThinkPad".into(),
+            price_kzt: Some(170_000),
+            city: Some("Алматы".into()),
+            published_at: Some(Utc::now()),
+            ..Default::default()
+        };
+        let result =
+            serde_json::json!({"score": 8, "summary": "ok", "pros": [], "risks": [], "verdict": "inspect"})
+                .to_string();
+        let listing_id = save_item(connection, run_id, &item, None, None, Some(&result), true)
+            .unwrap()
+            .unwrap();
+        (run_id, listing_id)
+    }
+
+    #[test]
+    fn failed_delivery_never_counts_as_delivered() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let mut connection = connect(&path).unwrap();
+        let (run_id, listing_id) = seed_included_item(&mut connection);
+        assert!(enqueue_outbox(&connection, 42, "key-1", run_id, listing_id).unwrap());
+        // Re-enqueueing an existing pending row is a no-op, not a delivery.
+        assert!(!enqueue_outbox(&connection, 42, "key-1", run_id, listing_id).unwrap());
+        assert_eq!(
+            outbox_status(&connection, 42, "key-1").unwrap().as_deref(),
+            Some("pending")
+        );
+        assert_eq!(unnotified_items(&connection, run_id).unwrap().len(), 1);
+
+        let due = due_outbox(&connection, Some(run_id), 10).unwrap();
+        assert_eq!(due.len(), 1);
+        record_outbox_failure(&connection, due[0].id, "timeout", false, None).unwrap();
+        assert_eq!(
+            outbox_status(&connection, 42, "key-1").unwrap().as_deref(),
+            Some("failed")
+        );
+        // Backoff keeps the row out of the next immediate pass.
+        assert!(
+            due_outbox(&connection, Some(run_id), 10)
+                .unwrap()
+                .is_empty()
+        );
+        // Re-enqueueing after a failure must not mark the item as delivered.
+        assert!(!enqueue_outbox(&connection, 42, "key-1", run_id, listing_id).unwrap());
+        assert_eq!(unnotified_items(&connection, run_id).unwrap().len(), 1);
+        // After the backoff elapses the row becomes due again.
+        connection
+            .execute(
+                "UPDATE telegram_outbox SET next_attempt_at='2000-01-01T00:00:00.000000+00:00' WHERE recipient_user_id=42",
+                [],
+            )
+            .unwrap();
+        assert_eq!(due_outbox(&connection, None, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn blocked_recipient_stops_deliveries_and_sent_is_atomic() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let mut connection = connect(&path).unwrap();
+        let (run_id, listing_id) = seed_included_item(&mut connection);
+        enqueue_outbox(&connection, 42, "key-1", run_id, listing_id).unwrap();
+        let row = due_outbox(&connection, None, 10).unwrap().remove(0);
+        record_outbox_failure(
+            &connection,
+            row.id,
+            "Forbidden: bot was blocked",
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(due_outbox(&connection, None, 10).unwrap().is_empty());
+        assert_eq!(
+            outbox_status(&connection, 42, "key-1").unwrap().as_deref(),
+            Some("blocked")
+        );
+        // A blocked row stays terminal even when re-enqueued.
+        assert!(!enqueue_outbox(&connection, 42, "key-1", run_id, listing_id).unwrap());
+        assert_eq!(
+            outbox_status(&connection, 42, "key-1").unwrap().as_deref(),
+            Some("blocked")
+        );
+
+        // Fresh row: confirm delivery atomically and mark the run item.
+        enqueue_outbox(&connection, 43, "key-2", run_id, listing_id).unwrap();
+        let row = due_outbox(&connection, Some(run_id), 10)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.recipient_user_id == 43)
+            .unwrap();
+        mark_outbox_sent(&mut connection, row.id, 777, run_id, listing_id).unwrap();
+        assert_eq!(
+            outbox_status(&connection, 43, "key-2").unwrap().as_deref(),
+            Some("sent")
+        );
+        assert!(due_outbox(&connection, None, 10).unwrap().is_empty());
+        assert!(unnotified_items(&connection, run_id).unwrap().is_empty());
+        // Re-enqueue after confirmed delivery is still ignored.
+        assert!(!enqueue_outbox(&connection, 43, "key-2", run_id, listing_id).unwrap());
+        assert!(!enqueue_outbox(&connection, 43, "key-2", run_id, listing_id).unwrap());
+    }
+
+    #[test]
+    fn retry_after_and_exponential_backoff_schedule_next_attempt() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let connection = connect(&path).unwrap();
+        assert_eq!(retry_delay_seconds(1), 30);
+        assert_eq!(retry_delay_seconds(2), 60);
+        assert_eq!(retry_delay_seconds(3), 120);
+        assert_eq!(retry_delay_seconds(20), 3600);
+        let config =
+            Config::from_toml("query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n")
+                .unwrap();
+        let mut connection = connection;
+        let run_id = start_run(&mut connection, &config, None).unwrap();
+        let _ = run_id;
+        // Insert a minimal outbox row directly to test timestamp math.
+        for (key, retry_after) in [("a", None), ("b", Some(5u64))] {
+            let row_id: i64 = connection
+                .query_row(
+                    "INSERT INTO telegram_outbox(recipient_user_id,analysis_key,run_id,listing_id,status,attempts,created_at,updated_at)
+                     VALUES (1,?,1,1,'pending',0,'2026-01-01','2026-01-01') RETURNING id",
+                    [key],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let before = Utc::now();
+            record_outbox_failure(&connection, row_id, "err", false, retry_after).unwrap();
+            let next: String = connection
+                .query_row(
+                    "SELECT next_attempt_at FROM telegram_outbox WHERE id=?",
+                    [row_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let parsed = chrono::DateTime::parse_from_rfc3339(&next)
+                .unwrap()
+                .with_timezone(&Utc);
+            let expected_min =
+                before + chrono::Duration::seconds(if retry_after.is_some() { 4 } else { 29 });
+            assert!(parsed >= expected_min, "{key}: {next}");
+            let stored_attempts: i64 = connection
+                .query_row(
+                    "SELECT attempts FROM telegram_outbox WHERE id=?",
+                    [row_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored_attempts, 1);
+        }
     }
 }

@@ -29,6 +29,33 @@ pub fn env_unlimited_ids() -> Vec<i64> {
     parse_telegram_ids(std::env::var("UNLIMITED_TELEGRAM_IDS").ok())
 }
 
+/// Administrator Telegram IDs from the environment (owner-only access).
+pub fn env_admin_ids() -> Vec<i64> {
+    parse_telegram_ids(std::env::var("ADMIN_TELEGRAM_IDS").ok())
+}
+
+/// True when the user is listed in `ADMIN_TELEGRAM_IDS` right now.
+pub fn is_env_admin(user_id: i64) -> bool {
+    env_admin_ids().contains(&user_id)
+}
+
+/// Server-side model request limits for Telegram users from
+/// `TELEGRAM_MAX_PER_RUN` / `TELEGRAM_MAX_PER_DAY`; defaults match the
+/// built-in config defaults (20 per run, 50 per day).
+pub fn server_model_limits() -> (u32, u32) {
+    let parse = |name: &str, default: u32| -> u32 {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(default)
+    };
+    (
+        parse("TELEGRAM_MAX_PER_RUN", 20),
+        parse("TELEGRAM_MAX_PER_DAY", 50),
+    )
+}
+
 /// Parses a comma-separated Telegram ID list from an environment variable.
 fn parse_telegram_ids(value: Option<String>) -> Vec<i64> {
     value
@@ -235,6 +262,40 @@ pub fn verify_session(token: &str, secret: &str, now_unix: i64) -> Option<(i64, 
     Some((user_id, epoch))
 }
 
+/// Classified Telegram Bot API failure. `retry_after` comes from the
+/// platform's flood control, `blocked` marks recipients that will never
+/// accept messages until they unblock the bot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelegramError {
+    pub message: String,
+    pub retry_after: Option<u64>,
+    pub blocked: bool,
+}
+
+impl std::fmt::Display for TelegramError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TelegramError {}
+
+impl From<TelegramError> for String {
+    fn from(error: TelegramError) -> Self {
+        error.message
+    }
+}
+
+impl TelegramError {
+    fn transient(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retry_after: None,
+            blocked: false,
+        }
+    }
+}
+
 /// Minimal Telegram Bot API client; the token never reaches logs or errors.
 #[derive(Clone)]
 pub struct BotClient {
@@ -256,35 +317,61 @@ impl BotClient {
         })
     }
 
-    async fn call(&self, method: &str, body: Value) -> Result<Value, String> {
+    async fn call(&self, method: &str, body: Value) -> Result<Value, TelegramError> {
         let url = format!("https://api.telegram.org/bot{}/{method}", self.token);
         Self::send(self.client.post(&url).json(&body)).await
     }
 
-    async fn send(request: reqwest::RequestBuilder) -> Result<Value, String> {
+    async fn send(request: reqwest::RequestBuilder) -> Result<Value, TelegramError> {
         let mut response = request
             .send()
             .await
-            .map_err(|_| "Telegram API недоступен".to_string())?;
+            .map_err(|_| TelegramError::transient("Telegram API недоступен"))?;
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|_| "Telegram API вернул неожиданный ответ".to_string())?
+            .map_err(|_| TelegramError::transient("Telegram API вернул неожиданный ответ"))?
         {
             if bytes.len() + chunk.len() > 256 * 1024 {
-                return Err("Telegram API вернул слишком большой ответ".into());
+                return Err(TelegramError::transient(
+                    "Telegram API вернул слишком большой ответ",
+                ));
             }
             bytes.extend_from_slice(&chunk);
         }
         let value: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| "Telegram API вернул неожиданный ответ".to_string())?;
+            .map_err(|_| TelegramError::transient("Telegram API вернул неожиданный ответ"))?;
         if value.get("ok").and_then(Value::as_bool) != Some(true) {
             let description = value
                 .get("description")
                 .and_then(Value::as_str)
                 .unwrap_or("ошибка Telegram API");
-            return Err(format!("Telegram API: {description}"));
+            let lowered = description.to_lowercase();
+            let error_code = value.get("error_code").and_then(Value::as_i64);
+            let retry_after = value
+                .get("parameters")
+                .and_then(|parameters| parameters.get("retry_after"))
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    let marker = "retry after ";
+                    lowered.find(marker).and_then(|index| {
+                        lowered[index + marker.len()..]
+                            .split_whitespace()
+                            .next()
+                            .and_then(|part| part.trim_matches('.').parse::<u64>().ok())
+                    })
+                });
+            let blocked = error_code == Some(403)
+                && (lowered.contains("bot was blocked")
+                    || lowered.contains("user is deactivated")
+                    || lowered.contains("chat not found"))
+                || lowered.contains("chat not found");
+            return Err(TelegramError {
+                message: format!("Telegram API: {description}"),
+                retry_after,
+                blocked,
+            });
         }
         Ok(value.get("result").cloned().unwrap_or(Value::Null))
     }
@@ -294,7 +381,7 @@ impl BotClient {
         chat_id: i64,
         text: &str,
         markup: Option<Value>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, TelegramError> {
         let mut body = json!({"chat_id": chat_id, "text": text, "disable_web_page_preview": true});
         if let Some(markup) = markup {
             body["reply_markup"] = markup;
@@ -308,7 +395,7 @@ impl BotClient {
         photo_url: &str,
         caption: &str,
         markup: Option<Value>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, TelegramError> {
         let mut body = json!({"chat_id": chat_id, "photo": photo_url, "caption": caption});
         if let Some(markup) = markup {
             body["reply_markup"] = markup;
@@ -321,12 +408,12 @@ impl BotClient {
         chat_id: i64,
         name: String,
         csv: String,
-    ) -> Result<(), String> {
+    ) -> Result<(), TelegramError> {
         let url = format!("https://api.telegram.org/bot{}/sendDocument", self.token);
         let document = reqwest::multipart::Part::bytes(csv.into_bytes())
             .file_name(name)
             .mime_str("text/csv; charset=utf-8")
-            .map_err(|_| "Не удалось подготовить CSV".to_string())?;
+            .map_err(|_| TelegramError::transient("Не удалось подготовить CSV"))?;
         let form = reqwest::multipart::Form::new()
             .text("chat_id", chat_id.to_string())
             .part("document", document);
@@ -334,7 +421,11 @@ impl BotClient {
         Ok(())
     }
 
-    pub async fn answer_callback(&self, callback_id: &str, text: &str) -> Result<Value, String> {
+    pub async fn answer_callback(
+        &self,
+        callback_id: &str,
+        text: &str,
+    ) -> Result<Value, TelegramError> {
         self.call(
             "answerCallbackQuery",
             json!({"callback_query_id": callback_id, "text": text}),
@@ -342,7 +433,11 @@ impl BotClient {
         .await
     }
 
-    pub async fn set_webhook(&self, url: &str, secret: Option<&str>) -> Result<Value, String> {
+    pub async fn set_webhook(
+        &self,
+        url: &str,
+        secret: Option<&str>,
+    ) -> Result<Value, TelegramError> {
         let mut body = json!({
             "url": url,
             "allowed_updates": ["message", "callback_query"],
