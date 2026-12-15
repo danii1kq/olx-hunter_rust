@@ -1122,7 +1122,16 @@ async fn start_watch(
     }
     let config = load_request_config(&state, owner).await?;
     let admin = context.as_ref().is_some_and(|ctx| ctx.is_admin);
-    spawn_watch_job(&state, owner, config, options.interval_seconds, admin, None)?;
+    spawn_watch_job(
+        &state,
+        owner,
+        config,
+        options.interval_seconds,
+        admin,
+        None,
+        true,
+        None,
+    )?;
     Ok((StatusCode::ACCEPTED, Json(json!({"started": true}))))
 }
 
@@ -1134,6 +1143,8 @@ fn spawn_watch_job(
     interval_seconds: Option<u64>,
     admin: bool,
     initial_run_id: Option<i64>,
+    use_ai: bool,
+    resume_next_cycle_at: Option<String>,
 ) -> Result<(), ApiError> {
     let stop = CancellationToken::new();
     let job = begin_job(state, initial_run_id, Some(stop.clone()), owner)?;
@@ -1145,8 +1156,9 @@ fn spawn_watch_job(
         interval_seconds,
         scan_slot: Some(state.scan_slot.clone()),
         admin,
-        use_ai: true,
+        use_ai,
         initial_run_id,
+        resume_next_cycle_at,
     };
     tokio::spawn(async move {
         let result = service::run_watch(
@@ -1202,7 +1214,12 @@ async fn restore_watches(state: &AppState) {
                 let db = state.db_path.clone();
                 let owner_key = row.owner_user_id;
                 let _ = service::db_call(&db, move |connection| {
-                    storage::set_watch_inactive(connection, owner_key, Some("Доступ отозван"))?;
+                    storage::set_watch_inactive(
+                        connection,
+                        owner_key,
+                        "access_revoked",
+                        Some("Доступ отозван"),
+                    )?;
                     Ok(())
                 })
                 .await;
@@ -1216,6 +1233,7 @@ async fn restore_watches(state: &AppState) {
                 storage::set_watch_inactive(
                     connection,
                     owner_key,
+                    "error",
                     Some("Профиль наблюдения повреждён"),
                 )?;
                 Ok(())
@@ -1232,11 +1250,25 @@ async fn restore_watches(state: &AppState) {
                 || crate::telegram::is_env_admin(user_id)
         });
         let interval = Some(row.interval_seconds.clamp(15, 3600) as u64);
-        if let Err(error) = spawn_watch_job(state, owner, config, interval, admin, row.run_id) {
+        if let Err(error) = spawn_watch_job(
+            state,
+            owner,
+            config,
+            interval,
+            admin,
+            row.run_id,
+            row.use_ai,
+            row.next_cycle_at.clone(),
+        ) {
             let db = state.db_path.clone();
             let owner_key = row.owner_user_id;
             let _ = service::db_call(&db, move |connection| {
-                storage::set_watch_inactive(connection, owner_key, Some("Наблюдение не запущено"))?;
+                storage::set_watch_inactive(
+                    connection,
+                    owner_key,
+                    "error",
+                    Some("Наблюдение не запущено"),
+                )?;
                 Ok(())
             })
             .await;
@@ -1265,8 +1297,11 @@ async fn watch_state(
             "running": running,
             "run_id": row.run_id.or(job.as_ref().and_then(|job| job.run_id)),
             "interval_seconds": row.interval_seconds,
+            "use_ai": row.use_ai,
             "last_cycle_at": row.last_cycle_at,
+            "last_success_at": row.last_success_at,
             "next_cycle_at": row.next_cycle_at,
+            "last_status": row.last_status,
             "last_error": row.last_error.or(job.and_then(|job| job.error)),
             "profile": serde_json::from_str::<Value>(&row.profile).unwrap_or(Value::Null),
         }),
@@ -1275,8 +1310,11 @@ async fn watch_state(
             "running": running,
             "run_id": job.as_ref().and_then(|job| job.run_id),
             "interval_seconds": null,
+            "use_ai": null,
             "last_cycle_at": null,
+            "last_success_at": null,
             "next_cycle_at": null,
+            "last_status": null,
             "last_error": job.and_then(|job| job.error),
             "profile": null,
         }),
@@ -1455,16 +1493,8 @@ async fn resume_analysis(
             "Оставшиеся карточки требуют явного повтора",
         ));
     }
-    // Unlimited users resume immediately: a retry timestamp left by the
-    // old daily limit must not block runs started before the grant.
-    let unlimited = owner.is_some_and(|user_id| {
-        state
-            .telegram
-            .as_ref()
-            .is_some_and(|settings| settings.is_unlimited(user_id))
-    });
-    if !unlimited
-        && let Some(retry_at) = &run.analysis_retry_at
+    // Provider cooldown applies to everyone, including unlimited users.
+    if let Some(retry_at) = &run.analysis_retry_at
         && let Ok(until) = chrono::DateTime::parse_from_rfc3339(retry_at)
         && until > chrono::Utc::now()
     {
@@ -1733,14 +1763,16 @@ pub async fn serve(root: PathBuf, bind: &str) -> anyhow::Result<()> {
             tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
         }
     });
-    // Durable outbox worker: drains due Telegram deliveries with backoff.
+    // Single durable outbox worker: atomically claims due Telegram
+    // deliveries, retries with backoff and rechecks access/version.
     let delivery_db = db_path;
+    let worker_id = format!("telegram-worker-{}", uuid::Uuid::new_v4().simple());
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            match crate::notify::deliver_outbox(&delivery_db, None).await {
+            match crate::notify::deliver_outbox(&delivery_db, None, &worker_id).await {
                 Ok(0) => {}
                 Ok(_) => {}
                 Err(error) => eprintln!("Ошибка доставки уведомлений: {error}"),

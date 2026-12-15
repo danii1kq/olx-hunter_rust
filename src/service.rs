@@ -281,6 +281,17 @@ pub async fn run_scan(
     } else {
         None
     };
+    if use_ai {
+        // Resume cards paused only by temporary provider limits straight
+        // from SQLite, even when they are no longer on the first pages.
+        let pending = db_call(&db_path, move |connection| {
+            Ok(storage::pending_retry_listing_ids(connection, run_id)?)
+        })
+        .await?;
+        for listing_id in pending {
+            let _ = queue_tx.send(listing_id);
+        }
+    }
 
     let mut processed = 0usize;
     let mut fingerprints: HashSet<String> = HashSet::new();
@@ -1232,6 +1243,9 @@ pub struct WatchOptions {
     pub use_ai: bool,
     /// Run to continue when restoring a saved watch after a restart.
     pub initial_run_id: Option<i64>,
+    /// Saved next-cycle timestamp; a restored watch waits for it instead of
+    /// running immediately.
+    pub resume_next_cycle_at: Option<String>,
 }
 
 impl Default for WatchOptions {
@@ -1242,6 +1256,7 @@ impl Default for WatchOptions {
             admin: false,
             use_ai: true,
             initial_run_id: None,
+            resume_next_cycle_at: None,
         }
     }
 }
@@ -1271,8 +1286,16 @@ pub async fn run_watch(
         let db = db_path.clone();
         let profile = profile.clone();
         let initial_run_id = options.initial_run_id;
+        let use_ai = options.use_ai;
         db_call(&db, move |connection| {
-            storage::save_watch(connection, owner_key, initial_run_id, &profile, interval)?;
+            storage::save_watch(
+                connection,
+                owner_key,
+                initial_run_id,
+                &profile,
+                interval,
+                use_ai,
+            )?;
             Ok(())
         })
         .await?;
@@ -1289,16 +1312,18 @@ pub async fn run_watch(
         interval,
     )
     .await;
-    // A normal stop, revoked access or fatal error all deactivate the
-    // saved watch; access revocation keeps its specific last_error.
+    let status = match &result {
+        Ok(status) => *status,
+        Err(_) => "error",
+    };
     let error_text = result.as_ref().err().map(|error| error.to_string());
     let db = db_path;
     let _ = db_call(&db, move |connection| {
-        storage::set_watch_inactive(connection, owner_key, error_text.as_deref())?;
+        storage::set_watch_inactive(connection, owner_key, status, error_text.as_deref())?;
         Ok(())
     })
     .await;
-    result
+    result.map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1312,10 +1337,94 @@ async fn watch_loop(
     options: WatchOptions,
     owner_user_id: Option<i64>,
     interval: u64,
-) -> Result<(), ServiceError> {
+) -> Result<&'static str, ServiceError> {
     let owner_key = owner_user_id.unwrap_or(0);
     let mut run_id: Option<i64> = options.initial_run_id;
+    let mut first_cycle = true;
+    let mut exit_status: &'static str = "stopped";
     while !stop.is_cancelled() {
+        if first_cycle {
+            first_cycle = false;
+            // A restored watch honours its saved schedule instead of
+            // running an extra cycle immediately after startup.
+            if let Some(next_at) = options.resume_next_cycle_at.as_deref()
+                && let Ok(due) = DateTime::parse_from_rfc3339(next_at)
+            {
+                let due = due.with_timezone(&Utc);
+                let now = Utc::now();
+                if due > now {
+                    progress(Progress {
+                        phase: Some("watching".into()),
+                        run_id,
+                        ..Default::default()
+                    });
+                    let wait = (due - now)
+                        .to_std()
+                        .unwrap_or_else(|_| std::time::Duration::from_secs(0));
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                }
+            }
+        }
+        if stop.is_cancelled() {
+            break;
+        }
+        // Provider rate limiting applies to every watch owner, including
+        // unlimited ones, and persists in runs.analysis_retry_at between
+        // cycles: skip model work until the cooldown expires.
+        if let Some(id) = run_id {
+            let retry_at = db_call(&db_path, move |connection| {
+                Ok(storage::find_run(connection, id)?.and_then(|run| run.analysis_retry_at))
+            })
+            .await?;
+            if let Some(retry_at) = retry_at
+                && let Ok(until) = DateTime::parse_from_rfc3339(&retry_at)
+                && until.with_timezone(&Utc) > Utc::now()
+            {
+                let now = Utc::now();
+                let until_utc = until.with_timezone(&Utc);
+                let wait = (until_utc - now)
+                    .to_std()
+                    .unwrap_or_else(|_| std::time::Duration::from_secs(1))
+                    .min(std::time::Duration::from_secs(interval))
+                    .max(std::time::Duration::from_secs(1));
+                let next_at = (now
+                    + chrono::Duration::from_std(wait)
+                        .unwrap_or_else(|_| chrono::Duration::seconds(interval as i64)))
+                .to_rfc3339_opts(SecondsFormat::Micros, false);
+                let message = format!("Сервис модели ограничивает запросы до {retry_at}");
+                progress(Progress {
+                    phase: Some("watching".into()),
+                    run_id: Some(id),
+                    error: Some(message.clone()),
+                    ..Default::default()
+                });
+                let db = db_path.clone();
+                let cycle_at = now.to_rfc3339_opts(SecondsFormat::Micros, false);
+                let error_text = message.clone();
+                let _ = db_call(&db, move |connection| {
+                    storage::update_watch_cycle(
+                        connection,
+                        owner_key,
+                        Some(id),
+                        &cycle_at,
+                        None,
+                        Some(&next_at),
+                        Some(&error_text),
+                        "rate_limited",
+                    )?;
+                    Ok(())
+                })
+                .await;
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                continue;
+            }
+        }
         let permit = if let Some(slot) = &options.scan_slot {
             progress(Progress {
                 phase: Some("queued".into()),
@@ -1337,10 +1446,17 @@ async fn watch_loop(
             })
             .await?;
             if !allowed || stop.is_cancelled() {
+                drop(permit);
                 if !allowed {
+                    exit_status = "access_revoked";
                     let db = db_path.clone();
                     let _ = db_call(&db, move |connection| {
-                        storage::set_watch_inactive(connection, owner_key, Some("Доступ отозван"))?;
+                        storage::set_watch_inactive(
+                            connection,
+                            owner_key,
+                            "access_revoked",
+                            Some("Доступ отозван"),
+                        )?;
                         Ok(())
                     })
                     .await;
@@ -1376,6 +1492,16 @@ async fn watch_loop(
                 } else {
                     None
                 };
+                let last_status = if outcome.partial {
+                    "partial"
+                } else {
+                    "completed"
+                };
+                let success_at = if outcome.partial {
+                    None
+                } else {
+                    Some(cycle_at.clone())
+                };
                 let db = db_path.clone();
                 let _ = db_call(&db, move |connection| {
                     storage::update_watch_cycle(
@@ -1383,8 +1509,10 @@ async fn watch_loop(
                         owner_key,
                         run_id,
                         &cycle_at,
+                        success_at.as_deref(),
                         Some(&next_at),
                         cycle_error.as_deref(),
+                        last_status,
                     )?;
                     Ok(())
                 })
@@ -1419,7 +1547,7 @@ async fn watch_loop(
         watch: Some(false),
         ..Default::default()
     });
-    Ok(())
+    Ok(exit_status)
 }
 
 /// Continues the saved analysis queue of one run.
@@ -1440,11 +1568,7 @@ pub async fn resume_analysis(
         // limits) still carry old budgets in their stored profile; apply
         // the current server-managed limits, keeping unlimited exemptions.
         crate::telegram::apply_server_model_limits(run.owner_user_id, &mut config);
-        let unlimited = run
-            .owner_user_id
-            .is_some_and(|user_id| crate::telegram::env_unlimited_ids().contains(&user_id));
-        if !unlimited
-            && let Some(retry_at) = &run.analysis_retry_at
+        if let Some(retry_at) = &run.analysis_retry_at
             && let Ok(retry_at) = DateTime::parse_from_rfc3339(retry_at)
             && retry_at.with_timezone(&Utc) > Utc::now()
         {
@@ -1899,6 +2023,17 @@ mod tests {
         let db_path = dir.path().join("data/hunter.sqlite3");
         prepare_database(db_path.clone(), false).await.unwrap();
         let run_id = seed_limited_run(&db_path, 42).await;
+        // Budget bypass is about old per-run/per-day limits; provider
+        // cooldown is tested separately and applies to unlimited too.
+        db_call(&db_path, move |connection| {
+            connection.execute(
+                "UPDATE runs SET analysis_retry_at=NULL WHERE id=?",
+                [run_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
         let mock = analyser();
         // SAFETY: only this test (owner 42) depends on the variable; the
         // limited-owner test uses 43, which is never listed here.
@@ -1908,6 +2043,20 @@ mod tests {
         let (partial, _) = outcome.unwrap();
         assert!(!partial);
         assert_eq!(mock.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn provider_cooldown_applies_to_unlimited_owner_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data/hunter.sqlite3");
+        prepare_database(db_path.clone(), false).await.unwrap();
+        let run_id = seed_limited_run(&db_path, 42).await;
+        // SAFETY: owner 42 is only used by unlimited tests here.
+        unsafe { std::env::set_var("UNLIMITED_TELEGRAM_IDS", "42") };
+        let result = resume_analysis(db_path, run_id, false, analyser(), None).await;
+        unsafe { std::env::remove_var("UNLIMITED_TELEGRAM_IDS") };
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("ограничивает запросы"), "{error}");
     }
 
     #[tokio::test]
@@ -1961,6 +2110,7 @@ mod tests {
                     admin: false,
                     use_ai: true,
                     initial_run_id: None,
+                    resume_next_cycle_at: None,
                 },
                 Some(owner),
             ))
@@ -2274,5 +2424,169 @@ mod tests {
                 "attempt rows for max_per_run={max_per_run}"
             );
         }
+    }
+
+    struct OnceCollector {
+        calls: AtomicUsize,
+    }
+
+    impl Collector for OnceCollector {
+        fn collect(
+            &self,
+            _config: Config,
+            _options: CollectOptions,
+            sink: mpsc::UnboundedSender<Collected>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SearchResult> + Send>> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = sink.send(Collected {
+                    listing: Listing {
+                        url: "https://www.olx.kz/d/obyavlenie/paused-ID77.html".into(),
+                        title: "ThinkPad T14".into(),
+                        price_kzt: Some(150_000),
+                        city: Some("Алматы".into()),
+                        published_at: Some(Utc::now()),
+                        description: "Рабочий ноутбук".into(),
+                        ..Default::default()
+                    },
+                    reason: None,
+                });
+            }
+            Box::pin(async { SearchResult::default() })
+        }
+    }
+
+    struct CooldownAnalyser {
+        calls: AtomicUsize,
+        retry_at: String,
+        call_times: Mutex<Vec<Instant>>,
+    }
+
+    impl Analyser for CooldownAnalyser {
+        fn analyse(&self, _payload: Value, _model: String, _with_images: bool) -> AnalyseFuture {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.call_times.lock().unwrap().push(Instant::now());
+            let retry_at = self.retry_at.clone();
+            Box::pin(async move {
+                if call == 0 {
+                    Err(AnalysisError::RateLimited {
+                        retry_at: Some(retry_at),
+                    })
+                } else {
+                    Ok(Analysis {
+                        score: 8,
+                        confidence: Some(8),
+                        summary: "ok".into(),
+                        pros: vec![],
+                        risks: vec![],
+                        verdict: Verdict::Inspect,
+                        matched_requirements: vec![],
+                        missing_information: vec![],
+                        questions_to_seller: vec![],
+                        photo_findings: vec![],
+                    })
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_respects_provider_cooldown_and_resumes_queue_from_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data/hunter.sqlite3");
+        prepare_database(db_path.clone(), false).await.unwrap();
+        let retry_at = (Utc::now() + chrono::Duration::seconds(2)).to_rfc3339();
+        let analyser = Arc::new(CooldownAnalyser {
+            calls: AtomicUsize::new(0),
+            retry_at,
+            call_times: Mutex::new(Vec::new()),
+        });
+        let collector = Arc::new(OnceCollector {
+            calls: AtomicUsize::new(0),
+        });
+        let stop = CancellationToken::new();
+        let mut watch_config = config();
+        watch_config.ai.fallback_model = None;
+        let handle = tokio::spawn(run_watch(
+            watch_config,
+            db_path.clone(),
+            collector,
+            analyser.clone(),
+            None,
+            stop.clone(),
+            WatchOptions {
+                interval_seconds: Some(1),
+                ..Default::default()
+            },
+            None,
+        ));
+        for _ in 0..240 {
+            if analyser.calls.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        stop.cancel();
+        handle.await.unwrap().unwrap();
+        assert!(
+            analyser.calls.load(Ordering::SeqCst) >= 2,
+            "paused card was not resumed from SQLite after cooldown"
+        );
+        let times = analyser.call_times.lock().unwrap().clone();
+        let delta = times[1].duration_since(times[0]);
+        assert!(
+            delta >= std::time::Duration::from_millis(1500),
+            "provider cooldown was ignored between watch cycles: {delta:?}, calls={}",
+            times.len()
+        );
+        let connection = storage::connect(&db_path).unwrap();
+        let (result, pending): (Option<String>, i64) = connection
+            .query_row(
+                "SELECT result, CASE WHEN analysis_input IS NOT NULL AND result IS NULL THEN 1 ELSE 0 END
+                 FROM run_items WHERE listing_id=(SELECT id FROM listings WHERE olx_id='77')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(result.is_some());
+        assert_eq!(pending, 0);
+    }
+
+    #[tokio::test]
+    async fn restored_watch_waits_for_saved_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data/hunter.sqlite3");
+        prepare_database(db_path.clone(), false).await.unwrap();
+        let collector = Arc::new(MockCollector {
+            calls: AtomicUsize::new(0),
+            seen_known: Mutex::new(Vec::new()),
+        });
+        let stop = CancellationToken::new();
+        let next_at = (Utc::now() + chrono::Duration::seconds(60)).to_rfc3339();
+        let handle = tokio::spawn(run_watch(
+            config(),
+            db_path.clone(),
+            collector.clone(),
+            analyser(),
+            None,
+            stop.clone(),
+            WatchOptions {
+                interval_seconds: Some(60),
+                resume_next_cycle_at: Some(next_at),
+                ..Default::default()
+            },
+            None,
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert_eq!(
+            collector.calls.load(Ordering::SeqCst),
+            0,
+            "restored watch ran before its saved next_cycle_at"
+        );
+        stop.cancel();
+        handle.await.unwrap().unwrap();
+        let connection = storage::connect(&db_path).unwrap();
+        let row = storage::watch_for(&connection, 0).unwrap().unwrap();
+        assert!(!row.active);
+        assert_eq!(row.last_status, "stopped");
     }
 }

@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::listing::{Listing, olx_id};
 use sha2::{Digest, Sha256};
 
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 const BASE_SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS listings (
@@ -173,9 +173,9 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
         .unwrap_or(false);
     if had_listings {
         let suffix = if version == 0 {
-            ".pre-web.bak"
+            ".pre-web.bak".to_string()
         } else {
-            ".pre-queue.bak"
+            format!(".v{version}.bak")
         };
         let backup_path = path.with_file_name(format!(
             "{}{}",
@@ -183,14 +183,7 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
             suffix
         ));
         if !backup_path.exists() {
-            let temporary = backup_path.with_extension("bak.tmp");
-            if temporary.exists() {
-                std::fs::remove_file(&temporary)
-                    .map_err(|error| StorageError::Message(error.to_string()))?;
-            }
-            connection.execute("VACUUM INTO ?1", [temporary.to_string_lossy().as_ref()])?;
-            std::fs::rename(&temporary, &backup_path)
-                .map_err(|error| StorageError::Message(error.to_string()))?;
+            backup_with_check(&connection, &backup_path)?;
         }
     }
     connection.pragma_update(None, "journal_mode", "WAL")?;
@@ -299,6 +292,55 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
         )?;
         transaction.execute(
             "CREATE INDEX IF NOT EXISTS attempts_started_at ON attempts(started_at)",
+            [],
+        )?;
+        for (table, column, definition) in [
+            ("telegram_outbox", "locked_by", "TEXT"),
+            ("telegram_outbox", "locked_until", "TEXT"),
+            ("watches", "use_ai", "INTEGER NOT NULL DEFAULT 1"),
+            ("watches", "last_success_at", "TEXT"),
+            ("watches", "last_status", "TEXT NOT NULL DEFAULT ''"),
+        ] {
+            if !column_exists(&transaction, table, column)? {
+                transaction.execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+                    [],
+                )?;
+            }
+        }
+        // v8 -> v9 data migration: backfill version history from existing
+        // run snapshots and last delivered prices from confirmed sends.
+        // NOT EXISTS / OR IGNORE keep a repeated migration duplicate-free.
+        transaction.execute(
+            "INSERT INTO listing_history(listing_id,run_id,recorded_at,price_kzt,snapshot,result,included,reason)
+             SELECT i.listing_id, i.run_id,
+                    COALESCE(r.started_at, strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                    json_extract(i.snapshot, '$.price_kzt'),
+                    i.snapshot, i.result, i.included, i.reason
+             FROM run_items i LEFT JOIN runs r ON r.id=i.run_id
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM listing_history h
+                 WHERE h.listing_id=i.listing_id
+                   AND h.run_id=i.run_id
+                   AND h.snapshot=i.snapshot
+             )
+             ORDER BY i.run_id, i.rowid",
+            [],
+        )?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO delivered_listings(recipient_user_id, listing_id, price_kzt, delivered_at)
+             SELECT o.recipient_user_id, o.listing_id,
+                    COALESCE(o.price_kzt, json_extract(i.snapshot, '$.price_kzt')),
+                    o.updated_at
+             FROM telegram_outbox o
+             JOIN run_items i ON i.run_id=o.run_id AND i.listing_id=o.listing_id
+             WHERE o.status='sent' AND o.listing_id IS NOT NULL
+               AND o.id=(
+                   SELECT max(o2.id) FROM telegram_outbox o2
+                   WHERE o2.recipient_user_id=o.recipient_user_id
+                     AND o2.listing_id=o.listing_id
+                     AND o2.status='sent'
+               )",
             [],
         )?;
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -755,8 +797,13 @@ pub struct WatchRow {
     pub profile: String,
     pub interval_seconds: i64,
     pub active: bool,
+    pub use_ai: bool,
     pub last_cycle_at: Option<String>,
+    pub last_success_at: Option<String>,
     pub next_cycle_at: Option<String>,
+    /// `running`, `completed`, `partial`, `rate_limited`, `stopped`,
+    /// `access_revoked` or `error`.
+    pub last_status: String,
     pub last_error: Option<String>,
 }
 
@@ -770,29 +817,41 @@ fn watch_from_row(row: &Row<'_>) -> rusqlite::Result<WatchRow> {
         last_cycle_at: row.get(5)?,
         next_cycle_at: row.get(6)?,
         last_error: row.get(7)?,
+        use_ai: row.get::<_, i64>(8)? != 0,
+        last_success_at: row.get(9)?,
+        last_status: row.get(10)?,
     })
 }
 
-/// Creates or reactivates the watch row for one owner.
+const WATCH_SELECT: &str = "SELECT owner_user_id, run_id, profile, interval_seconds, active,
+        last_cycle_at, next_cycle_at, last_error, use_ai, last_success_at, last_status
+ FROM watches ";
+
+/// Creates or reactivates the watch row for one owner. Existing schedule
+/// fields (`next_cycle_at`, `last_success_at`) are kept when a saved watch
+/// is restored after a restart.
+#[allow(clippy::too_many_arguments)]
 pub fn save_watch(
     connection: &Connection,
     owner_key: i64,
     run_id: Option<i64>,
     profile: &str,
     interval_seconds: u64,
+    use_ai: bool,
 ) -> StorageResult<()> {
     let now = timestamp();
     connection.execute(
-        "INSERT INTO watches(owner_user_id,run_id,profile,interval_seconds,active,last_cycle_at,next_cycle_at,last_error,created_at,updated_at)
-         VALUES (?,?,?,?,1,NULL,NULL,NULL,?,?)
+        "INSERT INTO watches(owner_user_id,run_id,profile,interval_seconds,active,use_ai,last_cycle_at,last_success_at,next_cycle_at,last_error,last_status,created_at,updated_at)
+         VALUES (?,?,?,?,1,?,NULL,NULL,NULL,NULL,'running',?,?)
          ON CONFLICT(owner_user_id) DO UPDATE SET run_id=excluded.run_id, profile=excluded.profile,
-            interval_seconds=excluded.interval_seconds, active=1, next_cycle_at=NULL, last_error=NULL,
-            updated_at=excluded.updated_at",
+            interval_seconds=excluded.interval_seconds, active=1, use_ai=excluded.use_ai,
+            last_error=NULL, last_status='running', updated_at=excluded.updated_at",
         params![
             owner_key,
             run_id,
             profile,
             interval_seconds as i64,
+            i64::from(use_ai),
             now,
             now
         ],
@@ -800,23 +859,30 @@ pub fn save_watch(
     Ok(())
 }
 
-/// Records one finished watch cycle: last success time and next check.
+/// Records one finished watch cycle: last run time, last successful time,
+/// next check, error and status (`completed`, `partial`, `rate_limited`).
+#[allow(clippy::too_many_arguments)]
 pub fn update_watch_cycle(
     connection: &Connection,
     owner_key: i64,
     run_id: Option<i64>,
     last_cycle_at: &str,
+    last_success_at: Option<&str>,
     next_cycle_at: Option<&str>,
     last_error: Option<&str>,
+    last_status: &str,
 ) -> StorageResult<()> {
     connection.execute(
-        "UPDATE watches SET run_id=?, last_cycle_at=?, next_cycle_at=?, last_error=?, updated_at=?
+        "UPDATE watches SET run_id=?, last_cycle_at=?, last_success_at=COALESCE(?, last_success_at),
+            next_cycle_at=?, last_error=?, last_status=?, updated_at=?
          WHERE owner_user_id=?",
         params![
             run_id,
             last_cycle_at,
+            last_success_at,
             next_cycle_at,
             last_error,
+            last_status,
             timestamp(),
             owner_key
         ],
@@ -824,16 +890,17 @@ pub fn update_watch_cycle(
     Ok(())
 }
 
-/// Stops a saved watch (user stop, revoked access or fatal error).
+/// Stops a saved watch (manual stop, revoked access or fatal error).
 pub fn set_watch_inactive(
     connection: &Connection,
     owner_key: i64,
+    status: &str,
     error: Option<&str>,
 ) -> StorageResult<()> {
     connection.execute(
-        "UPDATE watches SET active=0, next_cycle_at=NULL,
+        "UPDATE watches SET active=0, next_cycle_at=NULL, last_status=?,
             last_error=COALESCE(?, last_error), updated_at=? WHERE owner_user_id=?",
-        params![error, timestamp(), owner_key],
+        params![status, error, timestamp(), owner_key],
     )?;
     Ok(())
 }
@@ -841,9 +908,7 @@ pub fn set_watch_inactive(
 pub fn watch_for(connection: &Connection, owner_key: i64) -> StorageResult<Option<WatchRow>> {
     Ok(connection
         .query_row(
-            "SELECT owner_user_id, run_id, profile, interval_seconds, active,
-                    last_cycle_at, next_cycle_at, last_error
-             FROM watches WHERE owner_user_id=?",
+            &format!("{WATCH_SELECT} WHERE owner_user_id=?"),
             [owner_key],
             watch_from_row,
         )
@@ -851,11 +916,9 @@ pub fn watch_for(connection: &Connection, owner_key: i64) -> StorageResult<Optio
 }
 
 pub fn active_watches(connection: &Connection) -> StorageResult<Vec<WatchRow>> {
-    let mut statement = connection.prepare(
-        "SELECT owner_user_id, run_id, profile, interval_seconds, active,
-                last_cycle_at, next_cycle_at, last_error
-         FROM watches WHERE active=1 ORDER BY owner_user_id",
-    )?;
+    let mut statement = connection.prepare(&format!(
+        "{WATCH_SELECT} WHERE active=1 ORDER BY owner_user_id"
+    ))?;
     let rows = statement
         .query_map([], watch_from_row)?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1096,6 +1159,22 @@ pub fn find_run(connection: &Connection, run_id: i64) -> StorageResult<Option<Ru
 pub fn pending_listing_ids(connection: &Connection, run_id: i64) -> StorageResult<Vec<i64>> {
     let mut statement = connection.prepare(
         "SELECT listing_id FROM run_items WHERE run_id=? AND analysis_input IS NOT NULL ORDER BY rowid",
+    )?;
+    let rows = statement
+        .query_map([run_id], |row| row.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Pending cards paused only by temporary provider limits (not the ones
+/// waiting for explicit manual retry). Used by watch cycles to resume the
+/// saved queue even when the card is no longer on the first feed pages.
+pub fn pending_retry_listing_ids(connection: &Connection, run_id: i64) -> StorageResult<Vec<i64>> {
+    let mut statement = connection.prepare(
+        "SELECT listing_id FROM run_items
+         WHERE run_id=? AND analysis_input IS NOT NULL AND result IS NULL
+           AND reason='analysis_pending'
+         ORDER BY rowid",
     )?;
     let rows = statement
         .query_map([run_id], |row| row.get(0))?
@@ -1850,6 +1929,8 @@ pub struct OutboxRow {
     pub attempts: i64,
     pub next_attempt_at: Option<String>,
     pub price_kzt: Option<i64>,
+    pub locked_by: Option<String>,
+    pub locked_until: Option<String>,
 }
 
 /// Queues a delivery unless the same user+analysis was already queued.
@@ -1913,38 +1994,65 @@ pub fn outbox_status(
         .optional()?)
 }
 
-/// Due rows (pending or failed and past their backoff), oldest first.
-pub fn due_outbox(
-    connection: &Connection,
+/// Atomically claims due deliveries for one worker: pending/failed rows
+/// past their backoff and stale `sending` rows whose lease expired. The
+/// claim runs in an IMMEDIATE transaction, so two workers can never take
+/// the same row.
+pub fn claim_due_outbox(
+    connection: &mut Connection,
+    worker_id: &str,
     run_id: Option<i64>,
     limit: i64,
 ) -> StorageResult<Vec<OutboxRow>> {
     let now = timestamp();
-    let mut statement = connection.prepare(
-        "SELECT id, recipient_user_id, analysis_key, run_id, listing_id, status,
-                telegram_message_id, attempts, next_attempt_at, price_kzt
-         FROM telegram_outbox
-         WHERE status IN ('pending', 'failed')
-           AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
-           AND (? IS NULL OR run_id = ?)
-         ORDER BY id LIMIT ?",
-    )?;
-    let rows = statement
-        .query_map(params![now, run_id, run_id, limit], |row| {
-            Ok(OutboxRow {
-                id: row.get(0)?,
-                recipient_user_id: row.get(1)?,
-                analysis_key: row.get(2)?,
-                run_id: row.get(3)?,
-                listing_id: row.get(4)?,
-                status: row.get(5)?,
-                telegram_message_id: row.get(6)?,
-                attempts: row.get(7)?,
-                next_attempt_at: row.get(8)?,
-                price_kzt: row.get(9)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    let lease =
+        (Utc::now() + chrono::Duration::seconds(300)).to_rfc3339_opts(SecondsFormat::Micros, false);
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut rows: Vec<OutboxRow> = {
+        let mut statement = transaction.prepare(
+            "SELECT id, recipient_user_id, analysis_key, run_id, listing_id, status,
+                    telegram_message_id, attempts, next_attempt_at, price_kzt,
+                    locked_by, locked_until
+             FROM telegram_outbox
+             WHERE (
+                    (status IN ('pending', 'failed')
+                     AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
+                 OR (status = 'sending' AND (locked_until IS NULL OR locked_until <= ?))
+             )
+             AND (? IS NULL OR run_id = ?)
+             ORDER BY id LIMIT ?",
+        )?;
+        statement
+            .query_map(params![now, now, run_id, run_id, limit], |row| {
+                Ok(OutboxRow {
+                    id: row.get(0)?,
+                    recipient_user_id: row.get(1)?,
+                    analysis_key: row.get(2)?,
+                    run_id: row.get(3)?,
+                    listing_id: row.get(4)?,
+                    status: row.get(5)?,
+                    telegram_message_id: row.get(6)?,
+                    attempts: row.get(7)?,
+                    next_attempt_at: row.get(8)?,
+                    price_kzt: row.get(9)?,
+                    locked_by: row.get(10)?,
+                    locked_until: row.get(11)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for row in &mut rows {
+        transaction.execute(
+            "UPDATE telegram_outbox SET status='sending', locked_by=?, locked_until=?, updated_at=?
+             WHERE id=?",
+            params![worker_id, lease, now, row.id],
+        )?;
+        row.status = "sending".into();
+        row.locked_by = Some(worker_id.to_string());
+        row.locked_until = Some(lease.clone());
+    }
+    transaction.commit()?;
     Ok(rows)
 }
 
@@ -1963,7 +2071,8 @@ pub fn mark_outbox_sent(
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     transaction.execute(
         "UPDATE telegram_outbox SET status='sent', telegram_message_id=?,
-            attempts=attempts+1, last_error=NULL, next_attempt_at=NULL, updated_at=?
+            attempts=attempts+1, last_error=NULL, next_attempt_at=NULL,
+            locked_by=NULL, locked_until=NULL, updated_at=?
          WHERE id=?",
         params![telegram_message_id, now, outbox_id],
     )?;
@@ -2014,7 +2123,8 @@ pub fn record_outbox_failure(
     if blocked {
         connection.execute(
             "UPDATE telegram_outbox SET status='blocked', attempts=?, last_error=?,
-                next_attempt_at=NULL, updated_at=? WHERE id=?",
+                next_attempt_at=NULL, locked_by=NULL, locked_until=NULL, updated_at=?
+             WHERE id=?",
             params![next_attempt, error, timestamp(), outbox_id],
         )?;
     } else {
@@ -2023,7 +2133,7 @@ pub fn record_outbox_failure(
             .unwrap_or_else(|| retry_delay_seconds(next_attempt));
         connection.execute(
             "UPDATE telegram_outbox SET status='failed', attempts=?, last_error=?,
-                next_attempt_at=?, updated_at=? WHERE id=?",
+                next_attempt_at=?, locked_by=NULL, locked_until=NULL, updated_at=? WHERE id=?",
             params![
                 next_attempt,
                 error,
@@ -2043,7 +2153,8 @@ pub fn block_outbox_recipient(
     reason: &str,
 ) -> StorageResult<usize> {
     let changed = connection.execute(
-        "UPDATE telegram_outbox SET status='blocked', last_error=?, updated_at=?
+        "UPDATE telegram_outbox SET status='blocked', last_error=?,
+            locked_by=NULL, locked_until=NULL, updated_at=?
          WHERE recipient_user_id=? AND status IN ('pending', 'failed')",
         params![reason, timestamp(), recipient_user_id],
     )?;
@@ -2294,14 +2405,51 @@ pub fn daily_backup(
 
 /// Writes a consistent SQLite backup to `path` via `VACUUM INTO`.
 pub fn backup_to(connection: &Connection, path: &Path) -> StorageResult<()> {
+    backup_with_check(connection, path)
+}
+
+/// VACUUM INTO a temporary sibling, verify SQLite integrity of the copy,
+/// and only then atomically publish it at `path`.
+fn backup_with_check(connection: &Connection, path: &Path) -> StorageResult<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| StorageError::Message(error.to_string()))?;
     }
+    let temporary = path.with_extension("tmp");
+    if temporary.exists() {
+        std::fs::remove_file(&temporary)
+            .map_err(|error| StorageError::Message(error.to_string()))?;
+    }
+    connection.execute("VACUUM INTO ?1", [temporary.to_string_lossy().as_ref()])?;
+    let check = match Connection::open(&temporary) {
+        Ok(check) => check,
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(StorageError::Message(format!(
+                "резервная копия не открывается: {error}"
+            )));
+        }
+    };
+    let integrity: String = check
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&temporary);
+            StorageError::Message(format!("проверка резервной копии не удалась: {error}"))
+        })?;
+    drop(check);
+    if !integrity.eq_ignore_ascii_case("ok") {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(StorageError::Message(format!(
+            "резервная копия повреждена: {integrity}"
+        )));
+    }
     if path.exists() {
         std::fs::remove_file(path).map_err(|error| StorageError::Message(error.to_string()))?;
     }
-    connection.execute("VACUUM INTO ?1", [path.to_string_lossy().as_ref()])?;
+    std::fs::rename(&temporary, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        StorageError::Message(error.to_string())
+    })?;
     Ok(())
 }
 
@@ -2763,7 +2911,7 @@ mod tests {
         );
         assert_eq!(unnotified_items(&connection, run_id).unwrap().len(), 1);
 
-        let due = due_outbox(&connection, Some(run_id), 10).unwrap();
+        let due = claim_due_outbox(&mut connection, "worker-a", Some(run_id), 10).unwrap();
         assert_eq!(due.len(), 1);
         record_outbox_failure(&connection, due[0].id, "timeout", false, None).unwrap();
         assert_eq!(
@@ -2772,7 +2920,7 @@ mod tests {
         );
         // Backoff keeps the row out of the next immediate pass.
         assert!(
-            due_outbox(&connection, Some(run_id), 10)
+            claim_due_outbox(&mut connection, "worker-a", Some(run_id), 10)
                 .unwrap()
                 .is_empty()
         );
@@ -2788,7 +2936,12 @@ mod tests {
                 [],
             )
             .unwrap();
-        assert_eq!(due_outbox(&connection, None, 10).unwrap().len(), 1);
+        assert_eq!(
+            claim_due_outbox(&mut connection, "worker-a", None, 10)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -2798,7 +2951,9 @@ mod tests {
         let mut connection = connect(&path).unwrap();
         let (run_id, listing_id) = seed_included_item(&mut connection);
         enqueue_outbox(&connection, 42, "key-1", run_id, listing_id, Some(170_000)).unwrap();
-        let row = due_outbox(&connection, None, 10).unwrap().remove(0);
+        let row = claim_due_outbox(&mut connection, "worker-a", None, 10)
+            .unwrap()
+            .remove(0);
         record_outbox_failure(
             &connection,
             row.id,
@@ -2807,7 +2962,11 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(due_outbox(&connection, None, 10).unwrap().is_empty());
+        assert!(
+            claim_due_outbox(&mut connection, "worker-a", None, 10)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             outbox_status(&connection, 42, "key-1").unwrap().as_deref(),
             Some("blocked")
@@ -2823,7 +2982,7 @@ mod tests {
 
         // Fresh row: confirm delivery atomically and mark the run item.
         enqueue_outbox(&connection, 43, "key-2", run_id, listing_id, Some(150_000)).unwrap();
-        let row = due_outbox(&connection, Some(run_id), 10)
+        let row = claim_due_outbox(&mut connection, "worker-a", Some(run_id), 10)
             .unwrap()
             .into_iter()
             .find(|row| row.recipient_user_id == 43)
@@ -2833,7 +2992,11 @@ mod tests {
             outbox_status(&connection, 43, "key-2").unwrap().as_deref(),
             Some("sent")
         );
-        assert!(due_outbox(&connection, None, 10).unwrap().is_empty());
+        assert!(
+            claim_due_outbox(&mut connection, "worker-a", None, 10)
+                .unwrap()
+                .is_empty()
+        );
         assert!(unnotified_items(&connection, run_id).unwrap().is_empty());
         assert_eq!(
             last_delivered_price(&connection, 43, listing_id).unwrap(),
@@ -2850,6 +3013,106 @@ mod tests {
         assert!(
             !enqueue_outbox(&connection, 43, "key-2", run_id, listing_id, Some(150_000)).unwrap()
         );
+    }
+
+    #[test]
+    fn outbox_claim_is_atomic_and_recovers_expired_leases() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let mut connection = connect(&path).unwrap();
+        let (run_id, listing_id) = seed_included_item(&mut connection);
+        enqueue_outbox(&connection, 42, "key-1", run_id, listing_id, Some(170_000)).unwrap();
+        let first = claim_due_outbox(&mut connection, "worker-1", None, 10).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].status, "sending");
+        assert_eq!(first[0].locked_by.as_deref(), Some("worker-1"));
+        assert!(first[0].locked_until.is_some());
+        // A second concurrent worker cannot claim the same row.
+        let second = claim_due_outbox(&mut connection, "worker-2", None, 10).unwrap();
+        assert!(second.is_empty());
+        assert_eq!(
+            outbox_status(&connection, 42, "key-1").unwrap().as_deref(),
+            Some("sending")
+        );
+        // Once the lease expires, another worker may reclaim the stuck row.
+        connection
+            .execute(
+                "UPDATE telegram_outbox SET locked_until='2000-01-01T00:00:00.000000+00:00'",
+                [],
+            )
+            .unwrap();
+        let recovered = claim_due_outbox(&mut connection, "worker-2", None, 10).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].locked_by.as_deref(), Some("worker-2"));
+        // Confirmation clears lease fields and sets terminal status.
+        mark_outbox_sent(&mut connection, recovered[0].id, 55, run_id, listing_id).unwrap();
+        let (status, locked_by, locked_until): (String, Option<String>, Option<String>) =
+            connection
+                .query_row(
+                    "SELECT status, locked_by, locked_until FROM telegram_outbox WHERE id=?",
+                    [recovered[0].id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+        assert_eq!(status, "sent");
+        assert!(locked_by.is_none());
+        assert!(locked_until.is_none());
+    }
+
+    #[test]
+    fn migration_v8_to_v9_backfills_history_and_delivered_prices_without_duplicates() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let mut connection = connect(&path).unwrap();
+        let (run_id, listing_id) = seed_included_item(&mut connection);
+        // Simulate an old v8 database: empty v9 tables and old version.
+        connection
+            .execute("DELETE FROM listing_history", [])
+            .unwrap();
+        connection
+            .execute("DELETE FROM delivered_listings", [])
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO telegram_outbox(recipient_user_id,analysis_key,run_id,listing_id,status,attempts,price_kzt,created_at,updated_at)
+                 VALUES (42,'old-key',?,?,'sent',1,NULL,'2026-01-01','2026-01-02')",
+                params![run_id, listing_id],
+            )
+            .unwrap();
+        connection.pragma_update(None, "user_version", 8).unwrap();
+        drop(connection);
+        initialize(&path).unwrap();
+        let connection = connect(&path).unwrap();
+        let history: i64 = connection
+            .query_row("SELECT count(*) FROM listing_history", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(history, 1);
+        let (price, delivered_at): (Option<i64>, String) = connection
+            .query_row(
+                "SELECT price_kzt, delivered_at FROM delivered_listings WHERE recipient_user_id=42 AND listing_id=?",
+                [listing_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(price, Some(170_000));
+        assert_eq!(delivered_at, "2026-01-02");
+        // Re-running the same migration step must not duplicate rows.
+        drop(connection);
+        let connection = connect(&path).unwrap();
+        connection.pragma_update(None, "user_version", 8).unwrap();
+        drop(connection);
+        initialize(&path).unwrap();
+        let connection = connect(&path).unwrap();
+        let history_again: i64 = connection
+            .query_row("SELECT count(*) FROM listing_history", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(history_again, 1);
+        let delivered_again: i64 = connection
+            .query_row("SELECT count(*) FROM delivered_listings", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(delivered_again, 1);
     }
 
     #[test]
@@ -2909,18 +3172,21 @@ mod tests {
         initialize(&path).unwrap();
         let connection = connect(&path).unwrap();
         assert!(watch_for(&connection, 42).unwrap().is_none());
-        save_watch(&connection, 42, Some(7), "{\"query\":\"x\"}", 120).unwrap();
+        save_watch(&connection, 42, Some(7), "{\"query\":\"x\"}", 120, false).unwrap();
         let row = watch_for(&connection, 42).unwrap().unwrap();
         assert_eq!(row.run_id, Some(7));
         assert_eq!(row.interval_seconds, 120);
         assert!(row.active);
+        assert!(!row.use_ai);
         update_watch_cycle(
             &connection,
             42,
             Some(8),
             "2026-12-15T10:00:00+00:00",
+            Some("2026-12-15T10:00:01+00:00"),
             Some("2026-12-15T10:02:00+00:00"),
             None,
+            "completed",
         )
         .unwrap();
         let row = watch_for(&connection, 42).unwrap().unwrap();
@@ -2930,19 +3196,26 @@ mod tests {
             Some("2026-12-15T10:00:00+00:00")
         );
         assert_eq!(
+            row.last_success_at.as_deref(),
+            Some("2026-12-15T10:00:01+00:00")
+        );
+        assert_eq!(
             row.next_cycle_at.as_deref(),
             Some("2026-12-15T10:02:00+00:00")
         );
+        assert_eq!(row.last_status, "completed");
         assert_eq!(active_watches(&connection).unwrap().len(), 1);
-        set_watch_inactive(&connection, 42, Some("stopped")).unwrap();
+        set_watch_inactive(&connection, 42, "stopped", Some("stopped")).unwrap();
         let row = watch_for(&connection, 42).unwrap().unwrap();
         assert!(!row.active);
         assert!(row.next_cycle_at.is_none());
+        assert_eq!(row.last_status, "stopped");
         assert_eq!(row.last_error.as_deref(), Some("stopped"));
         assert!(active_watches(&connection).unwrap().is_empty());
-        save_watch(&connection, 42, Some(8), "{\"query\":\"x\"}", 60).unwrap();
+        save_watch(&connection, 42, Some(8), "{\"query\":\"x\"}", 60, true).unwrap();
         let row = watch_for(&connection, 42).unwrap().unwrap();
         assert!(row.active);
+        assert!(row.use_ai);
         assert!(row.last_error.is_none());
         assert_eq!(row.interval_seconds, 60);
     }

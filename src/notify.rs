@@ -349,15 +349,20 @@ struct PreparedDelivery {
 /// Drains due outbox rows: verifies the recipient's access right before
 /// every send, confirms each delivery atomically and schedules temporary
 /// failures with exponential backoff (honouring Telegram Retry-After).
-pub async fn deliver_outbox(db_path: &Path, run_id_filter: Option<i64>) -> Result<usize, String> {
+pub async fn deliver_outbox(
+    db_path: &Path,
+    run_id_filter: Option<i64>,
+    worker_id: &str,
+) -> Result<usize, String> {
     let Some(token) = telegram_token() else {
         return Ok(0);
     };
     let client = BotClient::new(&token)?;
+    let worker = worker_id.to_string();
     let prepared: Vec<PreparedDelivery> = {
         let db = db_path.to_path_buf();
         db_call(&db, move |connection| {
-            let due = storage::due_outbox(connection, run_id_filter, 100)?;
+            let due = storage::claim_due_outbox(connection, &worker, run_id_filter, 100)?;
             if due.is_empty() {
                 return Ok(Vec::new());
             }
@@ -590,15 +595,10 @@ pub async fn notify_new_items(
             Ok(())
         })
         .await;
-        match enqueued {
-            Ok(()) => {
-                if let Err(error) = deliver_outbox(db_path, Some(run_id)).await
-                    && first_error.is_none()
-                {
-                    first_error = Some(error);
-                }
-            }
-            Err(error) => first_error = Some(error.to_string()),
+        // Delivery is performed by the single background outbox worker;
+        // scanning only enqueues durable rows.
+        if let Err(error) = enqueued {
+            first_error = Some(error.to_string());
         }
     }
     if let Some(url) = &webhook {
