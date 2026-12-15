@@ -7,7 +7,7 @@
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::listing::query_tokens;
+use crate::listing::{Listing, matches_query, query_tokens};
 
 /// One comparable price sample with its scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -93,6 +93,273 @@ pub fn model_modifiers(title: &str) -> Vec<String> {
     found.sort();
     found.dedup();
     found
+}
+
+/// One listing normalized for in-memory market comparison.
+#[derive(Debug, Clone)]
+pub struct MarketCandidate {
+    pub url: String,
+    pub title: String,
+    pub price_kzt: i64,
+    pub city: String,
+    pub published_at: i64,
+    pub market_eligible: bool,
+    pub attributes: Map<String, Value>,
+    pub brand: Option<String>,
+    pub model: Option<String>,
+    pub modifiers: Vec<String>,
+    pub state: Option<String>,
+}
+
+/// In-memory index of market candidates. Loading all snapshots once per
+/// scan cycle replaces one full table scan per analysed card.
+#[derive(Debug, Default, Clone)]
+pub struct MarketIndex {
+    candidates: Vec<MarketCandidate>,
+}
+
+impl MarketIndex {
+    pub fn from_snapshots(snapshots: &[String]) -> Self {
+        let mut candidates = Vec::with_capacity(snapshots.len());
+        for text in snapshots {
+            let Ok(value) = serde_json::from_str::<Value>(text) else {
+                continue;
+            };
+            if let Some(candidate) = candidate_from_snapshot(&value) {
+                candidates.push(candidate);
+            }
+        }
+        Self { candidates }
+    }
+
+    pub fn len(&self) -> usize {
+        self.candidates.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.candidates.is_empty()
+    }
+
+    /// Adds a freshly observed listing so subsequent cards in the same
+    /// cycle can compare against it.
+    pub fn push_listing(&mut self, listing: &Listing) {
+        if let Some(candidate) = candidate_from_listing(listing) {
+            self.candidates.push(candidate);
+        }
+    }
+
+    /// Comparable price sample for one listing, widened from the model to
+    /// the brand to the whole query, and from the city to the country.
+    /// Never includes the target itself, stale listings (older than 30
+    /// days), broken/bait listings or cards in a different condition.
+    /// Returns `(prices, scope, min_count)`.
+    pub fn sample(
+        &self,
+        city: &str,
+        query: &str,
+        target_title: &str,
+        target_attributes: &Map<String, Value>,
+        exclude_url: &str,
+    ) -> (Vec<i64>, &'static str, usize) {
+        let effective: Vec<(&String, &Value)> = target_attributes
+            .iter()
+            .filter(|(key, _)| *key != "vrassrochku")
+            .collect();
+        let spec_eligible = effective.len() >= 2;
+        let target_brand = brand_of(target_title, target_attributes);
+        let target_model = model_token(target_title);
+        let target_modifiers = model_modifiers(target_title);
+        let target_state = target_attributes
+            .get("state")
+            .and_then(Value::as_str)
+            .map(str::to_lowercase);
+        let freshness_cutoff = (chrono::Utc::now() - chrono::Duration::days(30)).timestamp();
+        let city_lower = city.to_lowercase();
+        let mut model_city = Vec::new();
+        let mut spec_city = Vec::new();
+        let mut brand_city = Vec::new();
+        let mut city_all = Vec::new();
+        let mut model_country = Vec::new();
+        let mut spec_country = Vec::new();
+        let mut brand_country = Vec::new();
+        let mut country_all = Vec::new();
+        for candidate in &self.candidates {
+            if !candidate.market_eligible {
+                continue;
+            }
+            if !exclude_url.is_empty() && candidate.url == exclude_url {
+                continue;
+            }
+            if candidate.published_at < freshness_cutoff {
+                continue;
+            }
+            if !matches_query(&candidate.title, query) {
+                continue;
+            }
+            let same_state = match &target_state {
+                Some(state) => candidate.state.as_deref() == Some(state.as_str()),
+                None => true,
+            };
+            if !same_state {
+                continue;
+            }
+            let same_city = candidate.city == city_lower;
+            let matches_spec = spec_eligible
+                && effective.iter().all(|(key, value)| {
+                    candidate
+                        .attributes
+                        .get(key.as_str())
+                        .is_some_and(|candidate_value| candidate_value == *value)
+                });
+            let is_brand = target_brand.is_some() && candidate.brand == target_brand;
+            let is_model = is_brand
+                && target_model.is_some()
+                && candidate.model == target_model
+                && candidate.modifiers == target_modifiers;
+            let price = candidate.price_kzt;
+            country_all.push(price);
+            if matches_spec {
+                spec_country.push(price);
+            }
+            if is_brand {
+                brand_country.push(price);
+                if is_model {
+                    model_country.push(price);
+                }
+            }
+            if same_city {
+                city_all.push(price);
+                if matches_spec {
+                    spec_city.push(price);
+                }
+                if is_brand {
+                    brand_city.push(price);
+                    if is_model {
+                        model_city.push(price);
+                    }
+                }
+            }
+        }
+        for (prices, scope, min_count) in [
+            (model_city, "model_city", 8),
+            (spec_city, "spec_city", 10),
+            (brand_city, "brand_city", 10),
+            (model_country, "model_country", 8),
+            (spec_country, "spec_country", 10),
+            (brand_country, "brand_country", 10),
+            (city_all, "city", 10),
+            (country_all, "country", 10),
+        ] {
+            if prices.len() >= min_count {
+                return (prices, scope, min_count);
+            }
+        }
+        (Vec::new(), "country", 10)
+    }
+
+    pub fn stats_for(
+        &self,
+        city: &str,
+        query: &str,
+        target_title: &str,
+        target_attributes: &Map<String, Value>,
+        exclude_url: &str,
+    ) -> Option<MarketStats> {
+        let (prices, scope, min_count) =
+            self.sample(city, query, target_title, target_attributes, exclude_url);
+        market_stats_min(&prices, scope, min_count)
+    }
+}
+
+fn candidate_from_snapshot(value: &Value) -> Option<MarketCandidate> {
+    let price_kzt = value
+        .get("price_kzt")
+        .and_then(Value::as_i64)
+        .filter(|price| *price > 0)?;
+    let title = value
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let attributes = value
+        .get("attributes")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let published_at = value
+        .get("published_at")
+        .and_then(Value::as_str)
+        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+        .map(|date| date.timestamp())
+        .unwrap_or(0);
+    let brand = brand_of(&title, &attributes);
+    let model = model_token(&title);
+    let modifiers = model_modifiers(&title);
+    let state = attributes
+        .get("state")
+        .and_then(Value::as_str)
+        .map(str::to_lowercase);
+    Some(MarketCandidate {
+        url: value
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        title,
+        price_kzt,
+        city: value
+            .get("city")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_lowercase(),
+        published_at,
+        market_eligible: value
+            .get("market_eligible")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        attributes,
+        brand,
+        model,
+        modifiers,
+        state,
+    })
+}
+
+fn candidate_from_listing(listing: &Listing) -> Option<MarketCandidate> {
+    let price_kzt = listing.price_kzt.filter(|price| *price > 0)?;
+    if crate::listing::market_exclusion(&format!("{} {}", listing.title, listing.description))
+        .is_some()
+    {
+        return None;
+    }
+    let attributes: Map<String, Value> = listing
+        .attributes
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let brand = brand_of(&listing.title, &attributes);
+    let model = model_token(&listing.title);
+    let modifiers = model_modifiers(&listing.title);
+    let state = attributes
+        .get("state")
+        .and_then(Value::as_str)
+        .map(str::to_lowercase);
+    Some(MarketCandidate {
+        url: listing.url.clone(),
+        title: listing.title.clone(),
+        price_kzt,
+        city: listing.city.as_deref().unwrap_or_default().to_lowercase(),
+        published_at: listing
+            .published_at
+            .map(|date| date.timestamp())
+            .unwrap_or_else(|| chrono::Utc::now().timestamp()),
+        market_eligible: true,
+        attributes,
+        brand,
+        model,
+        modifiers,
+        state,
+    })
 }
 
 /// Brand tokens seen in OLX titles, mapped to a normalized brand id.

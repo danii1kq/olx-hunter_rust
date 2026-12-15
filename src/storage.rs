@@ -1699,12 +1699,21 @@ pub fn notify_item(
     Ok(row.and_then(|(snapshot, result)| notify_item_from_parts(listing_id, &snapshot, &result)))
 }
 
-/// Comparable price sample for one listing, widened from the model to
-/// the brand to the whole query, and from the city to the country.
-/// Generic pools ("all phones in the city") badly underestimate flagship
-/// prices, so tight model/brand buckets win whenever they have enough
-/// samples. Listings flagged as broken or bait are excluded, so they
-/// never move the median. Returns `(prices, scope, min_count)`.
+/// Latest snapshot of every known listing, used to build the in-memory
+/// market index once per cycle.
+pub fn market_snapshots(connection: &Connection) -> StorageResult<Vec<String>> {
+    let mut statement = connection.prepare(
+        "SELECT i.snapshot FROM run_items i JOIN listings l ON l.id=i.listing_id
+         WHERE i.run_id=(SELECT max(j.run_id) FROM run_items j WHERE j.listing_id=l.id)",
+    )?;
+    let snapshots = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(snapshots)
+}
+
+/// Comparable price sample for one listing. Thin wrapper around
+/// [`crate::market::MarketIndex`] for callers that need a one-off lookup.
 pub fn market_sample(
     connection: &Connection,
     city: &str,
@@ -1713,146 +1722,11 @@ pub fn market_sample(
     target_attributes: &serde_json::Map<String, Value>,
     exclude_url: &str,
 ) -> StorageResult<(Vec<i64>, &'static str, usize)> {
-    let mut statement = connection.prepare(
-        "SELECT i.snapshot FROM run_items i JOIN listings l ON l.id=i.listing_id
-         WHERE i.run_id=(SELECT max(j.run_id) FROM run_items j WHERE j.listing_id=l.id)",
-    )?;
-    let snapshots = statement
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    // Seller-set flags like "в рассрочку" are not product specs; requiring
-    // them to match makes the spec bucket almost always empty. A single
-    // common attribute (just "Б/у") is not a spec either.
-    let effective: Vec<(&String, &Value)> = target_attributes
-        .iter()
-        .filter(|(key, _)| *key != "vrassrochku")
-        .collect();
-    let spec_eligible = effective.len() >= 2;
-    let target_brand = crate::market::brand_of(target_title, target_attributes);
-    let target_model = crate::market::model_token(target_title);
-    let target_modifiers = crate::market::model_modifiers(target_title);
-    let target_state = target_attributes
-        .get("state")
-        .and_then(Value::as_str)
-        .map(str::to_lowercase);
-    let freshness_cutoff = Utc::now() - chrono::Duration::days(30);
-    let mut model_city = Vec::new();
-    let mut spec_city = Vec::new();
-    let mut brand_city = Vec::new();
-    let mut city_all = Vec::new();
-    let mut model_country = Vec::new();
-    let mut spec_country = Vec::new();
-    let mut brand_country = Vec::new();
-    let mut country_all = Vec::new();
-    let empty_attrs = serde_json::Map::new();
-    for snapshot in snapshots {
-        let snapshot: Value = serde_json::from_str(&snapshot).unwrap_or(Value::Null);
-        if snapshot
-            .get("market_eligible")
-            .and_then(Value::as_bool)
-            .is_some_and(|eligible| !eligible)
-        {
-            continue;
-        }
-        // Never compare the listing with itself or with stale market data.
-        if !exclude_url.is_empty()
-            && snapshot
-                .get("url")
-                .and_then(Value::as_str)
-                .is_some_and(|url| url == exclude_url)
-        {
-            continue;
-        }
-        let published_at = snapshot
-            .get("published_at")
-            .and_then(Value::as_str)
-            .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
-            .map(|date| date.with_timezone(&Utc));
-        if !published_at.is_some_and(|date| date >= freshness_cutoff) {
-            continue;
-        }
-        let title = snapshot
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let Some(price) = snapshot
-            .get("price_kzt")
-            .and_then(Value::as_i64)
-            .filter(|price| *price > 0)
-        else {
-            continue;
-        };
-        if !matches_query(title, query) {
-            continue;
-        }
-        let same_city = snapshot
-            .get("city")
-            .and_then(Value::as_str)
-            .is_some_and(|candidate| candidate.to_lowercase() == city.to_lowercase());
-        let attributes = snapshot.get("attributes").and_then(Value::as_object);
-        let attrs_ref = attributes.unwrap_or(&empty_attrs);
-        let candidate_state = attrs_ref
-            .get("state")
-            .and_then(Value::as_str)
-            .map(str::to_lowercase);
-        let same_state = match &target_state {
-            Some(state) => candidate_state.as_deref() == Some(state.as_str()),
-            None => true,
-        };
-        let matches_spec = spec_eligible
-            && effective.iter().all(|(key, value)| {
-                attrs_ref
-                    .get(key.as_str())
-                    .is_some_and(|candidate| candidate == *value)
-            });
-        let is_brand = target_brand.is_some()
-            && crate::market::brand_of(title, attrs_ref).as_deref() == target_brand.as_deref();
-        let is_model = is_brand
-            && target_model.is_some()
-            && crate::market::model_token(title).as_deref() == target_model.as_deref()
-            && crate::market::model_modifiers(title) == target_modifiers;
-        if !same_state {
-            continue;
-        }
-        country_all.push(price);
-        if matches_spec {
-            spec_country.push(price);
-        }
-        if is_brand {
-            brand_country.push(price);
-            if is_model {
-                model_country.push(price);
-            }
-        }
-        if same_city {
-            city_all.push(price);
-            if matches_spec {
-                spec_city.push(price);
-            }
-            if is_brand {
-                brand_city.push(price);
-                if is_model {
-                    model_city.push(price);
-                }
-            }
-        }
-    }
-    for (prices, scope, min_count) in [
-        (model_city, "model_city", 8),
-        (spec_city, "spec_city", 10),
-        (brand_city, "brand_city", 10),
-        (model_country, "model_country", 8),
-        (spec_country, "spec_country", 10),
-        (brand_country, "brand_country", 10),
-        (city_all, "city", 10),
-        (country_all, "country", 10),
-    ] {
-        if prices.len() >= min_count {
-            return Ok((prices, scope, min_count));
-        }
-    }
-    Ok((Vec::new(), "country", 10))
+    let snapshots = market_snapshots(connection)?;
+    let index = crate::market::MarketIndex::from_snapshots(&snapshots);
+    Ok(index.sample(city, query, target_title, target_attributes, exclude_url))
 }
+
 /// One queued Telegram delivery.
 #[derive(Debug, Clone)]
 pub struct OutboxRow {

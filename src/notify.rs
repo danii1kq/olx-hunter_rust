@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::config::Config;
-use crate::market::{MarketStats, market_stats_min};
+use crate::market::MarketStats;
 use crate::service::db_call;
 use crate::storage;
 use crate::telegram::BotClient;
@@ -319,17 +319,17 @@ async fn fill_market(db_path: &Path, run_id: i64, items: &mut [NotifyItem]) {
         let Ok(config) = Config::from_profile_json(&run.profile) else {
             return Ok(Vec::new());
         };
+        let snapshots = storage::market_snapshots(connection)?;
+        let index = crate::market::MarketIndex::from_snapshots(&snapshots);
         let mut stats = Vec::new();
         for item in &targets {
-            let (prices, scope, min_count) = storage::market_sample(
-                connection,
+            stats.push(index.stats_for(
                 &config.city,
                 &config.query,
                 &item.title,
                 &item.attributes,
                 &item.url,
-            )?;
-            stats.push(market_stats_min(&prices, scope, min_count));
+            ));
         }
         Ok(stats)
     })
@@ -358,6 +358,11 @@ pub async fn deliver_outbox(db_path: &Path, run_id_filter: Option<i64>) -> Resul
         let db = db_path.to_path_buf();
         db_call(&db, move |connection| {
             let due = storage::due_outbox(connection, run_id_filter, 100)?;
+            if due.is_empty() {
+                return Ok(Vec::new());
+            }
+            let snapshots = storage::market_snapshots(connection)?;
+            let market_index = crate::market::MarketIndex::from_snapshots(&snapshots);
             let mut prepared = Vec::new();
             let mut blocked: std::collections::HashSet<i64> = std::collections::HashSet::new();
             let mut run_configs: std::collections::HashMap<i64, Option<Config>> =
@@ -412,15 +417,13 @@ pub async fn deliver_outbox(db_path: &Path, run_id_filter: Option<i64>) -> Resul
                     })
                     .clone();
                 if let Some(config) = config {
-                    let (prices, scope, min_count) = storage::market_sample(
-                        connection,
+                    item.market = market_index.stats_for(
                         &config.city,
                         &config.query,
                         &item.title,
                         &item.attributes,
                         &item.url,
-                    )?;
-                    item.market = market_stats_min(&prices, scope, min_count);
+                    );
                 }
                 if let Some(previous) = storage::last_delivered_price(
                     connection,

@@ -254,6 +254,12 @@ pub async fn run_scan(
     } else {
         HashSet::new()
     };
+    // Load comparable prices once per cycle; per-card lookups are in-memory.
+    let market_snapshots = db_call(&db_path, |connection| {
+        Ok(storage::market_snapshots(connection)?)
+    })
+    .await?;
+    let mut market_index = crate::market::MarketIndex::from_snapshots(&market_snapshots);
 
     // Analysis workers consume listing ids while collection keeps running.
     let (queue_tx, queue_rx) = mpsc::unbounded_channel::<i64>();
@@ -300,6 +306,7 @@ pub async fn run_scan(
                 true,
                 started_at,
                 use_ai,
+                &mut market_index,
                 &queue_tx,
                 &mut metrics,
                 &started,
@@ -337,6 +344,7 @@ pub async fn run_scan(
                 false,
                 started_at,
                 use_ai,
+                &mut market_index,
                 &queue_tx,
                 &mut metrics,
                 &started,
@@ -461,6 +469,7 @@ async fn store_listing(
     keep_filtered: bool,
     started_at: DateTime<Utc>,
     use_ai: bool,
+    market_index: &mut crate::market::MarketIndex,
     queue_tx: &mpsc::UnboundedSender<i64>,
     metrics: &mut serde_json::Map<String, Value>,
     started: &Instant,
@@ -511,28 +520,20 @@ async fn store_listing(
     if final_reason.is_none() {
         let mut prepared = payload_for(listing, config);
         if config.reference_price_kzt.is_none() {
-            // No user anchor: estimate it locally from comparable listings.
-            let city = config.city.clone();
-            let query = config.query.clone();
+            // No user anchor: estimate it locally from the in-memory index
+            // built once for this cycle.
             let attributes: serde_json::Map<String, Value> = listing
                 .attributes
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            let title = listing.title.clone();
-            let url = listing.url.clone();
-            let (prices, scope, min_count) = db_call(db_path, move |connection| {
-                Ok(storage::market_sample(
-                    connection,
-                    &city,
-                    &query,
-                    &title,
-                    &attributes,
-                    &url,
-                )?)
-            })
-            .await?;
-            if let Some(stats) = crate::market::market_stats_min(&prices, scope, min_count) {
+            if let Some(stats) = market_index.stats_for(
+                &config.city,
+                &config.query,
+                &listing.title,
+                &attributes,
+                &listing.url,
+            ) {
                 prepared["criteria"]["market_price_kzt"] = serde_json::json!(stats.median);
                 prepared["criteria"]["market_scope"] = serde_json::json!(stats.scope);
                 prepared["criteria"]["market_sample"] = serde_json::json!(stats.count);
@@ -589,6 +590,7 @@ async fn store_listing(
             Ok(())
         })
         .await?;
+        market_index.push_listing(listing);
         if payload.is_some() {
             let _ = queue_tx.send(listing_id);
         }
@@ -614,6 +616,7 @@ async fn store_listing(
         metrics.entry("first_saved_seconds").or_insert_with(|| {
             Value::from((started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0)
         });
+        market_index.push_listing(listing);
     }
     if payload.is_some()
         && let Some(id) = listing_id
