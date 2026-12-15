@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use fs2::FileExt;
 use rusqlite::Connection;
 use serde::Serialize;
@@ -319,6 +319,7 @@ pub async fn run_scan(
         let options = CollectOptions {
             limit,
             known,
+            check_known: skip_known,
             stop: stop.clone(),
         };
         let collect_future = collector.collect(config.clone(), options, sink_tx);
@@ -455,6 +456,38 @@ async fn store_listing(
     if reason.is_some() && !keep_filtered {
         return Ok(None);
     }
+    // Watch cycles revisit known cards: unchanged versions skip storage
+    // and never spend a model call; changed ones are re-evaluated and the
+    // new version is appended to price history.
+    let listing_for_lookup = listing.clone();
+    let existing = db_call(db_path, move |connection| {
+        Ok(storage::existing_run_item(
+            connection,
+            run_id,
+            &listing_for_lookup,
+        )?)
+    })
+    .await?;
+    let mut changed_listing_id: Option<i64> = None;
+    if let Some((listing_id, Some(record))) = existing {
+        if storage::snapshot_matches_listing(&record.snapshot, listing) {
+            db_call(db_path, move |connection| {
+                connection.execute(
+                    "UPDATE listings SET last_seen=? WHERE id=?",
+                    rusqlite::params![storage::timestamp(), listing_id],
+                )?;
+                Ok(())
+            })
+            .await?;
+            // Resume a queue paused by rate limits; keep manual retry
+            // confirmation for ambiguous/failed attempts.
+            if record.result.is_none() && record.reason.as_deref() == Some("analysis_pending") {
+                let _ = queue_tx.send(listing_id);
+            }
+            return Ok(None);
+        }
+        changed_listing_id = Some(listing_id);
+    }
     let reason = reason.map(str::to_string).or(source_reason);
     let mut payload: Option<String> = None;
     let mut cached: Option<String> = None;
@@ -510,6 +543,30 @@ async fn store_listing(
         .as_deref()
         .and_then(|result| result_included(result, config))
         .unwrap_or(false);
+    if let Some(listing_id) = changed_listing_id {
+        let listing_clone = listing.clone();
+        let reason_clone = final_reason.clone();
+        let payload_clone = payload.clone();
+        let cached_clone = cached.clone();
+        db_call(db_path, move |connection| {
+            storage::replace_run_item_listing(
+                connection,
+                run_id,
+                listing_id,
+                &listing_clone,
+                reason_clone.as_deref(),
+                cached_clone.as_deref(),
+                payload_clone.as_deref(),
+                included,
+            )?;
+            Ok(())
+        })
+        .await?;
+        if payload.is_some() {
+            let _ = queue_tx.send(listing_id);
+        }
+        return Ok(Some(listing_id));
+    }
     let listing_clone = listing.clone();
     let reason_clone = final_reason.clone();
     let payload_clone = payload.clone();
@@ -1143,6 +1200,8 @@ pub struct WatchOptions {
     /// Whether watch cycles analyse cards with the model. The CLI passes
     /// its `--ai` flag; API watches keep AI enabled.
     pub use_ai: bool,
+    /// Run to continue when restoring a saved watch after a restart.
+    pub initial_run_id: Option<i64>,
 }
 
 impl Default for WatchOptions {
@@ -1152,11 +1211,14 @@ impl Default for WatchOptions {
             scan_slot: None,
             admin: false,
             use_ai: true,
+            initial_run_id: None,
         }
     }
 }
 
-/// Repeats scans in one run until `stop` is cancelled.
+/// Repeats scans in one run until `stop` is cancelled, persisting the
+/// watch state and cycle timestamps in SQLite so a server restart can
+/// restore it.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_watch(
     config: Config,
@@ -1169,10 +1231,60 @@ pub async fn run_watch(
     owner_user_id: Option<i64>,
 ) -> Result<(), ServiceError> {
     let progress = progress.unwrap_or_else(no_progress);
+    let owner_key = owner_user_id.unwrap_or(0);
     let interval = options
         .interval_seconds
         .unwrap_or(config.watch_interval_seconds);
-    let mut run_id: Option<i64> = None;
+    prepare_database(db_path.clone(), false).await?;
+    let profile = config.to_profile_json();
+    {
+        let db = db_path.clone();
+        let profile = profile.clone();
+        let initial_run_id = options.initial_run_id;
+        db_call(&db, move |connection| {
+            storage::save_watch(connection, owner_key, initial_run_id, &profile, interval)?;
+            Ok(())
+        })
+        .await?;
+    }
+    let result = watch_loop(
+        config,
+        db_path.clone(),
+        collector,
+        analyser,
+        progress,
+        stop,
+        options,
+        owner_user_id,
+        interval,
+    )
+    .await;
+    // A normal stop, revoked access or fatal error all deactivate the
+    // saved watch; access revocation keeps its specific last_error.
+    let error_text = result.as_ref().err().map(|error| error.to_string());
+    let db = db_path;
+    let _ = db_call(&db, move |connection| {
+        storage::set_watch_inactive(connection, owner_key, error_text.as_deref())?;
+        Ok(())
+    })
+    .await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn watch_loop(
+    config: Config,
+    db_path: PathBuf,
+    collector: Arc<dyn Collector>,
+    analyser: Arc<dyn Analyser>,
+    progress: ProgressFn,
+    stop: CancellationToken,
+    options: WatchOptions,
+    owner_user_id: Option<i64>,
+    interval: u64,
+) -> Result<(), ServiceError> {
+    let owner_key = owner_user_id.unwrap_or(0);
+    let mut run_id: Option<i64> = options.initial_run_id;
     while !stop.is_cancelled() {
         let permit = if let Some(slot) = &options.scan_slot {
             progress(Progress {
@@ -1195,6 +1307,14 @@ pub async fn run_watch(
             })
             .await?;
             if !allowed || stop.is_cancelled() {
+                if !allowed {
+                    let db = db_path.clone();
+                    let _ = db_call(&db, move |connection| {
+                        storage::set_watch_inactive(connection, owner_key, Some("Доступ отозван"))?;
+                        Ok(())
+                    })
+                    .await;
+                }
                 break;
             }
         }
@@ -1214,7 +1334,32 @@ pub async fn run_watch(
         .await;
         drop(permit);
         match outcome {
-            Ok(outcome) => run_id = Some(outcome.run_id),
+            Ok(outcome) => {
+                run_id = Some(outcome.run_id);
+                let cycle_now = Utc::now();
+                let cycle_at = cycle_now.to_rfc3339_opts(SecondsFormat::Micros, false);
+                let next_at = (cycle_now
+                    + chrono::Duration::seconds(interval.min(i64::MAX as u64) as i64))
+                .to_rfc3339_opts(SecondsFormat::Micros, false);
+                let cycle_error = if outcome.partial {
+                    outcome.message.clone()
+                } else {
+                    None
+                };
+                let db = db_path.clone();
+                let _ = db_call(&db, move |connection| {
+                    storage::update_watch_cycle(
+                        connection,
+                        owner_key,
+                        run_id,
+                        &cycle_at,
+                        Some(&next_at),
+                        cycle_error.as_deref(),
+                    )?;
+                    Ok(())
+                })
+                .await;
+            }
             Err(ServiceError::Busy) => progress(Progress {
                 phase: Some("watching".into()),
                 run_id,
@@ -1780,6 +1925,7 @@ mod tests {
                     scan_slot: Some(slot.clone()),
                     admin: false,
                     use_ai: true,
+                    initial_run_id: None,
                 },
                 Some(owner),
             ))
@@ -1876,5 +2022,120 @@ mod tests {
         let summaries = summaries(&db_path, None, 10, None).await.unwrap();
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].status, "completed");
+        let connection = storage::connect(&db_path).unwrap();
+        let watch = storage::watch_for(&connection, 0).unwrap().unwrap();
+        assert!(!watch.active, "stopped watch must be deactivated in SQLite");
+        assert!(watch.last_cycle_at.is_some());
+    }
+
+    struct ChangingCollector {
+        prices: Vec<i64>,
+        calls: AtomicUsize,
+    }
+
+    impl Collector for ChangingCollector {
+        fn collect(
+            &self,
+            _config: Config,
+            _options: CollectOptions,
+            sink: mpsc::UnboundedSender<Collected>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SearchResult> + Send>> {
+            let index = self.calls.fetch_add(1, Ordering::SeqCst);
+            let price = self
+                .prices
+                .get(index)
+                .copied()
+                .unwrap_or_else(|| *self.prices.last().unwrap());
+            let _ = sink.send(Collected {
+                listing: Listing {
+                    url: "https://www.olx.kz/d/obyavlenie/iphone-ID5.html".into(),
+                    title: "iPhone 12".into(),
+                    price_kzt: Some(price),
+                    city: Some("Алматы".into()),
+                    published_at: Some(Utc::now()),
+                    description: "Отличное состояние, комплект".into(),
+                    ..Default::default()
+                },
+                reason: None,
+            });
+            Box::pin(async { SearchResult::default() })
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_cycles_skip_unchanged_cards_and_reevaluate_price_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data/hunter.sqlite3");
+        prepare_database(db_path.clone(), false).await.unwrap();
+        let collector = Arc::new(ChangingCollector {
+            prices: vec![170_000, 170_000, 150_000],
+            calls: AtomicUsize::new(0),
+        });
+        let mock = analyser();
+        let mut config = Config::from_toml(
+            "query = \"iPhone\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n[ai]\nworkers = 1\n",
+        )
+        .unwrap();
+        // Drop the fallback for deterministic call counts.
+        config.ai.fallback_model = None;
+        let mut first = ScanRequest::new(config.clone(), db_path.clone());
+        first.use_ai = true;
+        first.keep_open = true;
+        let first = run_scan(first, collector.clone(), mock.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
+
+        // Second cycle: same data, known id emitted by the collector; no
+        // model call and no duplicate history version.
+        let mut second = ScanRequest::new(config.clone(), db_path.clone());
+        second.use_ai = true;
+        second.keep_open = true;
+        second.skip_known = true;
+        second.run_id = Some(first.run_id);
+        let _ = run_scan(second, collector.clone(), mock.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            mock.calls.load(Ordering::SeqCst),
+            1,
+            "unchanged card spent a model call"
+        );
+        let connection = storage::connect(&db_path).unwrap();
+        let listing_id: i64 = connection
+            .query_row("SELECT id FROM listings WHERE olx_id='5'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            storage::listing_price_history(&connection, listing_id)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Third cycle: price dropped, card is re-evaluated and history
+        // keeps both versions.
+        let mut third = ScanRequest::new(config, db_path.clone());
+        third.use_ai = true;
+        third.keep_open = true;
+        third.skip_known = true;
+        third.run_id = Some(first.run_id);
+        let _ = run_scan(third, collector.clone(), mock.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 2);
+        let history = storage::listing_price_history(&connection, listing_id).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].price_kzt, Some(170_000));
+        assert_eq!(history[1].price_kzt, Some(150_000));
+        let notified: i64 = connection
+            .query_row(
+                "SELECT notified FROM run_items WHERE run_id=? AND listing_id=?",
+                rusqlite::params![first.run_id, listing_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(notified, 0, "re-evaluated card should be deliverable");
     }
 }

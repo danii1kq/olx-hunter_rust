@@ -633,6 +633,24 @@ pub fn replace_run_item_snapshot(
     Ok(())
 }
 
+/// Replaces a changed listing version, building the snapshot from `listing`.
+#[allow(clippy::too_many_arguments)]
+pub fn replace_run_item_listing(
+    connection: &mut Connection,
+    run_id: i64,
+    listing_id: i64,
+    listing: &Listing,
+    reason: Option<&str>,
+    result: Option<&str>,
+    payload: Option<&str>,
+    included: bool,
+) -> StorageResult<()> {
+    let snapshot = snapshot_json(listing);
+    replace_run_item_snapshot(
+        connection, run_id, listing_id, &snapshot, reason, result, payload, included,
+    )
+}
+
 /// Updates the last stored history version of a run item with its result.
 pub fn sync_history_result(
     connection: &Connection,

@@ -47,6 +47,10 @@ pub struct Collected {
 pub struct CollectOptions {
     pub limit: Option<usize>,
     pub known: HashSet<String>,
+    /// When true (watch cycles) known ids are still emitted so the service
+    /// can detect price or description changes; early-stop then counts
+    /// only ids that are not in `known`.
+    pub check_known: bool,
     pub stop: CancellationToken,
 }
 
@@ -335,6 +339,7 @@ async fn collect_with(
     let mut pages = 0usize;
     let mut navigations = 0usize;
     let mut selected = 0usize;
+    let mut fresh_selected = 0usize;
     let mut empty_batches = 0usize;
     let max_pages = config.max_pages as usize;
     let max_navigations = config.max_navigations as usize;
@@ -363,7 +368,7 @@ async fn collect_with(
             result.limited = true;
             break;
         }
-        let batch_start_selected = selected;
+        let batch_start_fresh = fresh_selected;
         let requests = requested
             .iter()
             .map(|request_offset| fetcher.fetch(search_query, config.category_id, *request_offset));
@@ -394,7 +399,8 @@ async fn collect_with(
                 match offer_to_listing(&offer, config.query.as_str(), category_only, started_at) {
                     Ok(Some(listing)) => {
                         let identity = olx_id(&listing.url).unwrap_or_else(|| listing.url.clone());
-                        if !seen.insert(identity.clone()) || options.known.contains(&identity) {
+                        let is_known = options.known.contains(&identity);
+                        if !seen.insert(identity.clone()) || (is_known && !options.check_known) {
                             continue;
                         }
                         if filter_reason(
@@ -418,6 +424,9 @@ async fn collect_with(
                             break 'outer;
                         }
                         selected += 1;
+                        if !is_known {
+                            fresh_selected += 1;
+                        }
                         if let Some(limit) = options.limit
                             && selected >= limit
                         {
@@ -441,7 +450,7 @@ async fn collect_with(
         // The feed is newest-first: two full batches without a single new
         // candidate (watch mode with everything already known, or filters
         // rejecting everything fresh) mean deeper pages will not help.
-        if selected == batch_start_selected {
+        if fresh_selected == batch_start_fresh {
             empty_batches += 1;
             if empty_batches >= 2 {
                 result.limited = true;
@@ -708,6 +717,7 @@ mod tests {
             CollectOptions {
                 limit: None,
                 known,
+                check_known: false,
                 stop: CancellationToken::new(),
             },
             sender,
@@ -826,6 +836,7 @@ mod tests {
             CollectOptions {
                 limit: None,
                 known: HashSet::new(),
+                check_known: false,
                 stop: CancellationToken::new(),
             },
             sender,
@@ -834,5 +845,44 @@ mod tests {
         // Two prefetch batches of eight pages, not all twelve.
         assert!(result.limited);
         assert!(fetcher.calls.load(std::sync::atomic::Ordering::SeqCst) <= 16);
+    }
+
+    #[tokio::test]
+    async fn check_known_emits_known_cards_but_early_stop_counts_fresh_only() {
+        // 20 full pages, every id known to the watcher.
+        let pages: Vec<Vec<Value>> = (0..20)
+            .map(|page_index| page(page_index * 50..(page_index + 1) * 50))
+            .collect();
+        let known: HashSet<String> = (0..1000).map(|index| index.to_string()).collect();
+        let fetcher = CannedFetcher {
+            pages: std::sync::Mutex::new(pages),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let config = Config::from_toml(
+            "query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\nmax_age_hours = 168\nrequest_delay_seconds = 0\nmax_pages = 20\n",
+        )
+        .unwrap();
+        let result = collect_with(
+            &fetcher,
+            config,
+            CollectOptions {
+                limit: None,
+                known,
+                check_known: true,
+                stop: CancellationToken::new(),
+            },
+            sender,
+        )
+        .await;
+        let mut emitted = 0;
+        while receiver.try_recv().is_ok() {
+            emitted += 1;
+        }
+        // Two batches were walked (so known cards could be checked for
+        // changes), then the walk stopped despite 4 pages remaining.
+        assert!(result.limited);
+        assert_eq!(emitted, 16 * 50);
+        assert_eq!(fetcher.calls.load(std::sync::atomic::Ordering::SeqCst), 16);
     }
 }

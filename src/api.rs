@@ -254,6 +254,12 @@ struct ListingsQuery {
 
 /// Builds the router with all API and static routes.
 pub fn create_app(options: AppOptions) -> Router {
+    create_app_with_state(options).0
+}
+
+/// Builds the router together with the shared state (used by `serve` to
+/// restore persisted watches before accepting requests).
+pub fn create_app_with_state(options: AppOptions) -> (Router, AppState) {
     let AppOptions {
         root,
         host,
@@ -282,7 +288,7 @@ pub fn create_app(options: AppOptions) -> Router {
         telegram,
         auth_limiter: Arc::new(RateLimiter::default()),
     };
-    let router = Router::new()
+    let routes = Router::new()
         .route("/healthz", get(healthz))
         .route("/telegram/webhook", post(telegram_webhook))
         .route("/api/telegram/auth", post(telegram_auth))
@@ -295,30 +301,32 @@ pub fn create_app(options: AppOptions) -> Router {
         .route("/api/runs", get(runs))
         .route("/api/listings", get(listings))
         .route("/api/listings/{listing_id}/favorite", put(favorite))
+        .route("/api/listings/{listing_id}/prices", get(listing_prices))
         .route(
             "/api/runs/{run_id}/export",
             get(export).post(export_to_telegram),
         )
         .route("/api/runs/{run_id}/resume-analysis", post(resume_analysis))
-        .route("/api/watch", post(start_watch))
+        .route("/api/watch", get(watch_state).post(start_watch))
         .route("/api/watch/stop", post(stop_watch))
         .route("/api/access/users", get(access_users))
         .route("/api/access/grant", post(access_grant))
         .route("/api/access/revoke", post(access_revoke))
         .route("/", get(index))
         .route("/assets/{*asset}", get(asset));
-    match state.mode {
-        RuntimeMode::Local => router.layer(middleware::from_fn_with_state(
+    let router = match state.mode {
+        RuntimeMode::Local => routes.layer(middleware::from_fn_with_state(
             state.clone(),
             local_security,
         )),
-        RuntimeMode::Telegram => router.layer(middleware::from_fn_with_state(
+        RuntimeMode::Telegram => routes.layer(middleware::from_fn_with_state(
             state.clone(),
             telegram_security,
         )),
     }
     .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
-    .with_state(state)
+    .with_state::<()>(state.clone());
+    (router, state)
 }
 
 fn constant_time_eq(left: &str, right: &str) -> bool {
@@ -1014,17 +1022,32 @@ async fn start_watch(
         return Err(ApiError::bad_request("Сначала завершите настройку"));
     }
     let config = load_request_config(&state, owner).await?;
+    let admin = context.as_ref().is_some_and(|ctx| ctx.is_admin);
+    spawn_watch_job(&state, owner, config, options.interval_seconds, admin, None)?;
+    Ok((StatusCode::ACCEPTED, Json(json!({"started": true}))))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_watch_job(
+    state: &AppState,
+    owner: Option<i64>,
+    config: Config,
+    interval_seconds: Option<u64>,
+    admin: bool,
+    initial_run_id: Option<i64>,
+) -> Result<(), ApiError> {
     let stop = CancellationToken::new();
-    let job = begin_job(&state, None, Some(stop.clone()), owner)?;
+    let job = begin_job(state, initial_run_id, Some(stop.clone()), owner)?;
     let progress = progress_updater(job.clone());
     let collector = state.collector.clone();
     let analyser = state.analyser.clone();
     let db_path = state.db_path.clone();
     let watch_options = service::WatchOptions {
-        interval_seconds: options.interval_seconds,
+        interval_seconds,
         scan_slot: Some(state.scan_slot.clone()),
-        admin: context.as_ref().is_some_and(|ctx| ctx.is_admin),
+        admin,
         use_ai: true,
+        initial_run_id,
     };
     tokio::spawn(async move {
         let result = service::run_watch(
@@ -1049,7 +1072,116 @@ async fn start_watch(
             Err(error) => fail_job(&job, &error.to_string()),
         }
     });
-    Ok((StatusCode::ACCEPTED, Json(json!({"started": true}))))
+    Ok(())
+}
+
+/// Restores saved active watches after a server restart. Telegram owners
+/// are re-checked for access; broken profiles or revoked users are
+/// deactivated instead of being resurrected.
+async fn restore_watches(state: &AppState) {
+    let rows = match service::db_call(&state.db_path, |connection| {
+        Ok(storage::active_watches(connection)?)
+    })
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            eprintln!("Не удалось прочитать сохранённые наблюдения: {error}");
+            return;
+        }
+    };
+    for row in rows {
+        let owner = (row.owner_user_id != 0).then_some(row.owner_user_id);
+        if let Some(user_id) = owner {
+            let allowed = service::db_call(&state.db_path, move |connection| {
+                Ok(storage::telegram_user(connection, user_id)?
+                    .is_some_and(|user| user.access || crate::telegram::is_env_admin(user.user_id)))
+            })
+            .await
+            .unwrap_or(false);
+            if !allowed {
+                let db = state.db_path.clone();
+                let owner_key = row.owner_user_id;
+                let _ = service::db_call(&db, move |connection| {
+                    storage::set_watch_inactive(connection, owner_key, Some("Доступ отозван"))?;
+                    Ok(())
+                })
+                .await;
+                continue;
+            }
+        }
+        let Ok(mut config) = Config::from_profile_json(&row.profile) else {
+            let db = state.db_path.clone();
+            let owner_key = row.owner_user_id;
+            let _ = service::db_call(&db, move |connection| {
+                storage::set_watch_inactive(
+                    connection,
+                    owner_key,
+                    Some("Профиль наблюдения повреждён"),
+                )?;
+                Ok(())
+            })
+            .await;
+            continue;
+        };
+        crate::telegram::apply_server_model_limits(owner, &mut config);
+        let admin = owner.is_none_or(|user_id| {
+            state
+                .telegram
+                .as_ref()
+                .is_some_and(|settings| settings.is_admin(user_id))
+                || crate::telegram::is_env_admin(user_id)
+        });
+        let interval = Some(row.interval_seconds.clamp(15, 3600) as u64);
+        if let Err(error) = spawn_watch_job(state, owner, config, interval, admin, row.run_id) {
+            let db = state.db_path.clone();
+            let owner_key = row.owner_user_id;
+            let _ = service::db_call(&db, move |connection| {
+                storage::set_watch_inactive(connection, owner_key, Some("Наблюдение не запущено"))?;
+                Ok(())
+            })
+            .await;
+            eprintln!("Наблюдение не восстановлено: {error:?}");
+        }
+    }
+}
+
+async fn watch_state(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+) -> Result<Json<Value>, ApiError> {
+    let owner = request_owner(&state, &context);
+    let owner_key = owner.unwrap_or(0);
+    let row = service::db_call(&state.db_path, move |connection| {
+        Ok(storage::watch_for(connection, owner_key)?)
+    })
+    .await?;
+    let job =
+        owner_job(&state, owner).map(|job| job.lock().expect("job mutex is not poisoned").clone());
+    let running = job.as_ref().is_some_and(|job| job.active() && job.watch);
+    let active = row.as_ref().is_some_and(|row| row.active);
+    Ok(Json(match row {
+        Some(row) => json!({
+            "active": active,
+            "running": running,
+            "run_id": row.run_id.or(job.as_ref().and_then(|job| job.run_id)),
+            "interval_seconds": row.interval_seconds,
+            "last_cycle_at": row.last_cycle_at,
+            "next_cycle_at": row.next_cycle_at,
+            "last_error": row.last_error.or(job.and_then(|job| job.error)),
+            "profile": serde_json::from_str::<Value>(&row.profile).unwrap_or(Value::Null),
+        }),
+        None => json!({
+            "active": false,
+            "running": running,
+            "run_id": job.as_ref().and_then(|job| job.run_id),
+            "interval_seconds": null,
+            "last_cycle_at": null,
+            "next_cycle_at": null,
+            "last_error": job.and_then(|job| job.error),
+            "profile": null,
+        }),
+    }))
 }
 
 async fn stop_watch(
@@ -1154,6 +1286,25 @@ async fn listings(
     })
     .await?;
     Ok(Json(rows))
+}
+
+async fn listing_prices(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+    AxumPath(listing_id): AxumPath<i64>,
+) -> Result<Json<Vec<storage::PricePoint>>, ApiError> {
+    let owner = request_owner(&state, &context);
+    let history = service::db_call(&state.db_path, move |connection| {
+        if !storage::listing_visible_to(connection, listing_id, owner)? {
+            return Ok(None);
+        }
+        Ok(Some(storage::listing_price_history(
+            connection, listing_id,
+        )?))
+    })
+    .await?
+    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Объявление не найдено"))?;
+    Ok(Json(history))
 }
 
 async fn favorite(
@@ -1452,7 +1603,7 @@ pub async fn serve(root: PathBuf, bind: &str) -> anyhow::Result<()> {
             ));
         }
     }
-    let app = create_app(AppOptions {
+    let (app, state) = create_app_with_state(AppOptions {
         root,
         host: bind.to_string(),
         collector: Arc::new(OlxCollector::new()),
@@ -1460,6 +1611,7 @@ pub async fn serve(root: PathBuf, bind: &str) -> anyhow::Result<()> {
         mode,
         telegram,
     });
+    restore_watches(&state).await;
     // Durable outbox worker: drains due Telegram deliveries with backoff.
     let delivery_db = db_path;
     tokio::spawn(async move {
