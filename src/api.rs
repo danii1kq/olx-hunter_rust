@@ -10,7 +10,7 @@ use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -237,6 +237,12 @@ struct FavoriteUpdate {
     favorite: bool,
 }
 
+#[derive(Debug, Deserialize)]
+struct SavedProfileUpdate {
+    name: String,
+    config: Value,
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct ListingsQuery {
     run_id: Option<i64>,
@@ -320,6 +326,9 @@ pub fn create_app_with_state(options: AppOptions) -> (Router, AppState) {
         .route("/api/access/users", get(access_users))
         .route("/api/access/grant", post(access_grant))
         .route("/api/access/revoke", post(access_revoke))
+        .route("/api/profiles", get(list_profiles).post(save_profile))
+        .route("/api/profiles/{profile_id}", delete(delete_profile))
+        .route("/api/stats", get(owner_stats))
         .route("/api/admin/stats", get(admin_stats))
         .route("/", get(index))
         .route("/assets/{*asset}", get(asset));
@@ -1565,6 +1574,143 @@ async fn listings(
         rows
     };
     Ok(Json(rows))
+}
+
+async fn list_profiles(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+) -> Result<Json<Value>, ApiError> {
+    let owner = request_owner(&state, &context);
+    let profiles = service::db_call(&state.db_path, move |connection| {
+        Ok(storage::list_saved_profiles(connection, owner)?)
+    })
+    .await?;
+    Ok(Json(json!({ "profiles": profiles })))
+}
+
+async fn save_profile(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+    Json(update): Json<SavedProfileUpdate>,
+) -> Result<Json<Value>, ApiError> {
+    let owner = request_owner(&state, &context);
+    let name = update.name.trim();
+    if name.is_empty() || name.chars().count() > 80 || name.contains(['\r', '\n', '\0']) {
+        return Err(ApiError::invalid(
+            "Название профиля должно быть от 1 до 80 символов",
+        ));
+    }
+    let mut config: Config = serde_json::from_value(update.config)
+        .map_err(|error| ApiError::invalid(error.to_string()))?;
+    config.validate().map_err(ApiError::invalid)?;
+    if state.mode == RuntimeMode::Telegram {
+        let Some(user_id) = owner else {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "Требуется авторизация Telegram",
+            ));
+        };
+        crate::telegram::apply_server_model_limits(Some(user_id), &mut config);
+    }
+    let name = name.to_string();
+    let profile = config.to_profile_json();
+    let saved = service::db_call(&state.db_path, move |connection| {
+        let id = storage::save_saved_profile(connection, owner, &name, &profile)?;
+        Ok(json!({ "id": id, "name": name, "profile": serde_json::from_str::<Value>(&profile).unwrap_or(Value::Null) }))
+    })
+    .await?;
+    Ok(Json(saved))
+}
+
+async fn delete_profile(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+    AxumPath(profile_id): AxumPath<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let owner = request_owner(&state, &context);
+    let removed = service::db_call(&state.db_path, move |connection| {
+        Ok(storage::delete_saved_profile(
+            connection, owner, profile_id,
+        )?)
+    })
+    .await?;
+    if !removed {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Профиль не найден"));
+    }
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn owner_stats(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+) -> Result<Json<Value>, ApiError> {
+    let owner = request_owner(&state, &context);
+    let today = chrono::Utc::now().date_naive().to_string();
+    let stats = service::db_call(&state.db_path, move |connection| {
+        let (runs, saved, included): (i64, i64, i64) = connection.query_row(
+            "SELECT count(*), COALESCE(sum(saved),0), COALESCE(sum(included),0)
+             FROM (
+                 SELECT r.id,
+                        (SELECT count(*) FROM run_items i WHERE i.run_id=r.id) AS saved,
+                        (SELECT count(*) FROM run_items i WHERE i.run_id=r.id AND i.included=1) AS included
+                 FROM runs r WHERE (?1 IS NULL OR r.owner_user_id=?1)
+             )",
+            [owner],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let attempts_today: i64 = connection.query_row(
+            "SELECT count(*) FROM attempts a JOIN runs r ON r.id=a.run_id
+             WHERE a.started_at>=?2 AND (?1 IS NULL OR r.owner_user_id=?1)",
+            rusqlite::params![owner, today],
+            |row| row.get(0),
+        )?;
+        let mut outbox = serde_json::Map::new();
+        {
+            let mut statement = connection.prepare(
+                "SELECT status, count(*) FROM telegram_outbox
+                 WHERE (?1 IS NULL OR recipient_user_id=?1) GROUP BY status",
+            )?;
+            let rows = statement.query_map([owner], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (status, count) = row?;
+                outbox.insert(status, json!(count));
+            }
+        }
+        let saved_profiles: i64 = connection.query_row(
+            "SELECT count(*) FROM saved_profiles WHERE owner_user_id=?",
+            [owner.unwrap_or(0)],
+            |row| row.get(0),
+        )?;
+        let watch = if let Some(user_id) = owner {
+            storage::watch_for(connection, user_id)?.map(|watch| {
+                json!({
+                    "active": watch.active,
+                    "run_id": watch.run_id,
+                    "interval_seconds": watch.interval_seconds,
+                    "last_cycle_at": watch.last_cycle_at,
+                    "last_success_at": watch.last_success_at,
+                    "next_cycle_at": watch.next_cycle_at,
+                    "last_status": watch.last_status,
+                    "last_error": watch.last_error,
+                })
+            })
+        } else {
+            None
+        };
+        Ok(json!({
+            "runs": runs,
+            "saved": saved,
+            "included": included,
+            "attempts_today": attempts_today,
+            "outbox": outbox,
+            "saved_profiles": saved_profiles,
+            "watch": watch,
+        }))
+    })
+    .await?;
+    Ok(Json(stats))
 }
 
 async fn listing_prices(

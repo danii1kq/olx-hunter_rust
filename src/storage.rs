@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::listing::{Listing, olx_id};
 use sha2::{Digest, Sha256};
 
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 const BASE_SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS listings (
@@ -121,6 +121,15 @@ const BASE_SCHEMA: &[&str] = &[
         locked_until TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS saved_profiles (
+        id INTEGER PRIMARY KEY,
+        owner_user_id INTEGER NOT NULL DEFAULT 0,
+        name TEXT NOT NULL,
+        profile TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (owner_user_id, name)
     )",
 ];
 
@@ -2081,6 +2090,76 @@ pub fn market_sample(
     Ok(index.sample(city, query, target_title, target_attributes, exclude_url))
 }
 
+/// One named search profile saved by a user.
+#[derive(Debug, Clone, Serialize)]
+pub struct SavedProfile {
+    pub id: i64,
+    pub name: String,
+    pub profile: Value,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+pub fn list_saved_profiles(
+    connection: &Connection,
+    owner: Option<i64>,
+) -> StorageResult<Vec<SavedProfile>> {
+    let owner_key = owner.unwrap_or(0);
+    let mut statement = connection.prepare(
+        "SELECT id, name, profile, created_at, updated_at
+         FROM saved_profiles WHERE owner_user_id=? ORDER BY name COLLATE NOCASE, id",
+    )?;
+    let rows = statement
+        .query_map([owner_key], |row| {
+            let profile: String = row.get(2)?;
+            Ok(SavedProfile {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                profile: serde_json::from_str(&profile).unwrap_or(Value::Null),
+                created_at: row.get(3)?,
+                updated_at: row.get(4)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn save_saved_profile(
+    connection: &Connection,
+    owner: Option<i64>,
+    name: &str,
+    profile: &str,
+) -> StorageResult<i64> {
+    let now = timestamp();
+    let owner_key = owner.unwrap_or(0);
+    connection.execute(
+        "INSERT INTO saved_profiles(owner_user_id,name,profile,created_at,updated_at)
+         VALUES (?,?,?,?,?)
+         ON CONFLICT(owner_user_id, name) DO UPDATE SET
+             profile=excluded.profile, updated_at=excluded.updated_at",
+        params![owner_key, name, profile, now, now],
+    )?;
+    let id: i64 = connection.query_row(
+        "SELECT id FROM saved_profiles WHERE owner_user_id=? AND name=?",
+        params![owner_key, name],
+        |row| row.get(0),
+    )?;
+    Ok(id)
+}
+
+pub fn delete_saved_profile(
+    connection: &Connection,
+    owner: Option<i64>,
+    id: i64,
+) -> StorageResult<bool> {
+    let owner_key = owner.unwrap_or(0);
+    let changed = connection.execute(
+        "DELETE FROM saved_profiles WHERE id=? AND owner_user_id=?",
+        params![id, owner_key],
+    )?;
+    Ok(changed > 0)
+}
+
 /// One queued Telegram delivery.
 #[derive(Debug, Clone)]
 pub struct OutboxRow {
@@ -2851,6 +2930,40 @@ mod tests {
         // Enrichment keeps the stored stats instead of replacing them.
         enrich_listing_rows(&connection, &mut rows, None).unwrap();
         assert_eq!(rows[0].market.as_ref().unwrap().median, 300_000);
+    }
+
+    #[test]
+    fn saved_profiles_are_owner_scoped() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let connection = connect(&path).unwrap();
+        let first = save_saved_profile(
+            &connection,
+            Some(42),
+            "ThinkPad",
+            "{\"query\":\"ThinkPad\"}",
+        )
+        .unwrap();
+        let second =
+            save_saved_profile(&connection, Some(73), "iPhone", "{\"query\":\"iPhone\"}").unwrap();
+        // Same name for the same owner updates instead of duplicating.
+        let updated =
+            save_saved_profile(&connection, Some(42), "ThinkPad", "{\"query\":\"T14\"}").unwrap();
+        assert_eq!(first, updated);
+        let own = list_saved_profiles(&connection, Some(42)).unwrap();
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].profile["query"], "T14");
+        assert_eq!(list_saved_profiles(&connection, Some(73)).unwrap().len(), 1);
+        // Another owner cannot delete this profile.
+        assert!(!delete_saved_profile(&connection, Some(73), second + 100).unwrap());
+        assert!(!delete_saved_profile(&connection, Some(73), first).unwrap());
+        assert!(delete_saved_profile(&connection, Some(42), first).unwrap());
+        assert!(
+            list_saved_profiles(&connection, Some(42))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(list_saved_profiles(&connection, None).unwrap().len(), 0);
     }
 
     #[test]

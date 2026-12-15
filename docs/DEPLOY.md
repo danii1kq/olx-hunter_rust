@@ -83,10 +83,11 @@ bash scripts/deploy.sh vds /root/olx-hunter_rust <проверенный-SHA>
 
 ## 5. Миграция и откат
 
-- Текущая схема: `SCHEMA_VERSION = 11`. При старте выполняется автоматическая миграция с резервной копией `<db>.v<версия>.bak`, проверкой целостности `PRAGMA integrity_check` и атомарной заменой файла копии.
+- Текущая схема: `SCHEMA_VERSION = 12`. При старте выполняется автоматическая миграция с резервной копией `<db>.v<версия>.bak`, проверкой целостности `PRAGMA integrity_check` и атомарной заменой файла копии.
 - Миграция v8 -> v9 заполняет `listing_history` из сохранённых снимков `run_items` и `delivered_listings` из подтверждённых отправок `telegram_outbox` без дублей (`NOT EXISTS`/`INSERT OR IGNORE`).
 - v10 разделяет доставку Telegram и JSON-webhook: `webhook_outbox` со своими статусами, ретраями и подтверждением.
 - v11 добавляет `run_items.market_json` (сохранённая медиана), `attempts.duration_ms`, аренду строк outbox (`locked_by`/`locked_until`) и поля наблюдения (`use_ai`, `last_success_at`, `last_status`).
+- v12 добавляет таблицу `saved_profiles` для именованных профилей поиска (изоляция по владельцу).
 - Повторный запуск миграции безопасен и не создаёт дублей.
 
 Ручное восстановление после сбоя:

@@ -4,7 +4,7 @@ import { initTelegram, syncTelegramColors, telegramBackButton, telegramInitData,
 import { ListingCards, ListingDetail, ListingSkeletons, HistorySkeleton } from "./components/Listings"
 import { defaultResultFilters, ResultFilters, type ResultFilterValues } from "./components/ResultFilters"
 import { Settings } from "./components/Settings"
-import type { AccessUser, AdminStats, Bootstrap, CategoryNode, CategorySuggestion, Config, Job, Listing, Run, TelegramAuth, WatchState } from "./types"
+import type { AccessUser, AdminStats, Bootstrap, CategoryNode, CategorySuggestion, Config, Job, Listing, OwnerStats, Run, SavedProfile, TelegramAuth, WatchState } from "./types"
 
 type Page = "listings" | "favorites" | "history"
 type Filter = "all" | "interesting" | "clarify"
@@ -105,6 +105,8 @@ function App() {
   const [runs, setRuns] = useState<Run[]>([])
   const [job, setJob] = useState<Job>(idleJob)
   const [watchState, setWatchState] = useState<WatchState | null>(null)
+  const [profiles, setProfiles] = useState<SavedProfile[]>([])
+  const [ownerStats, setOwnerStats] = useState<OwnerStats | null>(null)
   const [page, setPage] = useState<Page>("listings")
   const [filter, setFilter] = useState<Filter>("interesting")
   const [sort, setSort] = useState("score")
@@ -346,6 +348,24 @@ function App() {
     return () => controller.abort()
   }, [request, token, historyPhase, job.run_id, historyRetry])
 
+  useEffect(() => {
+    if (!token || !settingsOpen) return
+    let cancelled = false
+    request<{ profiles: SavedProfile[] }>("/api/profiles", token)
+      .then((value) => { if (!cancelled) setProfiles(value.profiles ?? []) })
+      .catch(() => { /* saved profiles are optional */ })
+    return () => { cancelled = true }
+  }, [request, token, settingsOpen])
+
+  useEffect(() => {
+    if (!token) return
+    const controller = new AbortController()
+    request<OwnerStats>("/api/stats", token, { signal: controller.signal })
+      .then((value) => { if (!controller.signal.aborted) setOwnerStats(value) })
+      .catch(() => { /* stats are auxiliary */ })
+    return () => controller.abort()
+  }, [request, token, refreshTick, historyPhase, job.run_id])
+
   useEffect(() => () => moreRequest.current?.abort(), [listPath, refreshTick])
 
   useEffect(() => {
@@ -521,6 +541,24 @@ function App() {
     return request<AdminStats>("/api/admin/stats", token ?? "")
   }
 
+  async function reloadProfiles() {
+    if (!token) return
+    const value = await request<{ profiles: SavedProfile[] }>("/api/profiles", token)
+    setProfiles(value.profiles ?? [])
+  }
+
+  async function saveProfile(name: string, config: Config): Promise<void> {
+    if (!token) return
+    await request("/api/profiles", token, { method: "POST", body: JSON.stringify({ name, config }) })
+    await reloadProfiles()
+  }
+
+  async function deleteProfile(id: number): Promise<void> {
+    if (!token) return
+    await request(`/api/profiles/${id}`, token, { method: "DELETE" })
+    await reloadProfiles()
+  }
+
   useEffect(() => watchTelegramChrome(() => {
     if (!manualTheme.current) setTheme(preferredTheme())
   }), [])
@@ -594,6 +632,7 @@ function App() {
     watching={watching}
     onSuggestCategory={suggestCategory} onListUsers={listAccessUsers} onSetAccess={setUserAccess}
     onLoadStats={tgUser?.is_admin ? loadAdminStats : undefined}
+    savedProfiles={profiles} onSaveProfile={saveProfile} onDeleteProfile={deleteProfile}
     onClose={() => setSettingsOpen(false)} onSave={saveSettings} returnFocus={returnFocus} />
 
   if (!boot.setup_completed) return <>
@@ -682,6 +721,7 @@ function App() {
       </>}
 
       {page === "history" ? <>
+        {ownerStats && <p className="run-profile stats-summary">Запусков: {ownerStats.runs} · сохранено объявлений: {ownerStats.saved} · подходит: {ownerStats.included} · запросов к модели сегодня: {ownerStats.attempts_today} · профилей: {ownerStats.saved_profiles}</p>}
         {historyIssue && <Retry text="Не удалось загрузить историю." retry={() => setHistoryRetry((value) => value + 1)} />}
         {runsLoading && !runs.length ? <HistorySkeleton /> : !runs.length && !historyIssue ? <Empty icon="history" title="Поисков ещё не было">
           <p>Результаты появятся после первого запуска.</p><button type="button" className="btn btn-outline" onClick={() => openPage("listings")}>К поиску</button>

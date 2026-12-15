@@ -390,6 +390,9 @@ button.category-row-main:hover, button.category-row:hover { background: var(--ti
 .sort-options { display: grid; gap: 2px; margin-top: 6px; }
 .settings-actions { display: grid; gap: 8px; }
 .admin-stats { margin-top: 12px; }
+.profile-save-row { display: grid; gap: 8px; margin-bottom: 8px; }
+.profile-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.stats-summary { margin: 0; }
 .settings-actions .form-error { grid-column: 1 / -1; }
 .watch-card { flex-wrap: wrap; row-gap: 2px; font-weight: 500; }
 .watch-last { color: var(--muted); }

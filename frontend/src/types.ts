@@ -103,6 +103,16 @@ export type Job = { phase: string; run_id: number | null; run: Run | null; proce
 export type Bootstrap = { token: string; mode?: string; setup_completed: boolean; has_key: boolean; config: Config | null }
 export type CategoryNode = { id: number; name: string; parent_id: number; path: string }
 export type CategorySuggestion = { category_id: number | null; name?: string; path?: string[] }
+export type SavedProfile = { id: number; name: string; profile: Config; created_at: string; updated_at: string }
+export type OwnerStats = {
+  runs: number
+  saved: number
+  included: number
+  attempts_today: number
+  outbox: Record<string, number>
+  saved_profiles: number
+  watch?: { active: boolean; run_id: number | null; interval_seconds: number; last_cycle_at: string | null; last_success_at?: string | null; next_cycle_at: string | null; last_status?: string; last_error: string | null } | null
+}
 export type TelegramAuth = { token: string; user_id: number; access: boolean; is_admin: boolean }
 export type AccessUser = { user_id: number; chat_id: number; username: string | null; first_name: string | null; access: boolean; is_admin: boolean }
 

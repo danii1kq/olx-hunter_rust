@@ -1,7 +1,7 @@
 ﻿import { useEffect, useMemo, useRef, useState } from "react"
 import * as Dialog from "@radix-ui/react-dialog"
 import { Check, ChevronDown, ChevronLeft, ChevronRight, LockKeyhole, X } from "lucide-react"
-import { defaultConfig, type AccessUser, type AdminStats, type CategoryNode, type CategorySuggestion, type Config } from "../types"
+import { defaultConfig, type AccessUser, type AdminStats, type CategoryNode, type CategorySuggestion, type Config, type SavedProfile } from "../types"
 
 type Props = {
   open: boolean
@@ -17,6 +17,9 @@ type Props = {
   onListUsers?: () => Promise<AccessUser[]>
   onSetAccess?: (userId: number, access: boolean) => Promise<void>
   onLoadStats?: () => Promise<AdminStats>
+  savedProfiles?: SavedProfile[]
+  onSaveProfile?: (name: string, config: Config) => Promise<void>
+  onDeleteProfile?: (id: number) => Promise<void>
   onClose: () => void
   onSave: (config: Config, key: string, restart?: boolean) => Promise<void>
 }
@@ -86,7 +89,7 @@ function AdminStatsPanel({ onLoadStats }: { onLoadStats: () => Promise<AdminStat
   </div>
 }
 
-export function Settings({ open, required, config, hasKey, telegram, returnFocus, watching = false, isAdmin = false, categories = [], onSuggestCategory, onListUsers, onSetAccess, onLoadStats, onClose, onSave }: Props) {
+export function Settings({ open, required, config, hasKey, telegram, returnFocus, watching = false, isAdmin = false, categories = [], onSuggestCategory, onListUsers, onSetAccess, onLoadStats, savedProfiles = [], onSaveProfile, onDeleteProfile, onClose, onSave }: Props) {
   const initial = config ?? defaultConfig
   const [query, setQuery] = useState(initial.query)
   const [city, setCity] = useState(initial.city)
@@ -165,9 +168,10 @@ export function Settings({ open, required, config, hasKey, telegram, returnFocus
     if (!next && !required) onClose()
   }
 
-  async function submit(restart = false) {
-    if (saving) return
-    setError("")
+  const [profileName, setProfileName] = useState("")
+  const [profileNotice, setProfileNotice] = useState("")
+
+  function buildConfig(): Config | string {
     const parsedMaxPrice = maxPrice.trim() ? Number.parseInt(maxPrice, 10) : null
     const parsedMinPrice = minPrice.trim() ? Number.parseInt(minPrice, 10) : null
     const parsedAge = Number.parseInt(maxAge, 10)
@@ -178,21 +182,21 @@ export function Settings({ open, required, config, hasKey, telegram, returnFocus
     const parsedNav = Number.parseInt(maxNav, 10)
     const parsedWorkers = Number.parseInt(workers, 10)
     const parsedWatchInterval = Number.parseInt(watchInterval, 10)
-    if (!query.trim()) return setError("Укажите, что вы ищете.")
-    if (!city.trim()) return setError("Укажите город.")
-    if (parsedMinPrice !== null && (!Number.isFinite(parsedMinPrice) || parsedMinPrice <= 0)) return setError("Цена «от» должна быть больше нуля или пустой - без нижней границы.")
-    if (parsedMaxPrice !== null && (!Number.isFinite(parsedMaxPrice) || parsedMaxPrice <= 0)) return setError("Цена «до» должна быть больше нуля или пустой - без верхней границы.")
-    if (parsedMinPrice !== null && parsedMaxPrice !== null && parsedMinPrice > parsedMaxPrice) return setError("Цена «от» не должна быть больше цены «до».")
-    if (!Number.isFinite(parsedAge) || parsedAge < 1 || parsedAge > 168) return setError("Свежесть должна быть от 1 до 168 часов.")
-    if (!Number.isFinite(parsedScore) || parsedScore < 1 || parsedScore > 10) return setError("Порог оценки должен быть от 1 до 10.")
-    if (parsedReference !== null && (!Number.isFinite(parsedReference) || parsedReference <= 0)) return setError("Ориентир цены должен быть больше нуля или пустым.")
-    if (!Number.isFinite(parsedDelay) || parsedDelay < 0 || parsedDelay > 10) return setError("Пауза между запросами должна быть от 0 до 10 секунд.")
-    if (!Number.isFinite(parsedPages) || parsedPages < 1 || parsedPages > 100) return setError("Страниц выдачи должно быть от 1 до 100 (50 карточек на страницу).")
-    if (!Number.isFinite(parsedNav) || parsedNav < 1 || parsedNav > 500) return setError("Предел переходов должен быть от 1 до 500.")
-    if (!Number.isFinite(parsedWorkers) || parsedWorkers < 1 || parsedWorkers > 16) return setError("Параллельных запросов к модели должно быть от 1 до 16.")
-    if (!Number.isFinite(parsedWatchInterval) || parsedWatchInterval < 15 || parsedWatchInterval > 3600) return setError("Интервал наблюдения должен быть от 15 до 3600 секунд.")
-    if (!telegram && !hasKey && !key.trim()) return setError("Укажите ключ модели в разделе «Дополнительно».")
-    const next: Config = {
+    if (!query.trim()) return "???????, ??? ?? ?????."
+    if (!city.trim()) return "??????? ?????."
+    if (parsedMinPrice !== null && (!Number.isFinite(parsedMinPrice) || parsedMinPrice <= 0)) return "???? ???? ?????? ???? ?????? ???? ??? ?????? - ??? ?????? ???????."
+    if (parsedMaxPrice !== null && (!Number.isFinite(parsedMaxPrice) || parsedMaxPrice <= 0)) return "???? ???? ?????? ???? ?????? ???? ??? ?????? - ??? ??????? ???????."
+    if (parsedMinPrice !== null && parsedMaxPrice !== null && parsedMinPrice > parsedMaxPrice) return "???? ???? ?? ?????? ???? ?????? ???? ????."
+    if (!Number.isFinite(parsedAge) || parsedAge < 1 || parsedAge > 168) return "???????? ?????? ???? ?? 1 ?? 168 ?????."
+    if (!Number.isFinite(parsedScore) || parsedScore < 1 || parsedScore > 10) return "????? ?????? ?????? ???? ?? 1 ?? 10."
+    if (parsedReference !== null && (!Number.isFinite(parsedReference) || parsedReference <= 0)) return "???????? ???? ?????? ???? ?????? ???? ??? ??????."
+    if (!Number.isFinite(parsedDelay) || parsedDelay < 0 || parsedDelay > 10) return "????? ????? ????????? ?????? ???? ?? 0 ?? 10 ??????."
+    if (!Number.isFinite(parsedPages) || parsedPages < 1 || parsedPages > 100) return "??????? ?????? ?????? ???? ?? 1 ?? 100 (50 ???????? ?? ????????)."
+    if (!Number.isFinite(parsedNav) || parsedNav < 1 || parsedNav > 500) return "?????? ????????? ?????? ???? ?? 1 ?? 500."
+    if (!Number.isFinite(parsedWorkers) || parsedWorkers < 1 || parsedWorkers > 16) return "???????????? ???????? ? ?????? ?????? ???? ?? 1 ?? 16."
+    if (!Number.isFinite(parsedWatchInterval) || parsedWatchInterval < 15 || parsedWatchInterval > 3600) return "???????? ?????????? ?????? ???? ?? 15 ?? 3600 ??????."
+    if (!telegram && !hasKey && !key.trim()) return "??????? ???? ?????? ? ??????? ???????????????."
+    return {
       ...initial,
       query: query.trim(),
       city: city.trim(),
@@ -218,12 +222,70 @@ export function Settings({ open, required, config, hasKey, telegram, returnFocus
         workers: parsedWorkers,
       },
     }
+  }
+
+  function applyProfile(profile: Config) {
+    setQuery(profile.query)
+    setCity(profile.city)
+    setMaxPrice(profile.max_price_kzt ? String(profile.max_price_kzt) : "")
+    setMinPrice(profile.min_price_kzt ? String(profile.min_price_kzt) : "")
+    setMaxAge(String(profile.max_age_hours))
+    setMinScore(String(profile.min_score))
+    setReference(profile.reference_price_kzt ? String(profile.reference_price_kzt) : "")
+    setDelay(String(profile.request_delay_seconds))
+    setMaxPages(String(profile.max_pages))
+    setMaxNav(String(profile.max_navigations))
+    setWorkers(String(profile.ai.workers))
+    setModel(profile.ai.model)
+    setFallbackModel(profile.ai.fallback_model ?? "")
+    setDesired((profile.desired ?? []).join("\n"))
+    setFlags((profile.red_flags ?? []).join("\n"))
+    setRequiredKeywords((profile.required_keywords ?? []).join("\n"))
+    setExcludedKeywords((profile.excluded_keywords ?? []).join("\n"))
+    setCondition(profile.condition ?? "")
+    setWatchInterval(String(profile.watch_interval_seconds ?? 120))
+    setCategoryId(profile.category_id ?? null)
+    setProfileNotice("??????? ???????? ? ?????. ??????? ?????????? ??????????, ????? ????????? ???.")
+    setError("")
+  }
+
+  async function persistProfile() {
+    if (!onSaveProfile || saving) return
+    setError("")
+    setProfileNotice("")
+    const name = profileName.trim()
+    if (!name) { setError("??????? ???????? ???????."); return }
+    const built = buildConfig()
+    if (typeof built === "string") { setError(built); return }
     setSaving(true)
     try {
-      await onSave(next, key.trim(), restart)
+      await onSaveProfile(name, built)
+      setProfileName("")
+      setProfileNotice(`??????? ?${name}? ????????.`)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "?? ??????? ????????? ???????")
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function removeProfile(id: number) {
+    if (!onDeleteProfile) return
+    setError("")
+    try { await onDeleteProfile(id) } catch (err) { setError(err instanceof Error ? err.message : "?? ??????? ??????? ???????") }
+  }
+
+  async function submit(restart = false) {
+    if (saving) return
+    setError("")
+    const built = buildConfig()
+    if (typeof built === "string") { setError(built); return }
+    setSaving(true)
+    try {
+      await onSave(built, key.trim(), restart)
       setKey("")
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Не удалось сохранить настройки")
+      setError(err instanceof Error ? err.message : "?? ??????? ????????? ?????????")
     } finally {
       setSaving(false)
     }
@@ -359,6 +421,21 @@ export function Settings({ open, required, config, hasKey, telegram, returnFocus
           {telegram && <p className="form-hint with-icon"><LockKeyhole size={15} />Ключ модели задаётся на сервере.</p>}
           </details>
 
+          {(onSaveProfile || savedProfiles.length > 0) && <details className="advanced-settings">
+            <summary>??????????? ??????? <ChevronDown size={18} /></summary>
+            {profileNotice && <p className="form-hint" role="status">{profileNotice}</p>}
+            {onSaveProfile && <div className="profile-save-row">
+              <label className="field"><span>???????? ???????</span><input className="input" value={profileName} maxLength={80} onChange={(e) => setProfileName(e.target.value)} placeholder="????????, ThinkPad ?? 200 ???." /></label>
+              <button type="button" className="btn btn-outline" disabled={saving} onClick={() => void persistProfile()}>????????? ??????? ???????</button>
+            </div>}
+            {savedProfiles.length === 0 ? <p className="form-hint">??????????? ???????? ???? ???.</p> : savedProfiles.map((saved) => <div className="access-row" key={saved.id}>
+              <span>{saved.name}{saved.profile?.query ? ` ? ${saved.profile.query}` : ""}{saved.profile?.city ? ` ? ${saved.profile.city}` : ""}</span>
+              <span className="profile-actions">
+                <button type="button" className="btn btn-outline btn-small" onClick={() => applyProfile(saved.profile)}>?????????</button>
+                <button type="button" className="btn btn-ghost btn-small" onClick={() => void removeProfile(saved.id)}>???????</button>
+              </span>
+            </div>)}
+          </details>}
           {isAdmin && ((onListUsers && onSetAccess) || onLoadStats) && <details className="advanced-settings">
             <summary>Администрирование <ChevronDown size={18} /></summary>
             {onListUsers && onSetAccess && <AccessAdmin onListUsers={onListUsers} onSetAccess={onSetAccess} />}
