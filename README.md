@@ -37,7 +37,7 @@ The interface opens at `http://127.0.0.1:8765`. Before the first run, set up a s
 LLM_API_KEY=...
 ```
 
-The compiled frontend lives in `frontend/dist`. If you change the interface sources, rebuild it with `npm ci && npm run build` inside `frontend`.
+The compiled frontend lives in `frontend/dist`. If you change the interface sources, rebuild it with `npm ci && npm run build` inside `frontend`. After building, run `npx playwright install chromium webkit` once and `npm test` to check both themes, navigation, filters, and watch controls against a simulated Telegram client and API. The browser tests use a local preview on port 4187.
 
 ## Command line
 

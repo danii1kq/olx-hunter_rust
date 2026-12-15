@@ -1,0 +1,137 @@
+import type { Page } from "@playwright/test"
+import { defaultConfig, type Config, type Listing, type Run } from "../src/types"
+
+type Options = {
+  theme?: "light" | "dark"
+  active?: boolean
+  setup?: boolean
+  saved?: string
+  stopFails?: boolean
+  listFails?: boolean
+  pricesFail?: boolean
+  admin?: boolean
+  local?: boolean
+}
+
+export async function openHunter(page: Page, options: Options = {}) {
+  const errors: string[] = []
+  page.on("pageerror", error => errors.push(error.message))
+  const config: Config = { ...defaultConfig, city: "Алматы", query: "ThinkPad T14" }
+  const state = {
+    active: options.active ?? true,
+    profile: config,
+    saved: { ...config, query: options.saved ?? config.query },
+    pendingStop: 0,
+    commands: [] as string[],
+    requests: [] as URL[],
+    items: [] as Listing[],
+    errors,
+  }
+  const photo = "https://test.olxcdn.com/photo"
+  for (let id = 1; id <= 55; id++) state.items.push({
+    id, run_id: 41, included: true, favorite: id === 2, reason: null,
+    listing: { title: "ThinkPad T14 Gen " + id + ", 16 ГБ, SSD 512 ГБ, хорошее состояние", price_kzt: 139000 + id * 1000,
+      city: "Алматы", url: "https://www.olx.kz/d/obyavlenie/thinkpad-ID" + id + ".html",
+      published_at: "2026-12-01T08:00:00Z", image_url: photo, photos: [photo, photo + "2"] },
+    analysis: { verdict: "inspect", score: 9, summary: "Подходит по характеристикам.", pros: ["Хорошая цена"],
+      risks: ["Неизвестен износ батареи"], questions_to_seller: ["Сколько держит батарея?"] },
+    market: { median: 168000, count: 12, low: 147000, high: 183000, scope: "model_city", comparability: id === 2 ? "low" : "high" },
+    price_drop_percent: id % 2 === 1 ? 8 : null,
+  })
+
+  await page.addInitScript(({ theme, local }) => {
+    if (local) return
+    let back: (() => void) | undefined
+    let visible = false
+    window.addEventListener("test-back", () => { if (visible) back?.() })
+    Object.assign(window, { Telegram: { WebApp: {
+      initData: "test", colorScheme: theme, safeAreaInset: { top: 18, bottom: 17 },
+      BackButton: {
+        onClick: (cb: () => void) => { back = cb }, offClick: () => { back = undefined },
+        show: () => { visible = true }, hide: () => { visible = false },
+      },
+      openLink: (url: string) => document.body.dataset.link = url,
+    } } })
+  }, { theme: options.theme ?? "light", local: !!options.local })
+  await page.route("https://telegram.org/**", route => route.fulfill({ contentType: "application/javascript", body: "" }))
+  await page.route("https://test.olxcdn.com/**", route => route.fulfill({
+    contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="120"><rect width="200" height="120" fill="#64748b"/></svg>',
+  }))
+  let pricesFail = !!options.pricesFail
+  let listFails = !!options.listFails
+  await page.route("**/api/**", async route => {
+    const req = route.request()
+    const url = new URL(req.url())
+    const q = url.searchParams
+    const path = url.pathname.slice(5)
+    const method = req.method()
+    state.requests.push(url)
+    if (method !== "GET" && path !== "telegram/auth") state.commands.push(path)
+    const respond = (json: unknown, status = 200) => route.fulfill({ json, status })
+    const run: Run = {
+      id: 41, profile: state.profile, status: state.active ? "watching" : "completed",
+      started_at: "2026-12-01T08:00:00Z", saved: state.items.length, included: state.items.length,
+      analyzed: state.items.length, pending: 0, needs_retry: 0, collection_finished: true,
+      collection_error: null, analysis_error: null, analysis_retry_at: null,
+    }
+    if (path === "telegram/auth") return respond({ token: "test", access: true, user_id: 7, is_admin: !!options.admin })
+    if (path === "bootstrap") return respond({ mode: options.local ? "local" : "telegram", token: "test",
+      config: options.setup === false ? null : state.saved, setup_completed: options.setup !== false, has_key: true })
+    if (path === "scans/current") {
+      if (state.pendingStop && --state.pendingStop === 0) state.active = false
+      return respond({ run, phase: state.active ? "watching" : "completed", run_id: run.id, watch: state.active, error: null })
+    }
+    if (path === "watch" && method === "GET") return respond({
+      active: state.active, running: state.active, profile: state.profile, run_id: run.id, interval_seconds: 120,
+      next_cycle_at: "2026-12-01T08:02:00Z", last_success_at: "2026-12-01T08:00:00Z", last_status: "completed",
+    })
+    if (path === "watch/stop") {
+      if (options.stopFails) return respond({ detail: "Остановка не подтверждена" }, 503)
+      state.pendingStop = 2
+      return respond({ stopping: true })
+    }
+    if (path === "watch" || path === "scans") {
+      if (state.active) return respond({ detail: "Поиск ещё активен" }, 409)
+      state.profile = state.saved
+      state.active = path === "watch"
+      return respond({ started: true }, 202)
+    }
+    if (path === "settings") {
+      state.saved = req.postDataJSON().config
+      return respond({ has_key: true })
+    }
+    if (path === "profiles") return respond({ profiles: [{ id: 1, name: "Телефон", profile: { ...config, query: "iPhone 15" } }] })
+    if (path === "runs") return respond([run])
+    if (path === "listings") {
+      if (listFails) { listFails = false; return respond({}, 503) }
+      const offset = Number(q.get("offset") ?? 0)
+      const limit = Number(q.get("limit") ?? 200)
+      return respond(state.items.filter(item =>
+        (!q.has("favorites") || item.favorite) && (!q.has("price_drop") || item.price_drop_percent) &&
+        (!q.has("q") || item.listing.title.includes(q.get("q")!)) &&
+        (!q.has("verdict") || item.analysis?.verdict === q.get("verdict"))
+      ).slice(offset, offset + limit))
+    }
+    if (path.endsWith("/favorite")) {
+      const id = Number(path.split("/")[1])
+      const favorite = req.postDataJSON().favorite
+      state.items.find(item => item.id === id)!.favorite = favorite
+      return respond({ ids: [id], favorite })
+    }
+    if (path.endsWith("/prices")) {
+      if (pricesFail) { pricesFail = false; return respond({}, 500) }
+      return respond([{ price_kzt: 152000, recorded_at: "2026-11-01T08:00:00Z" }, { price_kzt: 140000, recorded_at: "2026-11-02T08:00:00Z" }])
+    }
+    if (path === "stats") return respond({ saved: 55, runs: 1, included: 55, attempts_today: 11, saved_profiles: 1 })
+    if (path === "categories") return respond({ categories: [] })
+    if (path === "access/users") return respond({ users: [] })
+    if (path === "admin/stats") return respond({ outbox: {}, active_watches: [], attempts_today: 0, pending_queue: 0 })
+    return respond({})
+  })
+  await page.goto("/")
+  return state
+}
+
+export async function back(page: Page) {
+  await page.evaluate(() => window.dispatchEvent(new Event("test-back")))
+}
