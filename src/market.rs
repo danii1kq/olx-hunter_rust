@@ -4,13 +4,13 @@
 //! model never invents them: the pipeline computes a median with an
 //! interquartile filter and passes it as an optional anchor.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::listing::{Listing, matches_query, query_tokens};
+use crate::listing::{Listing, matches_query, olx_id, query_tokens, search_tokens};
 
 /// One comparable price sample with its scope.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarketStats {
     pub median: i64,
     pub low: i64,
@@ -27,9 +27,11 @@ impl MarketStats {
     /// Human-readable scope for the UI and Telegram captions.
     pub fn scope_label(&self) -> &'static str {
         match self.scope.as_str() {
+            "model_memory_city" => "той же модели и памяти в вашем городе",
             "model_city" | "spec_city" => "той же модели в вашем городе",
             "brand_city" => "того же бренда в вашем городе",
             "city" => "по запросу в вашем городе",
+            "model_memory_country" => "той же модели и памяти по Казахстану",
             "model_country" | "spec_country" => "той же модели по Казахстану",
             "brand_country" => "того же бренда по Казахстану",
             _ => "по запросу по Казахстану",
@@ -47,10 +49,62 @@ impl MarketStats {
 
 fn comparability_for(scope: &str) -> &'static str {
     match scope {
-        "model_city" | "model_country" => "high",
+        "model_memory_city" | "model_memory_country" | "model_city" | "model_country" => "high",
         "spec_city" | "spec_country" | "brand_city" | "brand_country" => "medium",
         _ => "low",
     }
+}
+
+/// Extracts a normalized memory/storage marker ("128gb", "1tb") from a
+/// title or attribute value.
+fn memory_key(text: &str) -> Option<String> {
+    let tokens = search_tokens(text);
+    for pair in tokens.windows(2) {
+        if pair[0].chars().all(|character| character.is_ascii_digit())
+            && matches!(pair[1].as_str(), "gb" | "гб" | "tb" | "тб")
+        {
+            let unit = if pair[1].starts_with('т') {
+                "tb"
+            } else {
+                "gb"
+            };
+            return Some(format!("{}{unit}", pair[0]));
+        }
+    }
+    None
+}
+
+fn memory_of(title: &str, attributes: &Map<String, Value>) -> Option<String> {
+    for (key, value) in attributes {
+        let lowered = key.to_lowercase();
+        if !(lowered.contains("memory")
+            || lowered.contains("storage")
+            || lowered.contains("память")
+            || lowered.contains("объем")
+            || lowered.contains("объём"))
+        {
+            continue;
+        }
+        if let Some(text) = value.as_str() {
+            if let Some(memory) = memory_key(text) {
+                return Some(memory);
+            }
+            let trimmed = text.trim();
+            if trimmed.chars().all(|character| character.is_ascii_digit()) {
+                let unit = if lowered.contains("tb") { "tb" } else { "gb" };
+                return Some(format!("{trimmed}{unit}"));
+            }
+        }
+        if let Some(number) = value.as_i64() {
+            let unit = if lowered.contains("tb") || lowered.contains("тб") {
+                "tb"
+            } else {
+                "gb"
+            };
+            return Some(format!("{number}{unit}"));
+        }
+    }
+    memory_key(title)
 }
 
 /// Modification tokens that distinguish variants of the same model:
@@ -109,6 +163,7 @@ pub struct MarketCandidate {
     pub model: Option<String>,
     pub modifiers: Vec<String>,
     pub state: Option<String>,
+    pub memory: Option<String>,
 }
 
 /// In-memory index of market candidates. Loading all snapshots once per
@@ -169,20 +224,24 @@ impl MarketIndex {
         let target_brand = brand_of(target_title, target_attributes);
         let target_model = model_token(target_title);
         let target_modifiers = model_modifiers(target_title);
+        let target_memory = memory_of(target_title, target_attributes);
         let target_state = target_attributes
             .get("state")
             .and_then(Value::as_str)
             .map(str::to_lowercase);
         let freshness_cutoff = (chrono::Utc::now() - chrono::Duration::days(30)).timestamp();
         let city_lower = city.to_lowercase();
+        let mut model_memory_city = Vec::new();
         let mut model_city = Vec::new();
         let mut spec_city = Vec::new();
         let mut brand_city = Vec::new();
         let mut city_all = Vec::new();
+        let mut model_memory_country = Vec::new();
         let mut model_country = Vec::new();
         let mut spec_country = Vec::new();
         let mut brand_country = Vec::new();
         let mut country_all = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
         for candidate in &self.candidates {
             if !candidate.market_eligible {
                 continue;
@@ -194,6 +253,13 @@ impl MarketIndex {
                 continue;
             }
             if !matches_query(&candidate.title, query) {
+                continue;
+            }
+            let identity = olx_id(&candidate.url)
+                .or_else(|| (!candidate.url.is_empty()).then(|| candidate.url.clone()));
+            if let Some(identity) = identity
+                && !seen_ids.insert(identity)
+            {
                 continue;
             }
             let same_state = match &target_state {
@@ -216,6 +282,8 @@ impl MarketIndex {
                 && target_model.is_some()
                 && candidate.model == target_model
                 && candidate.modifiers == target_modifiers;
+            let is_model_memory =
+                is_model && target_memory.is_some() && candidate.memory == target_memory;
             let price = candidate.price_kzt;
             country_all.push(price);
             if matches_spec {
@@ -225,6 +293,9 @@ impl MarketIndex {
                 brand_country.push(price);
                 if is_model {
                     model_country.push(price);
+                    if is_model_memory {
+                        model_memory_country.push(price);
+                    }
                 }
             }
             if same_city {
@@ -236,14 +307,19 @@ impl MarketIndex {
                     brand_city.push(price);
                     if is_model {
                         model_city.push(price);
+                        if is_model_memory {
+                            model_memory_city.push(price);
+                        }
                     }
                 }
             }
         }
         for (prices, scope, min_count) in [
+            (model_memory_city, "model_memory_city", 8),
             (model_city, "model_city", 8),
             (spec_city, "spec_city", 10),
             (brand_city, "brand_city", 10),
+            (model_memory_country, "model_memory_country", 8),
             (model_country, "model_country", 8),
             (spec_country, "spec_country", 10),
             (brand_country, "brand_country", 10),
@@ -295,6 +371,7 @@ fn candidate_from_snapshot(value: &Value) -> Option<MarketCandidate> {
     let brand = brand_of(&title, &attributes);
     let model = model_token(&title);
     let modifiers = model_modifiers(&title);
+    let memory = memory_of(&title, &attributes);
     let state = attributes
         .get("state")
         .and_then(Value::as_str)
@@ -322,6 +399,7 @@ fn candidate_from_snapshot(value: &Value) -> Option<MarketCandidate> {
         model,
         modifiers,
         state,
+        memory,
     })
 }
 
@@ -340,6 +418,7 @@ fn candidate_from_listing(listing: &Listing) -> Option<MarketCandidate> {
     let brand = brand_of(&listing.title, &attributes);
     let model = model_token(&listing.title);
     let modifiers = model_modifiers(&listing.title);
+    let memory = memory_of(&listing.title, &attributes);
     let state = attributes
         .get("state")
         .and_then(Value::as_str)
@@ -359,6 +438,7 @@ fn candidate_from_listing(listing: &Listing) -> Option<MarketCandidate> {
         model,
         modifiers,
         state,
+        memory,
     })
 }
 
@@ -577,5 +657,59 @@ mod tests {
     fn labels_every_scope() {
         let stats = market_stats(&[100; 10], "spec_country").unwrap();
         assert!(stats.scope_label().contains("Казахстан"));
+        let stats = market_stats(&[100; 10], "model_memory_city").unwrap();
+        assert!(stats.scope_label().contains("памяти"));
+    }
+
+    #[test]
+    fn sample_deduplicates_olx_ids_and_prefers_same_memory() {
+        let now = chrono::Utc::now().to_rfc3339();
+        let snapshot = |id: usize, title: &str, price: i64| {
+            serde_json::json!({
+                "url": format!("https://www.olx.kz/d/obyavlenie/x-ID{id}.html"),
+                "title": title,
+                "price_kzt": price,
+                "city": "Алматы",
+                "published_at": now,
+                "attributes": {"state": "Б/у"},
+            })
+            .to_string()
+        };
+        let mut snapshots = Vec::new();
+        for index in 0..9 {
+            snapshots.push(snapshot(
+                1000 + index,
+                "iPhone 15 256GB",
+                300_000 + index as i64 * 1000,
+            ));
+        }
+        // Duplicate OLX id with an absurd price must not affect the median.
+        snapshots.push(snapshot(1000, "iPhone 14 256GB", 50_000));
+        // Same model but different memory must not enter the tight bucket.
+        for index in 0..9 {
+            snapshots.push(snapshot(
+                2000 + index,
+                "iPhone 15 128GB",
+                200_000 + index as i64 * 1000,
+            ));
+        }
+        let index = MarketIndex::from_snapshots(&snapshots);
+        let attrs = serde_json::json!({"state": "Б/у"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let (prices, scope, _) = index.sample(
+            "Алматы",
+            "iphone 15",
+            "iPhone 15 256 ГБ",
+            &attrs,
+            "https://www.olx.kz/d/obyavlenie/target-ID9999.html",
+        );
+        assert_eq!(scope, "model_memory_city");
+        assert_eq!(prices.len(), 9);
+        assert!(prices.iter().all(|price| *price >= 300_000));
+        let stats = market_stats_min(&prices, scope, 8).unwrap();
+        assert_eq!(stats.median, 304_000);
+        assert!(stats.comparability == "high");
     }
 }

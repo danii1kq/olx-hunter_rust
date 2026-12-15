@@ -20,7 +20,11 @@ static WORD_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[^\W_]+").expect("valid 
 static TODAY_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)(сегодня|вчера)\s+в\s+(\d{1,2}):(\d{2})").expect("valid regex"));
 static DAY_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(\d{1,2})\s+([а-яё]+)\s+(\d{4})").expect("valid regex"));
+    Lazy::new(|| Regex::new(r"(?i)(\d{1,2})\s+([а-яё]+)(?:\s+(\d{4}))?").expect("valid regex"));
+static DMY_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?").expect("valid regex"));
+static ISO_DATE_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(\d{4})-(\d{2})-(\d{2})").expect("valid regex"));
 static CONTACT_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"https?://\S+|www\.\S+|[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}").expect("valid regex")
 });
@@ -287,6 +291,119 @@ const ACCESSORY_MARKERS: &[&str] = &[
 /// True when the user's query explicitly asks for the same kind of thing
 /// as the marker ("чехол", "аккумулятор", "не работает"), so the filter
 /// must not hide it.
+/// Context markers showing an accessory/repair word is a bonus or extra
+/// rather than the item itself ("iPhone 15 + чехол в подарок").
+const BONUS_MARKERS: &[&str] = &["в подарок", "подарок", "в комплекте", "комплект", "бонус"];
+
+fn context_window(
+    lowered: &str,
+    index: usize,
+    end: usize,
+    before: usize,
+    after: usize,
+) -> (&str, &str) {
+    let start = lowered[..index]
+        .char_indices()
+        .rev()
+        .take(before)
+        .last()
+        .map(|(offset, _)| offset)
+        .unwrap_or(0);
+    let stop = lowered[end..]
+        .char_indices()
+        .take(after)
+        .last()
+        .map(|(offset, character)| end + offset + character.len_utf8())
+        .unwrap_or(lowered.len());
+    (&lowered[start..index], &lowered[end..stop])
+}
+
+fn is_negated(lowered: &str, index: usize, end: usize) -> bool {
+    let (prefix, suffix) = context_window(lowered, index, end, 24, 24);
+    const PREFIX_NEGATIONS: &[&str] = &["без ", "не ", "не имеет ", "нет "];
+    const SUFFIX_NEGATIONS: &[&str] = &[
+        " не требуется",
+        " не нужен",
+        " не нужна",
+        " не было",
+        " отсутствует",
+    ];
+    PREFIX_NEGATIONS
+        .iter()
+        .any(|marker| prefix.contains(marker))
+        || SUFFIX_NEGATIONS
+            .iter()
+            .any(|marker| suffix.contains(marker))
+}
+
+fn is_bonus_context(lowered: &str, index: usize, end: usize) -> bool {
+    let (prefix, suffix) = context_window(lowered, index, end, 28, 28);
+    let context = format!("{prefix}|{suffix}");
+    BONUS_MARKERS.iter().any(|marker| context.contains(marker))
+        || prefix.trim_end().ends_with('+')
+        || suffix.trim_start().starts_with('+')
+}
+
+fn has_unwanted_accessory(title_lower: &str, query_lower: &str) -> bool {
+    for marker in ACCESSORY_MARKERS {
+        for (index, matched) in title_lower.match_indices(marker) {
+            let end = index + matched.len();
+            if is_negated(title_lower, index, end) || is_bonus_context(title_lower, index, end) {
+                continue;
+            }
+            if !query_mentions(query_lower, marker) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Checks a configured keyword against a listing text. Numeric tokens match
+/// at token boundaries ("128" matches "128GB" and "12/128" but not "1280"),
+/// and common unit spellings ("ГБ"/"GB") are treated as equal.
+fn keyword_matches(haystack_lower: &str, keyword: &str) -> bool {
+    let keyword = keyword.trim().to_lowercase().replace('ё', "е");
+    if keyword.is_empty() {
+        return true;
+    }
+    let normalize_unit = |token: String| -> String {
+        match token.as_str() {
+            "gb" | "гб" => "gb".into(),
+            "tb" | "тб" => "tb".into(),
+            "mb" | "мб" => "mb".into(),
+            "mm" | "мм" => "mm".into(),
+            "inch" | "дюйм" | "дюйма" | "дюймов" => "inch".into(),
+            _ => token,
+        }
+    };
+    let keyword_tokens: Vec<String> = search_tokens(&keyword)
+        .into_iter()
+        .map(normalize_unit)
+        .collect();
+    if keyword_tokens.is_empty() {
+        return haystack_lower.contains(&keyword);
+    }
+    let haystack = haystack_lower.replace('ё', "е");
+    let haystack_tokens: Vec<String> = search_tokens(&haystack)
+        .into_iter()
+        .map(normalize_unit)
+        .collect();
+    if keyword_tokens.len() == 2
+        && keyword_tokens[0].chars().all(|c| c.is_ascii_digit())
+        && matches!(keyword_tokens[1].as_str(), "gb" | "tb" | "mb")
+    {
+        return haystack_tokens
+            .iter()
+            .any(|token| token == &keyword_tokens[0]);
+    }
+    keyword_tokens.iter().all(|wanted| {
+        haystack_tokens
+            .iter()
+            .any(|candidate| tokens_match(wanted, candidate))
+    })
+}
+
 fn query_mentions(query_lower: &str, marker: &str) -> bool {
     if query_lower.contains(marker) {
         return true;
@@ -365,9 +482,11 @@ pub fn filter_reason(
         }
     }
     let haystack = format!("{} {}", listing.title, listing.description).to_lowercase();
-    if config.required_keywords.iter().any(|keyword| {
-        !keyword.trim().is_empty() && !haystack.contains(&keyword.trim().to_lowercase())
-    }) {
+    if config
+        .required_keywords
+        .iter()
+        .any(|keyword| !keyword_matches(&haystack, keyword))
+    {
         return Some("missing_required_keyword");
     }
     if config.excluded_keywords.iter().any(|keyword| {
@@ -382,11 +501,7 @@ pub fn filter_reason(
     }
     let query_lower = config.query.to_lowercase();
     let title_lower = listing.title.to_lowercase();
-    if let Some(marker) = ACCESSORY_MARKERS
-        .iter()
-        .find(|marker| title_lower.contains(**marker))
-        && !query_mentions(&query_lower, marker)
-    {
+    if has_unwanted_accessory(&title_lower, &query_lower) {
         return Some("accessory_or_parts");
     }
     if let Some(marker) = market_exclusion(&format!(
@@ -444,26 +559,13 @@ const MARKET_EXCLUSIONS: &[&str] = &[
     "реальные цены",
 ];
 
-fn is_negated(lowered: &str, index: usize) -> bool {
-    // Stay on char boundaries: Cyrillic is two bytes per char.
-    let start = lowered[..index]
-        .char_indices()
-        .rev()
-        .take(10)
-        .last()
-        .map(|(offset, _)| offset)
-        .unwrap_or(0);
-    let prefix = &lowered[start..index];
-    prefix.contains("без ") || prefix.contains("не имеет")
-}
-
 /// Returns the first exclusion marker found in a listing text.
 pub fn market_exclusion(text: &str) -> Option<&'static str> {
     let lowered = text.to_lowercase();
     MARKET_EXCLUSIONS.iter().copied().find(|marker| {
         lowered
             .match_indices(marker)
-            .any(|(index, _)| !is_negated(&lowered, index))
+            .any(|(index, matched)| !is_negated(&lowered, index, index + matched.len()))
     })
 }
 /// Replaces links, e-mail addresses and phone numbers with a neutral marker.
@@ -491,10 +593,56 @@ pub fn parse_date(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     if let Some(captures) = DAY_RE.captures(&text) {
         let day: u32 = captures[1].parse().ok()?;
         let month = month_number(&captures[2])?;
-        let year: i32 = captures[3].parse().ok()?;
+        let year = match captures.get(3) {
+            Some(year) => year.as_str().parse().ok()?,
+            None => {
+                // Yearless dates belong to the current year unless that
+                // would place them in the future, then to the previous year.
+                let candidate = NaiveDate::from_ymd_opt(local.year(), month, day)?;
+                if candidate > local.date_naive() + Duration::days(1) {
+                    local.year() - 1
+                } else {
+                    local.year()
+                }
+            }
+        };
         let date = NaiveDate::from_ymd_opt(year, month, day)?;
         return olx_offset()
             .with_ymd_and_hms(date.year(), date.month(), date.day(), 0, 0, 0)
+            .single()
+            .map(|date| date.with_timezone(&Utc));
+    }
+    if let Some(captures) = DMY_RE.captures(&text) {
+        let day: u32 = captures[1].parse().ok()?;
+        let month: u32 = captures[2].parse().ok()?;
+        let year = match captures.get(3) {
+            Some(year) => {
+                let parsed: i32 = year.as_str().parse().ok()?;
+                if parsed < 100 { 2000 + parsed } else { parsed }
+            }
+            None => local.year(),
+        };
+        let date = NaiveDate::from_ymd_opt(year, month, day)?;
+        return olx_offset()
+            .with_ymd_and_hms(date.year(), date.month(), date.day(), 0, 0, 0)
+            .single()
+            .map(|date| date.with_timezone(&Utc));
+    }
+    if let Some(captures) = ISO_DATE_RE.captures(&text) {
+        let year: i32 = captures[1].parse().ok()?;
+        let month: u32 = captures[2].parse().ok()?;
+        let day: u32 = captures[3].parse().ok()?;
+        let date = NaiveDate::from_ymd_opt(year, month, day)?;
+        return olx_offset()
+            .with_ymd_and_hms(date.year(), date.month(), date.day(), 0, 0, 0)
+            .single()
+            .map(|date| date.with_timezone(&Utc));
+    }
+    if text.contains("сегодня") || text.contains("вчера") {
+        let days_back = i64::from(text.contains("вчера"));
+        let day = local.date_naive() - Duration::days(days_back);
+        return olx_offset()
+            .with_ymd_and_hms(day.year(), day.month(), day.day(), 0, 0, 0)
             .single()
             .map(|date| date.with_timezone(&Utc));
     }
@@ -541,7 +689,11 @@ pub fn query_tokens(text: &str) -> Vec<String> {
 /// that use another word for the same kind of item ("телефон" finds
 /// "смартфон" and "iPhone"). Precision is left to the model stage.
 const SYNONYM_GROUPS: &[&[&str]] = &[
-    &["телефон", "смартфон", "айфон", "iphone"],
+    // Generic category words are synonyms for each other, while Apple
+    // brand/model words are a separate group: query "iphone" must not
+    // match every smartphone.
+    &["телефон", "смартфон"],
+    &["айфон", "iphone"],
     &["ноутбук", "ноут", "лэптоп", "laptop", "макбук", "macbook"],
     &["авто", "автомобиль", "машина", "car"],
     &["телевизор", "телик", "tv"],
@@ -554,13 +706,26 @@ fn stem_match(left: &str, right: &str) -> bool {
     shortest >= 4 && (left.starts_with(right) || right.starts_with(left))
 }
 
+fn token_in_group(token: &str, group: &[&str]) -> bool {
+    group
+        .iter()
+        .any(|member| *member == token || stem_match(member, token))
+}
+
 fn synonym_group(token: &str) -> Option<usize> {
     // Word forms count too: "смартфоны" belongs to the "смартфон" group.
-    SYNONYM_GROUPS.iter().position(|group| {
-        group
-            .iter()
-            .any(|member| *member == token || stem_match(member, token))
-    })
+    SYNONYM_GROUPS
+        .iter()
+        .position(|group| token_in_group(token, group))
+}
+
+/// Generic category queries ("телефон", "смартфон") also match iPhone
+/// listings, but a specific "iphone"/"айфон" query never matches another
+/// smartphone brand.
+fn generic_matches_iphone(query_token: &str, title_token: &str) -> bool {
+    const GENERIC: &[&str] = &["телефон", "смартфон"];
+    const IPHONE: &[&str] = &["айфон", "iphone"];
+    token_in_group(query_token, GENERIC) && token_in_group(title_token, IPHONE)
 }
 
 /// Token match without synonyms (equal or shared stem). Used when checking
@@ -579,6 +744,9 @@ pub fn tokens_match(left: &str, right: &str) -> bool {
     if let (Some(a), Some(b)) = (synonym_group(left), synonym_group(right))
         && a == b
     {
+        return true;
+    }
+    if generic_matches_iphone(left, right) {
         return true;
     }
     stem_match(left, right)
@@ -653,6 +821,20 @@ mod tests {
             Some(Utc.with_ymd_and_hms(2026, 12, 3, 19, 0, 0).unwrap())
         );
         assert_eq!(parse_date("неизвестно", now()), None);
+        // Fallback formats: yearless day-month, numeric dates and bare days.
+        assert_eq!(
+            parse_date("4 декабря", now()),
+            Some(Utc.with_ymd_and_hms(2026, 12, 3, 19, 0, 0).unwrap())
+        );
+        assert_eq!(
+            parse_date("04.12.2026", now()),
+            Some(Utc.with_ymd_and_hms(2026, 12, 3, 19, 0, 0).unwrap())
+        );
+        assert_eq!(
+            parse_date("вчера", now()),
+            Some(Utc.with_ymd_and_hms(2026, 12, 4, 19, 0, 0).unwrap())
+        );
+        assert_eq!(parse_date("31.02.2026", now()), None);
     }
 
     #[test]
@@ -681,6 +863,61 @@ mod tests {
         // Specific tokens still have to match.
         assert!(!matches_query("iPhone 12", "iphone 13"));
         assert!(!matches_query("Смартфон Samsung", "ноутбук"));
+        // An iPhone query must not match another brand that has a number 15.
+        assert!(!matches_query("Samsung Galaxy A15 128 ГБ", "iphone"));
+        assert!(!matches_query("Samsung Galaxy A15 128 ГБ", "iphone 15"));
+    }
+
+    #[test]
+    fn accessory_and_negation_context_keep_real_items() {
+        let config = Config::from_toml("query = \"iphone 15\"\ncity = \"Алматы\"\n").unwrap();
+        let listing = |title: &str| Listing {
+            url: "https://www.olx.kz/d/obyavlenie/x-ID1.html".into(),
+            title: title.into(),
+            price_kzt: Some(300_000),
+            city: Some("Алматы".into()),
+            published_at: Some(now() - Duration::hours(1)),
+            description: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            filter_reason(
+                &listing("iPhone 15 128GB + чехол в подарок"),
+                &config,
+                now(),
+                None,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            filter_reason(
+                &listing("iPhone 15 128GB, ремонт не требуется"),
+                &config,
+                now(),
+                None,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            filter_reason(
+                &listing("iPhone 15 128GB без ремонта"),
+                &config,
+                now(),
+                None,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            filter_reason(&listing("Ремонт iPhone 15"), &config, now(), None, false),
+            Some("accessory_or_parts")
+        );
+        assert_eq!(
+            filter_reason(&listing("Чехол для iPhone 15"), &config, now(), None, false),
+            Some("accessory_or_parts")
+        );
     }
 
     #[test]
@@ -753,6 +990,49 @@ mod tests {
         assert_eq!(
             filter_reason(
                 &listing("iPhone 15 256GB", "", Some("Б/у")),
+                &config,
+                now(),
+                None,
+                false
+            ),
+            Some("missing_required_keyword")
+        );
+        // Numeric keywords respect token boundaries: 128 must not match 1280.
+        assert_eq!(
+            filter_reason(
+                &listing("iPhone 15 1280GB", "", Some("Б/у")),
+                &config,
+                now(),
+                None,
+                false
+            ),
+            Some("missing_required_keyword")
+        );
+        assert_eq!(
+            filter_reason(
+                &listing("iPhone 15 128GB", "", Some("Б/у")),
+                &config,
+                now(),
+                None,
+                false
+            ),
+            None
+        );
+        // Structured storage characteristic: "256 гб" matches "256GB".
+        config.required_keywords = vec!["256 гб".into()];
+        assert_eq!(
+            filter_reason(
+                &listing("iPhone 15 256GB", "", Some("Б/у")),
+                &config,
+                now(),
+                None,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            filter_reason(
+                &listing("iPhone 15 512GB", "", Some("Б/у")),
                 &config,
                 now(),
                 None,

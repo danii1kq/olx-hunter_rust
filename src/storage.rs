@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::listing::{Listing, olx_id};
 use sha2::{Digest, Sha256};
 
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 
 const BASE_SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS listings (
@@ -239,6 +239,9 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
                 "ALTER TABLE run_items ADD COLUMN notified INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+        }
+        if !column_exists(&transaction, "run_items", "market_json")? {
+            transaction.execute("ALTER TABLE run_items ADD COLUMN market_json TEXT", [])?;
         }
         if !column_exists(&transaction, "telegram_outbox", "next_attempt_at")? {
             transaction.execute(
@@ -525,6 +528,25 @@ pub fn save_item(
     result: Option<&str>,
     included: bool,
 ) -> StorageResult<Option<i64>> {
+    save_item_with_market(
+        connection, run_id, listing, reason, payload, result, included, None,
+    )
+}
+
+/// Same as [`save_item`], but also persists the market comparison computed
+/// at observation time so the feed does not rebuild the market index for
+/// every request.
+#[allow(clippy::too_many_arguments)]
+pub fn save_item_with_market(
+    connection: &mut Connection,
+    run_id: i64,
+    listing: &Listing,
+    reason: Option<&str>,
+    payload: Option<&str>,
+    result: Option<&str>,
+    included: bool,
+    market_json: Option<&str>,
+) -> StorageResult<Option<i64>> {
     let now = timestamp();
     let snapshot = snapshot_json(listing);
     let identity = olx_id(&listing.url);
@@ -566,10 +588,10 @@ pub fn save_item(
         }
     };
     transaction.execute(
-        "INSERT INTO run_items(run_id,listing_id,snapshot,reason,result,included,analysis_input)
-         VALUES (?,?,?,?,?,?,?) ON CONFLICT(run_id,listing_id) DO NOTHING",
+        "INSERT INTO run_items(run_id,listing_id,snapshot,reason,result,included,analysis_input,market_json)
+         VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(run_id,listing_id) DO NOTHING",
         params![
-            run_id, listing_id, &snapshot, reason, result, included, payload
+            run_id, listing_id, &snapshot, reason, result, included, payload, market_json
         ],
     )?;
     let inserted = transaction.changes() > 0;
@@ -663,6 +685,23 @@ pub fn replace_run_item_snapshot(
     payload: Option<&str>,
     included: bool,
 ) -> StorageResult<()> {
+    replace_run_item_snapshot_with_market(
+        connection, run_id, listing_id, snapshot, reason, result, payload, included, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn replace_run_item_snapshot_with_market(
+    connection: &mut Connection,
+    run_id: i64,
+    listing_id: i64,
+    snapshot: &str,
+    reason: Option<&str>,
+    result: Option<&str>,
+    payload: Option<&str>,
+    included: bool,
+    market_json: Option<&str>,
+) -> StorageResult<()> {
     let now = timestamp();
     let price = serde_json::from_str::<Value>(snapshot)
         .ok()
@@ -670,9 +709,11 @@ pub fn replace_run_item_snapshot(
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     transaction.execute(
-        "UPDATE run_items SET snapshot=?, reason=?, result=?, included=?, analysis_input=?, notified=0
+        "UPDATE run_items SET snapshot=?, reason=?, result=?, included=?, analysis_input=?, market_json=?, notified=0
          WHERE run_id=? AND listing_id=?",
-        params![snapshot, reason, result, included, payload, run_id, listing_id],
+        params![
+            snapshot, reason, result, included, payload, market_json, run_id, listing_id
+        ],
     )?;
     transaction.execute(
         "INSERT INTO listing_history(listing_id,run_id,recorded_at,price_kzt,snapshot,result,included,reason)
@@ -701,9 +742,34 @@ pub fn replace_run_item_listing(
     payload: Option<&str>,
     included: bool,
 ) -> StorageResult<()> {
+    replace_run_item_listing_with_market(
+        connection, run_id, listing_id, listing, reason, result, payload, included, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn replace_run_item_listing_with_market(
+    connection: &mut Connection,
+    run_id: i64,
+    listing_id: i64,
+    listing: &Listing,
+    reason: Option<&str>,
+    result: Option<&str>,
+    payload: Option<&str>,
+    included: bool,
+    market_json: Option<&str>,
+) -> StorageResult<()> {
     let snapshot = snapshot_json(listing);
-    replace_run_item_snapshot(
-        connection, run_id, listing_id, &snapshot, reason, result, payload, included,
+    replace_run_item_snapshot_with_market(
+        connection,
+        run_id,
+        listing_id,
+        &snapshot,
+        reason,
+        result,
+        payload,
+        included,
+        market_json,
     )
 }
 
@@ -1580,7 +1646,7 @@ pub fn listing_rows(
         },
     )?;
     let sql = format!(
-        "SELECT i.listing_id, i.run_id, i.snapshot, i.result, i.reason, i.included, i.favorite
+        "SELECT i.listing_id, i.run_id, i.snapshot, i.result, i.reason, i.included, i.favorite, i.market_json
          FROM ({source}) i
          WHERE (?3=0 OR i.included=1)
            AND (?4 IS NULL OR instr(lower_title(json_extract(i.snapshot, '$.title')), ?4)>0)
@@ -1611,6 +1677,7 @@ pub fn listing_rows(
 fn listing_row_from(row: &Row<'_>) -> rusqlite::Result<ListingRow> {
     let snapshot: String = row.get(2)?;
     let analysis: Option<String> = row.get(3)?;
+    let market_json: Option<String> = row.get(7)?;
     Ok(ListingRow {
         id: row.get(0)?,
         run_id: row.get(1)?,
@@ -1619,7 +1686,7 @@ fn listing_row_from(row: &Row<'_>) -> rusqlite::Result<ListingRow> {
         reason: row.get(4)?,
         included: row.get::<_, i64>(5)? != 0,
         favorite: row.get::<_, i64>(6)? != 0,
-        market: None,
+        market: market_json.and_then(|text| serde_json::from_str(&text).ok()),
         price_drop_percent: None,
         is_new: false,
     })
@@ -1635,56 +1702,101 @@ pub fn enrich_listing_rows(
     if rows.is_empty() {
         return Ok(());
     }
-    let snapshots = market_snapshots(connection)?;
-    let index = crate::market::MarketIndex::from_snapshots(&snapshots);
-    let mut configs: std::collections::HashMap<i64, Option<Config>> =
-        std::collections::HashMap::new();
-    for row in rows {
-        let title = row
-            .listing
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let url = row
-            .listing
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let price = row.listing.get("price_kzt").and_then(Value::as_i64);
-        let attributes = row
-            .listing
-            .get("attributes")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let run_id = row.run_id;
-        let config = configs
-            .entry(run_id)
-            .or_insert_with(|| {
-                find_run(connection, run_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|run| Config::from_profile_json(&run.profile).ok())
-            })
-            .clone();
-        if let Some(config) = config {
-            row.market = index.stats_for(&config.city, &config.query, &title, &attributes, &url);
+    use std::collections::{HashMap, HashSet};
+    // Fetch the two latest owner-scoped prices and first_seen in two bulk
+    // queries instead of two queries per card.
+    let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+    let placeholders = vec!["?"; ids.len()].join(",");
+    let history_sql = format!(
+        "SELECT h.listing_id, h.price_kzt FROM listing_history h
+         JOIN runs r ON r.id=h.run_id
+         WHERE h.listing_id IN ({placeholders}) AND h.price_kzt IS NOT NULL
+           AND (? IS NULL OR r.owner_user_id=?)
+         ORDER BY h.listing_id, h.id DESC"
+    );
+    let owner_params = owner;
+    let mut history: HashMap<i64, Vec<i64>> = HashMap::new();
+    {
+        let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(ids.len() + 2);
+        for id in &ids {
+            params_vec.push(id);
         }
-        let listing_id = row.id;
-        let prices: Vec<i64> = {
-            let mut statement = connection.prepare(
-                "SELECT h.price_kzt FROM listing_history h
-                 JOIN runs r ON r.id=h.run_id
-                 WHERE h.listing_id=? AND h.price_kzt IS NOT NULL
-                   AND (? IS NULL OR r.owner_user_id=?)
-                 ORDER BY h.id DESC LIMIT 2",
-            )?;
-            statement
-                .query_map(params![listing_id, owner, owner], |row| row.get(0))?
-                .collect::<Result<Vec<_>, _>>()?
-        };
+        params_vec.push(&owner_params);
+        params_vec.push(&owner_params);
+        let mut statement = connection.prepare(&history_sql)?;
+        let mut result = statement.query(params_vec.as_slice())?;
+        while let Some(row) = result.next()? {
+            let listing_id: i64 = row.get(0)?;
+            let price: i64 = row.get(1)?;
+            let entry = history.entry(listing_id).or_default();
+            if entry.len() < 2 {
+                entry.push(price);
+            }
+        }
+    }
+    let first_seen_sql =
+        format!("SELECT id, first_seen FROM listings WHERE id IN ({placeholders})");
+    let mut first_seen_map: HashMap<i64, String> = HashMap::new();
+    {
+        let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(ids.len());
+        for id in &ids {
+            params_vec.push(id);
+        }
+        let mut statement = connection.prepare(&first_seen_sql)?;
+        let mut result = statement.query(params_vec.as_slice())?;
+        while let Some(row) = result.next()? {
+            first_seen_map.insert(row.get(0)?, row.get(1)?);
+        }
+    }
+    let mut configs: HashMap<i64, Option<Config>> = HashMap::new();
+    let mut lazy_index: Option<crate::market::MarketIndex> = None;
+    let mut seen_ids: HashSet<i64> = HashSet::new();
+    for row in rows {
+        if !seen_ids.insert(row.id) {
+            continue;
+        }
+        if row.market.is_none() {
+            let title = row
+                .listing
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let url = row
+                .listing
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let attributes = row
+                .listing
+                .get("attributes")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let run_id = row.run_id;
+            let config = configs
+                .entry(run_id)
+                .or_insert_with(|| {
+                    find_run(connection, run_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|run| Config::from_profile_json(&run.profile).ok())
+                })
+                .clone();
+            if let Some(config) = config {
+                if lazy_index.is_none() {
+                    let snapshots = market_snapshots(connection)?;
+                    lazy_index = Some(crate::market::MarketIndex::from_snapshots(&snapshots));
+                }
+                if let Some(index) = &lazy_index {
+                    row.market =
+                        index.stats_for(&config.city, &config.query, &title, &attributes, &url);
+                }
+            }
+        }
+        let price = row.listing.get("price_kzt").and_then(Value::as_i64);
+        let prices = history.get(&row.id).cloned().unwrap_or_default();
         let previous = match (prices.first().copied(), prices.get(1).copied(), price) {
             (Some(latest), Some(previous), Some(current)) if latest == current => Some(previous),
             (Some(latest), _, Some(current)) if latest != current => Some(latest),
@@ -1696,15 +1808,8 @@ pub fn enrich_listing_rows(
         {
             row.price_drop_percent = Some((previous - current) * 100 / previous);
         }
-        let first_seen: Option<String> = connection
-            .query_row(
-                "SELECT first_seen FROM listings WHERE id=?",
-                [listing_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(first_seen) = first_seen
-            && let Ok(date) = chrono::DateTime::parse_from_rfc3339(&first_seen)
+        if let Some(first_seen) = first_seen_map.get(&row.id)
+            && let Ok(date) = chrono::DateTime::parse_from_rfc3339(first_seen)
         {
             row.is_new = Utc::now() - date.with_timezone(&Utc) < chrono::Duration::hours(48);
         }
@@ -2651,6 +2756,54 @@ mod tests {
         assert_eq!(prices.len(), 9);
         let stats = crate::market::market_stats_min(&prices, scope, min_count).unwrap();
         assert!(stats.median > 100_000, "median {}", stats.median);
+    }
+
+    #[test]
+    fn persisted_market_stats_are_returned_by_listing_rows() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let mut connection = connect(&path).unwrap();
+        let config = Config::from_toml("query = \"iPhone 15\"\ncity = \"Алматы\"\n").unwrap();
+        let run_id = start_run(&mut connection, &config, None).unwrap();
+        let item = listing(1);
+        let market = crate::market::MarketStats {
+            median: 300_000,
+            low: 280_000,
+            high: 320_000,
+            count: 9,
+            scope: "model_city".into(),
+            comparability: "high".into(),
+        };
+        let market_json = serde_json::to_string(&market).unwrap();
+        save_item_with_market(
+            &mut connection,
+            run_id,
+            &item,
+            None,
+            None,
+            None,
+            false,
+            Some(&market_json),
+        )
+        .unwrap();
+        let query = ListingQuery {
+            run_id: Some(run_id),
+            favorites: false,
+            included_only: false,
+            limit: 10,
+            offset: 0,
+            sort: ListingSort::default(),
+            owner_user_id: None,
+            title: None,
+            min_price_kzt: None,
+            max_price_kzt: None,
+            clarify_only: false,
+        };
+        let mut rows = listing_rows(&connection, &query).unwrap();
+        assert_eq!(rows[0].market.as_ref(), Some(&market));
+        // Enrichment keeps the stored stats instead of replacing them.
+        enrich_listing_rows(&connection, &mut rows, None).unwrap();
+        assert_eq!(rows[0].market.as_ref().unwrap().median, 300_000);
     }
 
     #[test]

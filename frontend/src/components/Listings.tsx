@@ -10,15 +10,21 @@ export function price(value: number | null) {
 
 export function marketScopeLabel(scope: string) {
   switch (scope) {
+    case "model_memory_city": return "той же модели и памяти в вашем городе"
     case "model_city":
     case "spec_city": return "той же модели в вашем городе"
     case "brand_city": return "того же бренда в вашем городе"
     case "city": return "по запросу в вашем городе"
+    case "model_memory_country": return "той же модели и памяти по Казахстану"
     case "model_country":
     case "spec_country": return "той же модели по Казахстану"
     case "brand_country": return "того же бренда по Казахстану"
     default: return "по запросу по Казахстану"
   }
+}
+
+export function isBelowMarket(item: Listing) {
+  return !!item.market && item.market.comparability !== "low" && item.listing.price_kzt !== null && item.listing.price_kzt < item.market.median
 }
 
 export function comparabilityLabel(value: string) {
@@ -131,10 +137,10 @@ export function ListingCards({ items, select, toggle, saving }: { items: Listing
         {item.analysis && <span className={"score-badge " + scoreClass(item.analysis.score)}><Sparkles size={14} /> {item.analysis.score}/10</span>}
       </span>
       <span className="card-body">
-        {(item.is_new || (item.price_drop_percent ?? 0) > 0 || (item.market && item.listing.price_kzt !== null && item.listing.price_kzt < item.market.median)) && <span className="card-badges">
+        {(item.is_new || (item.price_drop_percent ?? 0) > 0 || isBelowMarket(item)) && <span className="card-badges">
           {item.is_new && <span className="tag tag-new">Новое</span>}
           {(item.price_drop_percent ?? 0) > 0 && <span className="tag tag-drop">Цена ↓ {item.price_drop_percent}%</span>}
-          {item.market && item.listing.price_kzt !== null && item.listing.price_kzt < item.market.median && <span className="tag tag-market">Ниже рынка</span>}
+          {isBelowMarket(item) && <span className="tag tag-market">Ниже рынка</span>}
         </span>}
         <span className="card-price">{price(item.listing.price_kzt)}</span>
         <span className="card-title">{item.listing.title}</span>
@@ -196,7 +202,7 @@ export function ListingDetail({ item, close, toggle, saving, returnFocus, token 
               {item.market && <div className="market-box">
                 <strong>Медиана {price(item.market.median)}</strong>
                 <span>{marketScopeLabel(item.market.scope)} · выборка {item.market.count} · сопоставимость {comparabilityLabel(item.market.comparability)}</span>
-                {item.listing.price_kzt !== null && item.listing.price_kzt < item.market.median && <span className="market-below">Ниже медианы на {Math.round((item.market.median - item.listing.price_kzt) * 100 / item.market.median)}%</span>}
+                {isBelowMarket(item) && item.listing.price_kzt !== null && <span className="market-below">Ниже медианы на {Math.round((item.market.median - item.listing.price_kzt) * 100 / item.market.median)}%</span>}
               </div>}
               {priceHistory && priceHistory.length > 1 && <section className="detail-section price-history" aria-label="История цены">
                 <h4>История цены</h4>

@@ -377,6 +377,9 @@ pub async fn run_scan(
     );
     metrics.insert("collection_pages".into(), Value::from(source.pages as u64));
     metrics.insert("offers_scanned".into(), Value::from(source.offers as u64));
+    for (reason, count) in &source.skipped {
+        add_skipped(&mut metrics, reason, *count);
+    }
     let mut source_error = source.error;
     if source.errors > 0 && source_error.is_none() {
         source_error = Some(format!(
@@ -461,11 +464,18 @@ pub async fn run_scan(
 
 /// Records how many cards each local filter rejected, for the history UI.
 fn count_skipped(metrics: &mut serde_json::Map<String, Value>, reason: &str) {
+    add_skipped(metrics, reason, 1);
+}
+
+fn add_skipped(metrics: &mut serde_json::Map<String, Value>, reason: &str, amount: i64) {
+    if amount <= 0 {
+        return;
+    }
     let map = metrics
         .entry("skipped_reasons")
         .or_insert_with(|| Value::Object(serde_json::Map::new()));
     if let Some(object) = map.as_object_mut() {
-        let count = object.get(reason).and_then(Value::as_u64).unwrap_or(0) + 1;
+        let count = object.get(reason).and_then(Value::as_u64).unwrap_or(0) + amount as u64;
         object.insert(reason.to_string(), Value::from(count));
     }
 }
@@ -527,24 +537,30 @@ async fn store_listing(
     let reason = reason.map(str::to_string).or(source_reason);
     let mut payload: Option<String> = None;
     let mut cached: Option<String> = None;
+    let mut market_json: Option<String> = None;
     let mut final_reason = reason;
     if final_reason.is_none() {
         let mut prepared = payload_for(listing, config);
+        // Estimate the local median from the in-memory index built once for
+        // this cycle. It is persisted with the run item so catalog responses
+        // can show it without rebuilding the market index per request.
+        let attributes: serde_json::Map<String, Value> = listing
+            .attributes
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let market_stats = market_index.stats_for(
+            &config.city,
+            &config.query,
+            &listing.title,
+            &attributes,
+            &listing.url,
+        );
+        market_json = market_stats
+            .as_ref()
+            .map(|stats| serde_json::to_string(stats).expect("market stats are serializable"));
         if config.reference_price_kzt.is_none() {
-            // No user anchor: estimate it locally from the in-memory index
-            // built once for this cycle.
-            let attributes: serde_json::Map<String, Value> = listing
-                .attributes
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            if let Some(stats) = market_index.stats_for(
-                &config.city,
-                &config.query,
-                &listing.title,
-                &attributes,
-                &listing.url,
-            ) {
+            if let Some(stats) = &market_stats {
                 prepared["criteria"]["market_price_kzt"] = serde_json::json!(stats.median);
                 prepared["criteria"]["market_scope"] = serde_json::json!(stats.scope);
                 prepared["criteria"]["market_sample"] = serde_json::json!(stats.count);
@@ -587,8 +603,9 @@ async fn store_listing(
         let reason_clone = final_reason.clone();
         let payload_clone = payload.clone();
         let cached_clone = cached.clone();
+        let market_clone = market_json.clone();
         db_call(db_path, move |connection| {
-            storage::replace_run_item_listing(
+            storage::replace_run_item_listing_with_market(
                 connection,
                 run_id,
                 listing_id,
@@ -597,6 +614,7 @@ async fn store_listing(
                 cached_clone.as_deref(),
                 payload_clone.as_deref(),
                 included,
+                market_clone.as_deref(),
             )?;
             Ok(())
         })
@@ -611,8 +629,9 @@ async fn store_listing(
     let reason_clone = final_reason.clone();
     let payload_clone = payload.clone();
     let cached_clone = cached.clone();
+    let market_clone = market_json;
     let listing_id = db_call(db_path, move |connection| {
-        Ok(storage::save_item(
+        Ok(storage::save_item_with_market(
             connection,
             run_id,
             &listing_clone,
@@ -620,6 +639,7 @@ async fn store_listing(
             payload_clone.as_deref(),
             cached_clone.as_deref(),
             included,
+            market_clone.as_deref(),
         )?)
     })
     .await?;

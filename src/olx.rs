@@ -4,7 +4,7 @@
 //! by `/api/v1/offers/`. Using it removes the browser dependency entirely and
 //! lets one run walk thousands of cards instead of a few dozen.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -37,6 +37,8 @@ pub struct SearchResult {
     pub pages: usize,
     /// Offers inspected across those pages.
     pub offers: usize,
+    /// Cards rejected inside the collector, counted by reason.
+    pub skipped: BTreeMap<String, i64>,
 }
 
 /// A candidate emitted by a collector.
@@ -413,15 +415,14 @@ async fn collect_with(
                         if !seen.insert(identity.clone()) || (is_known && !options.check_known) {
                             continue;
                         }
-                        if filter_reason(
+                        if let Some(reason) = filter_reason(
                             &listing,
                             &config,
                             chrono::Utc::now(),
                             Some(started_at),
                             false,
-                        )
-                        .is_some()
-                        {
+                        ) {
+                            *result.skipped.entry(reason.to_string()).or_default() += 1;
                             continue;
                         }
                         if sink
@@ -444,7 +445,24 @@ async fn collect_with(
                             break 'outer;
                         }
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        let title = offer
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or_default();
+                        let url = offer.get("url").and_then(Value::as_str).unwrap_or_default();
+                        if !url.is_empty()
+                            && !title.is_empty()
+                            && !category_only
+                            && !matches_query(title, config.query.as_str())
+                        {
+                            *result
+                                .skipped
+                                .entry("query_mismatch".to_string())
+                                .or_default() += 1;
+                        }
+                    }
                     Err(_) => result.errors += 1,
                 }
             }
