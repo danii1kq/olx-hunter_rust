@@ -409,16 +409,16 @@ pub async fn run_scan(
     }
     if keep_open {
         db_call(&db_path, move |connection| {
-            storage::update_run_status(connection, run_id, "watching", None, None)?;
+            storage::set_run_watching(connection, run_id)?;
             Ok(())
         })
         .await?;
         progress(Progress {
             phase: Some("watching".into()),
             run_id: Some(run_id),
+            error: message.clone(),
             metrics: Some(Value::Object(metrics)),
             watch: Some(true),
-            ..Default::default()
         });
     } else {
         progress(Progress {
@@ -1009,11 +1009,24 @@ async fn finish_run(
     .await
 }
 
-#[derive(Default)]
 pub struct WatchOptions {
     pub interval_seconds: Option<u64>,
     pub scan_slot: Option<Arc<Semaphore>>,
     pub admin: bool,
+    /// Whether watch cycles analyse cards with the model. The CLI passes
+    /// its `--ai` flag; API watches keep AI enabled.
+    pub use_ai: bool,
+}
+
+impl Default for WatchOptions {
+    fn default() -> Self {
+        Self {
+            interval_seconds: None,
+            scan_slot: None,
+            admin: false,
+            use_ai: true,
+        }
+    }
 }
 
 /// Repeats scans in one run until `stop` is cancelled.
@@ -1050,7 +1063,8 @@ pub async fn run_watch(
         };
         if let Some(owner) = owner_user_id.filter(|_| !options.admin) {
             let allowed = db_call(&db_path, move |connection| {
-                Ok(storage::telegram_user(connection, owner)?.is_some_and(|user| user.access))
+                Ok(storage::telegram_user(connection, owner)?
+                    .is_some_and(|user| user.access || crate::telegram::is_env_admin(user.user_id)))
             })
             .await?;
             if !allowed || stop.is_cancelled() {
@@ -1058,7 +1072,7 @@ pub async fn run_watch(
             }
         }
         let mut request = ScanRequest::new(config.clone(), db_path.clone());
-        request.use_ai = true;
+        request.use_ai = options.use_ai;
         request.run_id = run_id;
         request.keep_open = true;
         request.skip_known = true;
@@ -1434,6 +1448,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keep_open_preserves_analysis_errors_while_watching() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data/hunter.sqlite3");
+        prepare_database(db_path.clone(), false).await.unwrap();
+        let collector = Arc::new(MockCollector {
+            calls: AtomicUsize::new(0),
+            seen_known: Mutex::new(Vec::new()),
+        });
+        let mock = analyser();
+        mock.fail_always.store(true, Ordering::SeqCst);
+        let mut request = ScanRequest::new(config(), db_path.clone());
+        request.use_ai = true;
+        request.keep_open = true;
+        let outcome = run_scan(request, collector, mock, None).await.unwrap();
+        assert!(outcome.partial);
+        let rows = summaries(&db_path, Some(outcome.run_id), 1, None)
+            .await
+            .unwrap();
+        assert_eq!(rows[0].status, "watching");
+        assert!(
+            rows[0].analysis_error.is_some(),
+            "analysis error was cleared when switching to watching"
+        );
+    }
+
+    #[tokio::test]
     async fn failed_attempt_needs_explicit_retry() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("data/hunter.sqlite3");
@@ -1577,6 +1617,7 @@ mod tests {
                     interval_seconds: Some(60),
                     scan_slot: Some(slot.clone()),
                     admin: false,
+                    use_ai: true,
                 },
                 Some(owner),
             ))

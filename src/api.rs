@@ -1028,6 +1028,7 @@ async fn start_watch(
         interval_seconds: options.interval_seconds,
         scan_slot: Some(state.scan_slot.clone()),
         admin: context.as_ref().is_some_and(|ctx| ctx.is_admin),
+        use_ai: true,
     };
     tokio::spawn(async move {
         let result = service::run_watch(

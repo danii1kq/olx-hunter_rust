@@ -219,6 +219,7 @@ async fn main() -> Result<()> {
                 stop,
                 service::WatchOptions {
                     interval_seconds: interval,
+                    use_ai: ai,
                     ..Default::default()
                 },
                 None,

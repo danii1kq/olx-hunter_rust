@@ -749,6 +749,13 @@ pub fn update_run_status(
     Ok(())
 }
 
+/// Switches a kept-open run into watching without erasing analysis errors
+/// or the retry timestamp recorded by the last cycle.
+pub fn set_run_watching(connection: &Connection, run_id: i64) -> StorageResult<()> {
+    connection.execute("UPDATE runs SET status='watching' WHERE id=?", [run_id])?;
+    Ok(())
+}
+
 pub fn set_collection_state(
     connection: &Connection,
     run_id: i64,
