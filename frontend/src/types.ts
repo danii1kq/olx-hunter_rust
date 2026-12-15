@@ -58,6 +58,7 @@ export type Listing = {
 }
 
 export type WatchState = {
+  profile?: Config | null
   active: boolean
   running: boolean
   run_id: number | null

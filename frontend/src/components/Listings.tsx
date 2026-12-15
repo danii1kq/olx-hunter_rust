@@ -1,106 +1,12 @@
-﻿import * as Dialog from "@radix-ui/react-dialog"
-import { useEffect, useState } from "react"
-import { ArrowUpRight, Bookmark, CalendarDays, ImageOff, MapPin, Sparkles, X } from "lucide-react"
+import * as Dialog from "@radix-ui/react-dialog"
+import { useState } from "react"
+import { ArrowUpRight, Bookmark, ChevronDown, Copy, Check, ImageOff, TrendingDown, X } from "lucide-react"
 import { telegramWebApp } from "../telegram"
-import type { Listing } from "../types"
-
-export function price(value: number | null) {
-  return value === null ? "Цена не указана" : `${new Intl.NumberFormat("ru-RU").format(value)} ₸`
-}
-
-export function marketScopeLabel(scope: string) {
-  switch (scope) {
-    case "model_memory_city": return "той же модели и памяти в вашем городе"
-    case "model_city":
-    case "spec_city": return "той же модели в вашем городе"
-    case "brand_city": return "того же бренда в вашем городе"
-    case "city": return "по запросу в вашем городе"
-    case "model_memory_country": return "той же модели и памяти по Казахстану"
-    case "model_country":
-    case "spec_country": return "той же модели по Казахстану"
-    case "brand_country": return "того же бренда по Казахстану"
-    default: return "по запросу по Казахстану"
-  }
-}
-
-export function isBelowMarket(item: Listing) {
-  return !!item.market && item.market.comparability !== "low" && item.listing.price_kzt !== null && item.listing.price_kzt < item.market.median
-}
-
-export function comparabilityLabel(value: string) {
-  return value === "high" ? "высокая" : value === "medium" ? "средняя" : "низкая"
-}
-
-function verdictLabel(value?: string) {
-  if (value === "inspect") return "Стоит проверить"
-  if (value === "clarify") return "Нужно уточнить"
-  if (value === "skip") return "Есть риски"
-  return "Ожидает оценки"
-}
-
-function assessmentStatus(item: Listing) {
-  if (item.analysis) return verdictLabel(item.analysis.verdict)
-  const labels: Record<string, string> = {
-    analysis_pending: "В очереди на анализ",
-    retry_requires_confirmation: "Нужен явный повтор",
-    retry_limit: "Попытки исчерпаны",
-    detail_unavailable: "Детали недоступны",
-    empty_details: "Нет описания",
-    unknown_price: "Цена неизвестна",
-    unknown_city: "Город неизвестен",
-    unknown_date: "Дата неизвестна",
-    price_above_limit: "Дороже бюджета",
-    price_below_limit: "Дешевле нижней границы",
-    wrong_city: "Другой город",
-    outside_age_window: "За пределами периода",
-    missing_required_keyword: "Нет обязательного слова",
-    excluded_keyword: "Исключающее слово",
-    wrong_condition: "Другое состояние",
-    accessory_or_parts: "Аксессуар или запчасть",
-    bait_or_broken: "Брак или приманка",
-    not_analyzed: "Без оценки",
-  }
-  return item.reason ? labels[item.reason] || "Без оценки" : "Без оценки"
-}
-
-function date(value: string | null) {
-  if (!value) return "Дата не указана"
-  const parsed = new Date(value)
-  return Number.isNaN(parsed.valueOf()) ? "Дата не указана" : new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "short" }).format(parsed)
-}
-
-function safeOlxLink(value: string): string | null {
-  try {
-    const url = new URL(value)
-    return url.protocol === "https:" && ["olx.kz", "www.olx.kz"].includes(url.hostname) && !url.username && !url.password && !url.port ? url.href : null
-  } catch {
-    return null
-  }
-}
-
-function safeImageUrl(value?: string | null): string | null {
-  if (!value) return null
-  try {
-    const url = new URL(value)
-    const host = url.hostname
-    return url.protocol === "https:" && (host === "olxcdn.com" || host.endsWith(".olxcdn.com")) && !url.username && !url.password && (!url.port || url.port === "443") ? url.href : null
-  } catch {
-    return null
-  }
-}
-
-function scoreClass(score: number) {
-  return score >= 8 ? "high" : score >= 6 ? "mid" : "low"
-}
-
-function Picture({ item, eager = false, detail = false, url }: { item: Listing; eager?: boolean; detail?: boolean; url?: string | null }) {
-  const [failed, setFailed] = useState(false)
-  const source = safeImageUrl(url ?? item.listing.image_url)
-  useEffect(() => setFailed(false), [source])
-  return <span className={detail ? "card-photo detail-photo" : "card-photo"}>{source && !failed
-    ? <img src={source} alt="" loading={eager ? "eager" : "lazy"} referrerPolicy="no-referrer" onError={() => setFailed(true)} />
-    : <span className="card-photo-placeholder"><ImageOff size={26} /><span>Фото недоступно</span></span>}</span>
-}
+import { price, isBelowMarket, assessmentStatus, date, safeImageUrl, safeOlxLink } from "../lib/listing"
+import { Pricing } from "./Pricing"
+import { Gallery } from "./Gallery"
+import type { Request } from "../hooks/useSession"
+import type { Listing, ListingAnalysis } from "../types"
 
 function SkeletonLine({ width = "" }: { width?: string }) {
   return <div className={`skeleton skeleton-line ${width}`} />
@@ -129,150 +35,146 @@ export function HistorySkeleton({ count = 4 }: { count?: number }) {
   </div>)}</div>
 }
 
-export function ListingCards({ items, select, toggle, saving }: { items: Listing[]; select: (item: Listing, trigger: HTMLElement) => void; toggle: (item: Listing) => void; saving: ReadonlySet<number> }) {
-  return <div className="feed">{items.map((item, index) => <article className="card" key={item.run_id + "-" + item.id}>
-    <button type="button" className="card-main" onClick={(event) => select(item, event.currentTarget)} aria-label={"Подробнее: " + item.listing.title}>
-      <span className="card-media">
-        <Picture item={item} eager={index === 0} />
-        {item.analysis && <span className={"score-badge " + scoreClass(item.analysis.score)}><Sparkles size={14} /> {item.analysis.score}/10</span>}
-      </span>
+function Thumbnail({ item, eager }: { item: Listing; eager: boolean }) {
+  const [failed, setFailed] = useState("")
+  const url = safeImageUrl(item.listing.image_url) ?? safeImageUrl(item.listing.photos?.[0])
+  return <span className="card-photo">{url && url !== failed
+    ? <img src={url} alt="" loading={eager ? "eager" : "lazy"} referrerPolicy="no-referrer" onError={() => setFailed(url)} />
+    : <ImageOff size={24} aria-label="Фото недоступно" />}</span>
+}
+
+function Highlight({ item }: { item: Listing }) {
+  const drop = item.price_drop_percent
+  if (drop && drop > 0) return <span className="saving"><TrendingDown size={15} />Цена снизилась на {drop}%</span>
+  if (isBelowMarket(item)) {
+    const diff = Math.round(100 * (1 - item.listing.price_kzt! / item.market!.median))
+    if (diff) return <span className="saving">На {diff}% ниже рынка</span>
+  }
+  if (item.is_new) return <span className="fresh">Новое</span>
+  return <span className="reason">{assessmentStatus(item)}</span>
+}
+
+function Score({ score }: { score: number }) {
+  return <span className="score" aria-label={"Оценка " + score + " из 10"}>{score}<small>/10</small></span>
+}
+
+function Favorite({ item, saving, toggle }: { item: Listing; saving: boolean; toggle: () => void }) {
+  return <button className="icon-btn fav-btn" disabled={saving} onClick={toggle}
+    aria-label={item.favorite ? "Убрать из избранного" : "В избранное"} aria-pressed={item.favorite}>
+    <Bookmark size={21} fill={item.favorite ? "currentColor" : "none"} strokeWidth={1.8} />
+  </button>
+}
+
+export function ListingCards({ items, select, toggle, saving, current }: {
+  items: Listing[]; select: (item: Listing, trigger: HTMLElement) => void
+  toggle: (item: Listing) => void; saving: ReadonlySet<number>; current?: number
+}) {
+  return <div className="feed">{items.map((item, index) => <article className="card" key={item.run_id + "-" + item.id} data-current={item.id === current}>
+    <button className="card-main" onClick={event => select(item, event.currentTarget)}>
+      <Thumbnail item={item} eager={index < 4} />
       <span className="card-body">
-        {(item.is_new || (item.price_drop_percent ?? 0) > 0 || isBelowMarket(item)) && <span className="card-badges">
-          {item.is_new && <span className="tag tag-new">Новое</span>}
-          {(item.price_drop_percent ?? 0) > 0 && <span className="tag tag-drop">Цена ↓ {item.price_drop_percent}%</span>}
-          {isBelowMarket(item) && <span className="tag tag-market">Ниже рынка</span>}
-        </span>}
-        <span className="card-price">{price(item.listing.price_kzt)}</span>
         <span className="card-title">{item.listing.title}</span>
-        <span className="card-meta">
-          <span><MapPin size={14} />{item.listing.city || "Город не указан"}</span>
-          <span>{date(item.listing.published_at)}</span>
-        </span>
+        <span className="card-price">{price(item.listing.price_kzt)}</span>
+        <Highlight item={item} />
+        <span className="card-meta">{[item.listing.city, date(item.listing.published_at)].filter(Boolean).join(" · ")}</span>
       </span>
+      {item.analysis && <Score score={item.analysis.score} />}
     </button>
-    <button type="button" className={"fav-btn " + (item.favorite ? "saved" : "")} disabled={saving.has(item.id)} onClick={() => toggle(item)} aria-label={item.favorite ? "Убрать из избранного" : "В избранное"} aria-pressed={item.favorite}>
-      <Bookmark size={20} fill={item.favorite ? "currentColor" : "none"} />
-    </button>
+    <Favorite item={item} saving={saving.has(item.id)} toggle={() => toggle(item)} />
   </article>)}</div>
 }
 
-type PricePoint = { recorded_at: string; price_kzt: number | null; reason: string | null; included: boolean }
-
-function PriceChart({ points }: { points: PricePoint[] }) {
-  const values = points.map((point) => point.price_kzt).filter((value): value is number => value !== null && value > 0)
-  if (values.length < 2) return null
-  const min = Math.min(...values)
-  const max = Math.max(...values)
-  const span = Math.max(1, max - min)
-  const width = 300
-  const height = 78
-  const pad = 8
-  const step = (width - pad * 2) / Math.max(1, points.length - 1)
-  const coords = points.map((point, index) => {
-    const value = point.price_kzt ?? min
-    const x = pad + index * step
-    const y = pad + (height - pad * 2) * (1 - (value - min) / span)
-    return { x, y, value: point.price_kzt }
-  })
-  return <svg className="price-chart" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`График истории цены: от ${price(min)} до ${price(max)}`}>
-    <polyline fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" points={coords.map((point) => `${point.x.toFixed(1)},${point.y.toFixed(1)}`).join(" ")} />
-    {coords.map((point, index) => point.value !== null && <circle key={index} cx={point.x} cy={point.y} r="3" fill="currentColor" />)}
-  </svg>
+function Block({ title, children }: { title: string; children: React.ReactNode }) {
+  return <details className="detail-section">
+    <summary>{title}<ChevronDown size={18} /></summary>
+    <div className="block-content">{children}</div>
+  </details>
 }
 
-export function ListingDetail({ item, close, toggle, saving, returnFocus, token }: { item: Listing | null; close: () => void; toggle: (item: Listing) => void; saving: boolean; returnFocus: () => void; token?: string }) {
-  const attributes = item?.listing.attributes ? Object.entries(item.listing.attributes).filter(([, value]) => value !== null && value !== "") : []
-  const olxUrl = item ? safeOlxLink(item.listing.url) : null
-  const [photoIndex, setPhotoIndex] = useState(0)
-  const [priceHistory, setPriceHistory] = useState<PricePoint[] | null>(null)
-  const photos = (item?.listing.photos ?? []).map((url) => safeImageUrl(url)).filter((url): url is string => !!url)
-  useEffect(() => { setPhotoIndex(0) }, [item?.id])
-  useEffect(() => {
-    if (!item) return
-    setPriceHistory(null)
-    if (!token) return
-    let cancelled = false
-    fetch(`/api/listings/${item.id}/prices`, { headers: { Authorization: `Bearer ${token}` } })
-      .then((response) => response.ok ? response.json() as Promise<PricePoint[]> : [])
-      .then((points) => { if (!cancelled) setPriceHistory(points) })
-      .catch(() => { if (!cancelled) setPriceHistory([]) })
-    return () => { cancelled = true }
-  }, [item?.id, token])
-  return <Dialog.Root open={!!item} onOpenChange={(open) => { if (!open) close() }}>
+function Questions({ questions }: { questions: string[] }) {
+  const [copied, setCopied] = useState(false)
+  const [failed, setFailed] = useState(false)
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(questions.join("\n"))
+      setCopied(true)
+      setFailed(false)
+    } catch { setFailed(true) }
+  }
+  return <Block title="Спросить у продавца">
+    <p className="questions">{questions.join("\n")}</p>
+    <button className="btn btn-outline" onClick={copy}>{copied ? <Check size={17} /> : <Copy size={17} />}
+      {copied ? "Скопировано" : "Скопировать вопросы"}</button>
+    {failed && <p role="alert">Выделите текст вопросов и скопируйте вручную.</p>}
+  </Block>
+}
+
+function Analysis({ analysis: a }: { analysis: ListingAnalysis }) {
+  const groups: [string, string[] | undefined][] = [
+    ["Почему подходит", a.pros], ["Что проверить", a.risks], ["Что видно на фото", a.photo_findings],
+    ["Соответствие требованиям", a.matched_requirements], ["Не хватает данных", a.missing_information],
+    ["Подтверждённые характеристики", a.confirmed_specs], ["Со слов продавца", a.seller_claims],
+    ["Предположения модели", a.assumptions],
+  ]
+  return <>
+    {!!a.questions_to_seller?.length && <Questions questions={a.questions_to_seller} />}
+    <Block title="Подробный разбор">
+      {a.confidence != null && <p>Уверенность модели {a.confidence}/10</p>}
+      {groups.map(([label, lines]) => lines?.length ? <section key={label}>
+        <h4>{label}</h4><ul>{lines.map((line, i) => <li key={i}>{line}</li>)}</ul>
+      </section> : null)}
+    </Block>
+  </>
+}
+
+type DetailProps = {
+  item: Listing; close: () => void; toggle: () => void; saving: boolean; returnFocus: () => void
+  token: string; request: Request; wide: boolean; onFullscreen: (open: boolean) => void
+}
+export function ListingDetail({ item, close, toggle, saving, returnFocus, token, request, wide, onFullscreen }: DetailProps) {
+  const { listing, analysis } = item
+  const attributes = Object.entries(listing.attributes ?? {}).filter(([, v]) => v !== null && v !== "")
+  const url = safeOlxLink(listing.url)
+  const risk = analysis?.risks[0] ?? analysis?.missing_information?.[0]
+  const body = <>
+    <div className="sheet-scroll detail-content">
+      <Gallery listing={listing} onFullscreen={onFullscreen} />
+      <div className="detail-copy">
+        <div className="detail-price">{price(listing.price_kzt)}
+          {!!item.price_drop_percent && <span className="saving"><TrendingDown size={16} /> −{item.price_drop_percent}%</span>}
+        </div>
+        <h2>{listing.title}</h2>
+        <p className="subtitle">{[listing.city, date(listing.published_at)].filter(Boolean).join(" · ")}</p>
+        <section className="verdict">
+          <h3>{assessmentStatus(item)}{analysis && <Score score={analysis.score} />}</h3>
+          {risk && <p className="risk"><strong>Риск</strong> · {risk}</p>}
+          {analysis?.summary && <p>{analysis.summary}</p>}
+        </section>
+        <Pricing item={item} request={request} token={token} />
+        {analysis && <Analysis analysis={analysis} />}
+        {!!attributes.length && <Block title="Характеристики"><dl className="facts">
+          {attributes.map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{typeof value === "boolean" ? value ? "Да" : "Нет" : String(value)}</dd></div>)}
+        </dl></Block>}
+      </div>
+    </div>
+    <div className="sheet-footer detail-actions">
+      <Favorite item={item} saving={saving} toggle={toggle} />
+      {url ? <a className="btn btn-primary" href={url} target="_blank" rel="noopener noreferrer" onClick={event => {
+        const webApp = telegramWebApp()
+        if (webApp?.initData && webApp.openLink) { event.preventDefault(); webApp.openLink(url) }
+      }}>Открыть на OLX <ArrowUpRight size={19} /></a> : <span>Ссылка недоступна</span>}
+    </div>
+  </>
+  if (wide) return <aside className="detail-pane" aria-label="Объявление">{body}</aside>
+  return <Dialog.Root open onOpenChange={open => { if (!open) close() }}>
     <Dialog.Portal>
       <Dialog.Overlay className="dialog-overlay" />
-      <Dialog.Content className="sheet detail-sheet" onCloseAutoFocus={(event) => { event.preventDefault(); returnFocus() }}>
-        {item && <>
-          <div className="sheet-head">
-            <div><Dialog.Title>Объявление</Dialog.Title><Dialog.Description className="sr-only">{item.listing.title}</Dialog.Description></div>
-            <Dialog.Close asChild><button type="button" className="icon-btn" aria-label="Закрыть"><X size={20} /></button></Dialog.Close>
-          </div>
-          <div className="sheet-scroll">
-            <Picture item={item} eager detail url={photos[photoIndex] ?? item.listing.image_url} />
-            {photos.length > 1 && <div className="detail-gallery" role="group" aria-label="Фотографии объявления">
-              {photos.map((url, index) => <button type="button" key={url + index} className={"gallery-thumb " + (index === photoIndex ? "is-active" : "")} aria-label={`Фото ${index + 1}`} aria-pressed={index === photoIndex} onClick={() => setPhotoIndex(index)}>
-                <img src={url} alt="" loading="lazy" referrerPolicy="no-referrer" />
-              </button>)}
-            </div>}
-            <div className="detail-body">
-              <p className="detail-price">{price(item.listing.price_kzt)}</p>
-              <h2 className="detail-title">{item.listing.title}</h2>
-              <div className="card-meta">
-                <span><MapPin size={15} />{item.listing.city || "Город не указан"}</span>
-                <span><CalendarDays size={15} />{date(item.listing.published_at)}</span>
-              </div>
-              {item.market && <div className="market-box">
-                <strong>Медиана {price(item.market.median)}</strong>
-                <span>{marketScopeLabel(item.market.scope)} · выборка {item.market.count} · сопоставимость {comparabilityLabel(item.market.comparability)}</span>
-                <span className="market-range">Диапазон похожих: {price(item.market.low)} - {price(item.market.high)}</span>
-                {item.listing.price_kzt !== null && <span className="market-compare">Ваша цена: {price(item.listing.price_kzt)} · {item.listing.price_kzt < item.market.median ? "ниже медианы" : item.listing.price_kzt > item.market.median ? "выше медианы" : "на уровне медианы"}{item.market.comparability === "low" ? " (сопоставимость низкая, ориентир условный)" : ""}</span>}
-                {isBelowMarket(item) && item.listing.price_kzt !== null && <span className="market-below">Ниже медианы на {Math.round((item.market.median - item.listing.price_kzt) * 100 / item.market.median)}%</span>}
-              </div>}
-              {priceHistory && priceHistory.length > 1 && <section className="detail-section price-history" aria-label="История цены">
-                <h4>История цены</h4>
-                <PriceChart points={priceHistory} />
-                <ul>{priceHistory.map((point, index) => <li key={index}>
-                  <span>{new Date(point.recorded_at).toLocaleDateString("ru-RU", { day: "numeric", month: "short" })}</span>
-                  <strong>{price(point.price_kzt)}</strong>
-                </li>)}</ul>
-              </section>}
-              <section className="detail-section analysis-section" aria-label="Оценка объявления">
-                <div className="analysis-heading">
-                  <h3>{assessmentStatus(item)}</h3>
-                  {item.analysis && <span className={"score-badge " + scoreClass(item.analysis.score)}><Sparkles size={15} /> {item.analysis.score}/10</span>}
-                </div>
-                {item.analysis && <>
-                  <p>{item.analysis.summary}</p>
-                  {item.analysis.confidence != null && <p className="analysis-confidence">Уверенность модели: {item.analysis.confidence}/10</p>}
-                  {item.analysis.pros.length > 0 && <div><h4>Почему подходит</h4><ul className="pros">{item.analysis.pros.map((line, index) => <li key={index}>{line}</li>)}</ul></div>}
-                  {item.analysis.risks.length > 0 && <div><h4>Что проверить</h4><ul className="risks">{item.analysis.risks.map((line, index) => <li key={index}>{line}</li>)}</ul></div>}
-                  {(item.analysis.photo_findings?.length ?? 0) > 0 && <div><h4>Что видно на фото</h4><ul>{item.analysis.photo_findings?.map((line, index) => <li key={index}>{line}</li>)}</ul></div>}
-                  {(item.analysis.matched_requirements?.length ?? 0) > 0 && <div><h4>Подтверждённые требования</h4><ul className="pros">{item.analysis.matched_requirements?.map((line, index) => <li key={index}>{line}</li>)}</ul></div>}
-                  {(item.analysis.missing_information?.length ?? 0) > 0 && <div><h4>Не хватает данных</h4><ul>{item.analysis.missing_information?.map((line, index) => <li key={index}>{line}</li>)}</ul></div>}
-                  {(item.analysis.confirmed_specs?.length ?? 0) > 0 && <div><h4>Подтверждённые характеристики</h4><ul className="pros">{item.analysis.confirmed_specs?.map((line, index) => <li key={index}>{line}</li>)}</ul></div>}
-                  {(item.analysis.seller_claims?.length ?? 0) > 0 && <div><h4>Со слов продавца</h4><ul>{item.analysis.seller_claims?.map((line, index) => <li key={index}>{line}</li>)}</ul></div>}
-                  {(item.analysis.assumptions?.length ?? 0) > 0 && <div><h4>Предположения модели</h4><ul className="risks">{item.analysis.assumptions?.map((line, index) => <li key={index}>{line}</li>)}</ul></div>}
-                  {(item.analysis.questions_to_seller?.length ?? 0) > 0 && <div><h4>Спросить у продавца</h4><ul>{item.analysis.questions_to_seller?.map((line, index) => <li key={index}>{line}</li>)}</ul></div>}
-                </>}
-              </section>
-              {attributes.length > 0 && <section className="detail-section"><h3>Характеристики</h3>
-                <dl>{attributes.map(([key, value]) => <div className="kv-row" key={key}><dt>{key}</dt><dd>{String(value)}</dd></div>)}</dl>
-              </section>}
-            </div>
-          </div>
-          <div className="sheet-footer detail-actions">
-            <button type="button" className="btn btn-outline" disabled={saving} aria-pressed={item.favorite} aria-label={item.favorite ? "Убрать из избранного" : "Сохранить объявление"} onClick={() => toggle(item)}>
-              <Bookmark size={19} fill={item.favorite ? "currentColor" : "none"} />{item.favorite ? "Сохранено" : "Сохранить"}
-            </button>
-            {olxUrl && <a className="btn btn-primary" href={olxUrl} target="_blank" rel="noopener noreferrer" onClick={(event) => {
-              const webApp = telegramWebApp()
-              if (webApp?.initData && webApp.openLink) {
-                event.preventDefault()
-                webApp.openLink(olxUrl)
-              }
-            }}>На OLX <ArrowUpRight size={18} /></a>}
-          </div>
-        </>}
+      <Dialog.Content className="sheet detail-sheet" onCloseAutoFocus={event => { event.preventDefault(); returnFocus() }}
+        onOpenAutoFocus={event => { event.preventDefault(); (event.currentTarget as HTMLElement)?.focus() }}>
+        <Dialog.Title className="sr-only">Объявление</Dialog.Title>
+        <Dialog.Description className="sr-only">{listing.title}</Dialog.Description>
+        <Dialog.Close asChild><button className="icon-btn close-detail" aria-label="Закрыть объявление"><X size={20} /></button></Dialog.Close>
+        {body}
       </Dialog.Content>
     </Dialog.Portal>
   </Dialog.Root>

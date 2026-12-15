@@ -10,6 +10,7 @@
     button_text_color?: string
     secondary_bg_color?: string
   }
+  HapticFeedback?: { selectionChanged?: () => void }
   ready?: () => void
   expand?: () => void
   openLink?: (url: string) => void
@@ -117,4 +118,12 @@ export function watchTelegramChrome(onTheme: () => void): () => void {
   return () => {
     for (const [event, handler] of events) webApp.offEvent?.(event, handler)
   }
+}
+
+export function selectionFeedback() {
+  try {
+    if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      telegramWebApp()?.HapticFeedback?.selectionChanged?.()
+    }
+  } catch { /* Haptics are optional on older clients. */ }
 }
