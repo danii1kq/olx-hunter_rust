@@ -73,11 +73,21 @@ revision() {
   docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$(docker compose ps -q app)"
 }
 
+restore_database() {
+  docker compose stop app >/dev/null 2>&1 || true
+  docker compose run --rm --no-deps --entrypoint sh app -c \
+    "set -e; test -s '/app/$backup'; cp '/app/$backup' /app/data/hunter.sqlite3; rm -f /app/data/hunter.sqlite3-wal /app/data/hunter.sqlite3-shm"
+}
+
 docker image tag "$candidate" "$active"
 if up && [[ "$(revision)" == "$sha" ]] && check; then
   printf 'Deployed %s\nSQLite backup: %s\nRollback image: %s\n' "$sha" "$backup" "$rollback"
 else
-  echo 'Release verification failed. Restoring the previous image.' >&2
+  echo 'Release verification failed. Restoring the previous image and pre-release database.' >&2
+  if ! restore_database; then
+    echo 'CRITICAL: database restore failed; manual recovery required.' >&2
+    exit 2
+  fi
   docker image tag "$rollback" "$active"
   up && check
   exit 1

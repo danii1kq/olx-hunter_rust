@@ -136,6 +136,7 @@ pub struct AppState {
     pub mode: RuntimeMode,
     pub telegram: Option<TelegramSettings>,
     pub auth_limiter: Arc<RateLimiter>,
+    pub worker_heartbeat: Arc<Mutex<Option<Instant>>>,
 }
 
 /// Construction options; tests inject mock collector and analyser.
@@ -287,6 +288,7 @@ pub fn create_app_with_state(options: AppOptions) -> (Router, AppState) {
         mode,
         telegram,
         auth_limiter: Arc::new(RateLimiter::default()),
+        worker_heartbeat: Arc::new(Mutex::new(None)),
     };
     let routes = Router::new()
         .route("/healthz", get(healthz))
@@ -490,22 +492,48 @@ async fn telegram_security(
 }
 
 async fn healthz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
-    let db_ok = service::db_call(&state.db_path, |connection| {
+    let schema = service::db_call(&state.db_path, |connection| {
         connection.query_row("SELECT 1", [], |_| Ok(()))?;
-        Ok(())
+        Ok(storage::schema_version(connection)?)
     })
-    .await
-    .is_ok();
-    if db_ok {
-        (
+    .await;
+    let worker_alive = state
+        .worker_heartbeat
+        .lock()
+        .expect("heartbeat mutex is not poisoned")
+        .is_some_and(|at| at.elapsed() < Duration::from_secs(120));
+    match schema {
+        Ok(schema) if schema == storage::SCHEMA_VERSION && worker_alive => (
             StatusCode::OK,
-            Json(json!({"ok": true, "mode": state.mode.as_str(), "db": "ok"})),
-        )
-    } else {
-        (
+            Json(json!({
+                "ok": true,
+                "mode": state.mode.as_str(),
+                "db": "ok",
+                "schema": schema,
+                "worker": "ok",
+            })),
+        ),
+        Ok(schema) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"ok": false, "mode": state.mode.as_str(), "db": "error"})),
-        )
+            Json(json!({
+                "ok": false,
+                "mode": state.mode.as_str(),
+                "db": "ok",
+                "schema": schema,
+                "expected_schema": storage::SCHEMA_VERSION,
+                "worker": if worker_alive { "ok" } else { "stale" },
+            })),
+        ),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "mode": state.mode.as_str(),
+                "db": "error",
+                "schema": null,
+                "worker": if worker_alive { "ok" } else { "stale" },
+            })),
+        ),
     }
 }
 
@@ -1767,11 +1795,14 @@ pub async fn serve(root: PathBuf, bind: &str) -> anyhow::Result<()> {
     // deliveries, retries with backoff and rechecks access/version.
     let delivery_db = db_path;
     let worker_id = format!("telegram-worker-{}", uuid::Uuid::new_v4().simple());
+    let heartbeat = state.worker_heartbeat.clone();
+    *heartbeat.lock().expect("heartbeat mutex") = Some(Instant::now());
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
+            *heartbeat.lock().expect("heartbeat mutex") = Some(Instant::now());
             match crate::notify::deliver_outbox(&delivery_db, None, &worker_id).await {
                 Ok(0) => {}
                 Ok(_) => {}

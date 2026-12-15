@@ -1,0 +1,15 @@
+# Optional overlay for exposing OLX Hunter through an existing Caddy
+# container (for example the deploy_default network on the VDS):
+#   CADDY_NETWORK=deploy_default docker compose \
+#     -f docker-compose.yml -f docker-compose.caddy.yml up -d --no-build app
+# No secrets live in this file; the public hostname is configured in Caddy.
+services:
+  app:
+    networks:
+      - default
+      - caddy
+
+networks:
+  caddy:
+    external: true
+    name: ${CADDY_NETWORK:-deploy_default}
