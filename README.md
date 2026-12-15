@@ -54,7 +54,7 @@ olx-hunter export --run-id 1 --output data/reports/run-1.csv
 cargo test
 ```
 
-Without `--ai` the run performs local filtering and reuses cached scores. By default the model receives at most 20 requests per start or manual resume and 50 per UTC day. Price, text and criteria are part of the cache key. Every run's results and queue are stored separately. `watch` keeps checking the feed and appends to the same run until stopped.
+Without `--ai` the run performs local filtering and reuses cached scores. By default the model receives at most 20 requests per start or manual resume and 50 per UTC day. Price, text and criteria are part of the cache key. Every run's results and queue are stored separately. `watch` keeps checking the feed, appends to the same run until stopped and persists its schedule, status and provider cooldown in SQLite so it resumes after a restart. Required-keyword, condition, accessory and damaged-listing filters run locally before any model call; cards rejected inside the collector are counted in `skipped_reasons`.
 
 To import instead of searching, save a JSON array with `url`, `title`, `price_kzt`, `city`, `published_at`, `description` and `attributes` to `data/import/listings.json`. An example lives in `tests/fixtures/listing.json`. Dates must include a timezone.
 
@@ -89,14 +89,16 @@ Set `OLX_HUNTER_MODE=telegram` together with `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEB
 
 - `initData` is validated with HMAC-SHA256, `auth_date` is time-limited and `query_id` is single-use; sessions last 15 minutes.
 - Only users granted access can open the app. The owner manages access with `olx-hunter access grant <id>`, `access revoke <id>`, `access list` and `access pending`.
-- Each user has a private workspace: own profile in the database, own runs, own favorites, own watch job.
+- Each user has a private workspace: own profile in the database, own runs, own favorites, own watch job; price history and previous-price comparisons are scoped to the owner.
+- The catalog supports filters for condition, price drop, new listings (48 hours) and minimum score, plus a persisted market comparison, price history chart and detail comparison.
+- Admin stats show outbox/webhook state, attempts by outcome/model/fallback, average model latency, pending queue and active watches.
 - `/start`, `/id`, `/help` and `/app` work in the bot's private chat.
 
 ## Notifications
 
 Shortlisted listings are delivered to the run owner's Telegram chat (or `TELEGRAM_CHAT_ID` for local CLI runs) as photo cards with price, summary, why it matched, risks and the regional median. A JSON webhook can be enabled with `OLX_HUNTER_WEBHOOK`.
 
-Deliveries go through an outbox keyed by user and analysis, so retries never resend an already delivered card. Items are marked delivered only after a successful response.
+Telegram deliveries use a durable `telegram_outbox` keyed by user and analysis version (`url`, content hash, price, result), so retries never resend an already delivered card and stale versions are blocked. A single background worker claims rows atomically with a lease, retries with backoff and rechecks access before sending. JSON-webhook delivery has its own `webhook_outbox` and statuses, independent of Telegram. Items are marked delivered only after a successful response.
 
 ## Documentation
 

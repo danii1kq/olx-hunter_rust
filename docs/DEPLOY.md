@@ -1,20 +1,36 @@
-# Деплой на VDS: Docker + Cloudflare Tunnel
+# Деплой на VDS: Docker + существующий Caddy
 
-Приложение работает в двух режимах: `local` (только `127.0.0.1`) и `telegram` (публичный Mini App). На VDS используется режим `telegram`, HTTPS бесплатно выдаёт Cloudflare Tunnel, домен не обязан быть на хостинге - достаточно бесплатной зоны в Cloudflare.
+Приложение работает в двух режимах: `local` (только `127.0.0.1`) и `telegram` (публичный Mini App). На VDS используется режим `telegram`; HTTPS обеспечивает существующий Caddy на сервере, отдельный туннель не нужен. Quick Tunnel и `trycloudflare.com` не используются: случайный адрес ломает кнопку Mini App.
 
-## 1. Бот в Telegram
+## 1. Домен и Caddy
+
+Постоянный адрес приложения: `https://olx-hunter.srunal-kz.duckdns.org`.
+
+В `/opt/srunal-superapp/deploy/Caddyfile` добавлен отдельный блок для этого поддомена, который проксирует запросы на `http://olx-hunter:8765`. Блок другого проекта `srunal-kz.duckdns.org` не изменяется. Перед правкой делается резервная копия Caddyfile; после перезагрузки Caddy проверяются оба адреса:
+
+```bash
+curl -fsS https://srunal-kz.duckdns.org/ -o /dev/null
+curl -fsS https://olx-hunter.srunal-kz.duckdns.org/healthz
+```
+
+Контейнер приложения должен быть подключён к сети `deploy_default`, в которой работает Caddy. В репозитории для этого есть `docker-compose.caddy.yml`:
+
+```bash
+CADDY_NETWORK=deploy_default docker compose \
+  -f docker-compose.yml -f docker-compose.caddy.yml up -d --no-build app
+```
+
+На VDS также можно использовать серверный `docker-compose.override.yml` (не входит в Git), который подключает сервис `app` к внешней сети `deploy_default`.
+
+## 2. Бот в Telegram
 
 1. Напишите [@BotFather](https://t.me/BotFather): `/newbot`, получите токен.
-2. `/setmenubutton` - укажите URL будущего публичного адреса (например `https://hunter.example.com`).
+2. `/setmenubutton` - укажите `https://olx-hunter.srunal-kz.duckdns.org`.
+3. После запуска сервера установите webhook:
 
-## 2. Cloudflare Tunnel (бесплатно)
-
-1. Зарегистрируйте бесплатный аккаунт Cloudflare и добавьте свой домен.
-2. Zero Trust -> Networks -> Tunnels -> Create a tunnel (remotely managed).
-3. Публичный маршрут: hostname `hunter.example.com` -> Service `http://app:8765` (имя сервиса Compose).
-4. Скопируйте токен туннеля в `CLOUDFLARE_TUNNEL_TOKEN` на сервере.
-
-Quick Tunnel (`cloudflared tunnel --url ...`) даёт случайный адрес и не подходит для постоянной ссылки Mini App.
+```bash
+docker compose exec app ./olx-hunter telegram set-webhook
+```
 
 ## 3. Серверные секреты
 
@@ -26,39 +42,67 @@ OLX_HUNTER_MODE=telegram
 TELEGRAM_BOT_TOKEN=...
 TELEGRAM_WEBHOOK_SECRET=<случайная строка>
 TELEGRAM_SESSION_SECRET=<случайная строка>
-PUBLIC_BASE_URL=https://hunter.example.com
+PUBLIC_BASE_URL=https://olx-hunter.srunal-kz.duckdns.org
 ADMIN_TELEGRAM_IDS=<ваш Telegram ID>
 UNLIMITED_TELEGRAM_IDS=<ваш Telegram ID>,<ID второго пользователя>
-CLOUDFLARE_TUNNEL_TOKEN=...
+# необязательно, значения по умолчанию 20 и 50:
+# TELEGRAM_MAX_PER_RUN=20
+# TELEGRAM_MAX_PER_DAY=50
 ```
 
 Свой ID можно узнать командой `/id` этому же боту в личном чате.
 
-Пользователи из `UNLIMITED_TELEGRAM_IDS` не ограничены лимитами `ai.max_per_run` и `ai.max_per_day`: сервер подставляет для них нулевые бюджеты (без лимита) при каждом запуске, независимо от сохранённого профиля. В локальном конфиге `0` в этих полях тоже означает безлимит.
+Пользователи из `UNLIMITED_TELEGRAM_IDS` не ограничены лимитами `ai.max_per_run` и `ai.max_per_day`: сервер подставляет для них нулевые бюджеты (без лимита) при каждом запуске. Ограничение провайдера модели (`analysis_retry_at`) действует на всех, включая безлимитных пользователей. В локальном конфиге `0` в этих полях тоже означает безлимит.
 
-## 4. Первый запуск и обновления по SSH
+## 4. Сборка образа и обновление
 
-Первый запуск выполните на сервере:
+VDS ограничен по памяти, поэтому образ удобнее собирать локально и передавать готовым:
 
 ```bash
-git clone https://github.com/danii1kq/olx-hunter_rust.git ~/olx-hunter_rust
-cd ~/olx-hunter_rust
-docker compose --profile tunnel up -d --build
-docker compose exec app ./olx-hunter telegram set-webhook
-curl -fsS http://127.0.0.1:8765/healthz
+docker build -t olx-hunter:local .
+docker save olx-hunter:local | gzip > olx-hunter-local.tar.gz
+scp olx-hunter-local.tar.gz vds:/tmp/
+ssh vds 'gunzip -c /tmp/olx-hunter-local.tar.gz | docker load'
+ssh vds 'cd /root/olx-hunter_rust && docker compose up -d --no-build app'
 ```
 
-Обновления существующего приложения запускайте из корня локального репозитория (нужны Git, Bash, SSH и SCP):
+Альтернатива из корня локального репозитория (сборка на сервере, нужны Git, Bash, SSH и SCP):
 
 ```bash
 bash scripts/deploy.sh vds /root/olx-hunter_rust <проверенный-SHA>
 ```
 
-Скрипт собирает образ из указанного коммита, сохраняет SQLite и образ текущего контейнера, затем обновляет сервис `app`. Если проверка готовности или публичного адреса не проходит, скрипт возвращает предыдущий образ. Статусы и данные запусков хранятся в SQLite. Активное наблюдение после перезапуска можно включить снова в Mini App.
+Скрипт:
 
-Порт наружу не открывается: только loopback `127.0.0.1:8765` и туннель Cloudflare.
+1. Собирает образ из указанного коммита с меткой ревизии.
+2. Делает резервную копию SQLite внутри volume (`data/backups/pre-<sha>-<id>.sqlite3`) и проверяет, что файл не пустой.
+3. Обновляет сервис `app` и проверяет `/healthz` (включая версию схемы и heartbeat фонового обработчика), локальную и публичную страницу и все ассеты.
+4. Если проверка не прошла, возвращает предыдущий образ **и** восстанавливает совместимую резервную копию БД до релиза (удаляя `-wal`/`-shm`), затем снова проверяет готовность.
 
-## 5. Первый доступ
+Перед обновлением VDS убедитесь, что миграция проверена на копии рабочей БД: скопируйте `data/hunter.sqlite3`, откройте копию новой версией на отдельном порту или через `olx-hunter backup`/`serve`, проверьте `PRAGMA user_version`, количество записей в `listing_history` и `delivered_listings`, затем выполняйте деплой.
+
+## 5. Миграция и откат
+
+- Текущая схема: `SCHEMA_VERSION = 11`. При старте выполняется автоматическая миграция с резервной копией `<db>.v<версия>.bak`, проверкой целостности `PRAGMA integrity_check` и атомарной заменой файла копии.
+- Миграция v8 -> v9 заполняет `listing_history` из сохранённых снимков `run_items` и `delivered_listings` из подтверждённых отправок `telegram_outbox` без дублей (`NOT EXISTS`/`INSERT OR IGNORE`).
+- v10 разделяет доставку Telegram и JSON-webhook: `webhook_outbox` со своими статусами, ретраями и подтверждением.
+- v11 добавляет `run_items.market_json` (сохранённая медиана), `attempts.duration_ms`, аренду строк outbox (`locked_by`/`locked_until`) и поля наблюдения (`use_ai`, `last_success_at`, `last_status`).
+- Повторный запуск миграции безопасен и не создаёт дублей.
+
+Ручное восстановление после сбоя:
+
+```bash
+cd /root/olx-hunter_rust
+docker compose stop app
+docker compose run --rm --no-deps --entrypoint sh app -c \
+  "cp /app/data/backups/<backup>.sqlite3 /app/data/hunter.sqlite3; rm -f /app/data/hunter.sqlite3-wal /app/data/hunter.sqlite3-shm"
+docker image tag olx-hunter:rollback-<id> olx-hunter:local
+docker compose up -d --no-deps --no-build app
+```
+
+Порт наружу не открывается: только loopback `127.0.0.1:8765` и прокси Caddy.
+
+## 6. Первый доступ
 
 1. Напишите боту `/start`, затем `/id`.
 2. Отправьте полученный ID владельцу.
@@ -70,20 +114,20 @@ docker compose exec app ./olx-hunter access pending   # кто ещё ждёт
 docker compose exec app ./olx-hunter access revoke 123456789
 ```
 
-Отзыв доступа также завершает все активные сессии пользователя.
+Отзыв доступа также завершает все активные сессии пользователя и останавливает наблюдение при следующей проверке.
 
-## 6. Первый запуск в Mini App
+## 7. Первый запуск в Mini App
 
-После выдачи доступа Mini App открывает мастер настройки: запрос, город, бюджет, свежесть, порог, характеристики и красные флаги. LLM-ключ остаётся серверным и пользователям не показывается.
+После выдачи доступа Mini App открывает мастер настройки: запрос, город, бюджет, свежесть, порог, характеристики и красные флаги. LLM-ключ остаётся серверным и пользователям не показывается. При активном наблюдении в настройках доступна кнопка «Сохранить и перезапустить наблюдение».
 
-## 7. Бэкап
+## 8. Бэкап
 
 ```bash
 docker compose exec app ./olx-hunter backup --output data/backups/hunter.sqlite3
 docker cp olx-hunter:/app/data/backups/hunter.sqlite3 ./hunter-backup.sqlite3
 ```
 
-Восстановление: остановите приложение, замените файл БД в volume (`docker cp` в контейнер после остановки) и запустите снова. Миграция схемы выполнится автоматически при старте.
+Приложение также делает ежедневную копию с хранением 7 дней в `data/backups` внутри volume. Восстановление: остановите приложение, замените файл БД в volume и запустите снова - миграция схемы выполнится автоматически при старте.
 
 ## Локальный режим без сервера
 
