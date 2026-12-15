@@ -385,5 +385,11 @@ button.category-row-main:hover, button.category-row:hover { background: var(--ti
 .analysis-confidence { font-size: 12.5px; color: var(--muted); margin-top: 6px; }
 .price-history ul { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 4px; }
 .price-history li { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; padding: 4px 0; border-bottom: 1px solid var(--line); }
+.price-chart { width: 100%; height: auto; max-height: 96px; color: var(--accent); display: block; margin: 4px 0 6px; overflow: visible; }
+.market-range, .market-compare { font-size: 12px; color: var(--muted); }
+.sort-options { display: grid; gap: 2px; margin-top: 6px; }
+.settings-actions { display: grid; gap: 8px; }
+.admin-stats { margin-top: 12px; }
+.settings-actions .form-error { grid-column: 1 / -1; }
 .watch-card { flex-wrap: wrap; row-gap: 2px; font-weight: 500; }
 .watch-last { color: var(--muted); }

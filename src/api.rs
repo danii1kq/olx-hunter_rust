@@ -251,6 +251,12 @@ struct ListingsQuery {
     min_price_kzt: Option<i64>,
     max_price_kzt: Option<i64>,
     verdict: Option<String>,
+    condition: Option<String>,
+    #[serde(default)]
+    price_drop: bool,
+    #[serde(default)]
+    new: bool,
+    min_score: Option<u8>,
 }
 
 /// Builds the router with all API and static routes.
@@ -798,6 +804,64 @@ async fn admin_stats(
             [&today],
             |row| row.get(0),
         )?;
+        let mut attempts_by_outcome = serde_json::Map::new();
+        {
+            let mut statement = connection.prepare(
+                "SELECT outcome, count(*) FROM attempts WHERE started_at>=? GROUP BY outcome",
+            )?;
+            let rows = statement.query_map([&today], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (outcome, count) = row?;
+                attempts_by_outcome.insert(outcome, json!(count));
+            }
+        }
+        let mut answered_models = serde_json::Map::new();
+        {
+            let mut statement = connection.prepare(
+                "SELECT COALESCE(answered_model, 'unknown'), count(*) FROM attempts
+                 WHERE started_at>=? GROUP BY answered_model",
+            )?;
+            let rows = statement.query_map([&today], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (model, count) = row?;
+                answered_models.insert(model, json!(count));
+            }
+        }
+        let mut fallback_reasons = serde_json::Map::new();
+        {
+            let mut statement = connection.prepare(
+                "SELECT COALESCE(fallback_reason, 'none'), count(*) FROM attempts
+                 WHERE started_at>=? GROUP BY fallback_reason",
+            )?;
+            let rows = statement.query_map([&today], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (reason, count) = row?;
+                fallback_reasons.insert(reason, json!(count));
+            }
+        }
+        let avg_model_ms: Option<f64> = connection.query_row(
+            "SELECT avg(duration_ms) FROM attempts WHERE started_at>=? AND duration_ms IS NOT NULL",
+            [&today],
+            |row| row.get(0),
+        )?;
+        let mut webhook_outbox = serde_json::Map::new();
+        {
+            let mut statement = connection
+                .prepare("SELECT status, count(*) FROM webhook_outbox GROUP BY status")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (status, count) = row?;
+                webhook_outbox.insert(status, json!(count));
+            }
+        }
         let pending_queue: i64 = connection.query_row(
             "SELECT count(*) FROM run_items WHERE analysis_input IS NOT NULL AND result IS NULL",
             [],
@@ -810,16 +874,24 @@ async fn admin_stats(
                     "owner_user_id": watch.owner_user_id,
                     "run_id": watch.run_id,
                     "interval_seconds": watch.interval_seconds,
+                    "use_ai": watch.use_ai,
                     "last_cycle_at": watch.last_cycle_at,
+                    "last_success_at": watch.last_success_at,
                     "next_cycle_at": watch.next_cycle_at,
+                    "last_status": watch.last_status,
                     "last_error": watch.last_error,
                 })
             })
             .collect();
         Ok(json!({
             "outbox": outbox,
+            "webhook_outbox": webhook_outbox,
             "runs": runs,
             "attempts_today": attempts_today,
+            "attempts_by_outcome": attempts_by_outcome,
+            "answered_models": answered_models,
+            "fallback_reasons": fallback_reasons,
+            "avg_model_ms": avg_model_ms,
             "pending_queue": pending_queue,
             "active_watches": watches,
         }))
@@ -1429,12 +1501,31 @@ async fn listings(
     {
         return Err(ApiError::bad_request("Неизвестный фильтр оценки"));
     }
+    if query
+        .condition
+        .as_deref()
+        .is_some_and(|condition| !matches!(condition, "new" | "used"))
+    {
+        return Err(ApiError::bad_request("Неизвестное состояние товара"));
+    }
+    if query
+        .min_score
+        .is_some_and(|score| !(1..=10).contains(&score))
+    {
+        return Err(ApiError::bad_request("Порог оценки должен быть от 1 до 10"));
+    }
+    let requested_limit = query.limit.unwrap_or(200).clamp(1, 500);
+    let requested_offset = query.offset.unwrap_or(0).max(0);
+    // Price-drop and freshness badges are derived from history and
+    // first_seen during enrichment, so fetch the bounded candidate window
+    // and paginate after applying those filters.
+    let extra_filter = query.price_drop || query.new;
     let request = storage::ListingQuery {
         run_id: query.run_id,
         favorites: query.favorites,
         included_only: query.included,
-        limit: query.limit.unwrap_or(200).clamp(1, 500),
-        offset: query.offset.unwrap_or(0).max(0),
+        limit: if extra_filter { 500 } else { requested_limit },
+        offset: if extra_filter { 0 } else { requested_offset },
         sort: query
             .sort
             .as_deref()
@@ -1445,6 +1536,8 @@ async fn listings(
         min_price_kzt: query.min_price_kzt,
         max_price_kzt: query.max_price_kzt,
         clarify_only: query.verdict.is_some(),
+        condition: query.condition.clone(),
+        min_score: query.min_score,
     };
     let rows = service::db_call(&state.db_path, move |connection| {
         let mut rows = storage::listing_rows(connection, &request)?;
@@ -1452,6 +1545,25 @@ async fn listings(
         Ok(rows)
     })
     .await?;
+    let rows: Vec<storage::ListingRow> = if extra_filter {
+        let filtered = rows.into_iter().filter(|row| {
+            (!query.price_drop || row.price_drop_percent.unwrap_or(0) > 0)
+                && (!query.new || row.is_new)
+        });
+        let mut result = Vec::new();
+        for (index, row) in filtered.enumerate() {
+            if (index as i64) < requested_offset {
+                continue;
+            }
+            if result.len() >= requested_limit as usize {
+                break;
+            }
+            result.push(row);
+        }
+        result
+    } else {
+        rows
+    };
     Ok(Json(rows))
 }
 

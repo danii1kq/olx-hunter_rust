@@ -1016,6 +1016,7 @@ async fn process_one(
     let has_photos = !crate::analysis::payload_photos(&payload).is_empty();
     let mut last_error: Option<AnalysisError> = None;
     let mut success: Option<(Analysis, String)> = None;
+    let mut primary_duration_ms: i64 = 0;
     'candidates: for (candidate_index, candidate) in candidates.iter().enumerate() {
         let is_fallback = candidate_index > 0;
         let candidate_key = cache_key(&payload, candidate);
@@ -1058,8 +1059,12 @@ async fn process_one(
             let response = analyser
                 .analyse(payload.clone(), candidate.clone(), with_images)
                 .await;
-            model_seconds.fetch_add(call_started.elapsed().as_millis() as u64, Ordering::SeqCst);
+            let elapsed_ms = call_started.elapsed().as_millis() as i64;
+            model_seconds.fetch_add(elapsed_ms.max(0) as u64, Ordering::SeqCst);
             let is_primary_row = reservation == attempt;
+            if is_primary_row {
+                primary_duration_ms = elapsed_ms;
+            }
             match response {
                 Ok(analysis) => {
                     if !is_primary_row {
@@ -1077,6 +1082,7 @@ async fn process_one(
                                 extra_outcome,
                                 Some(&extra_model),
                                 None,
+                                elapsed_ms,
                             )?;
                             Ok(())
                         })
@@ -1098,6 +1104,7 @@ async fn process_one(
                                 "extra_failed",
                                 None,
                                 None,
+                                elapsed_ms,
                             )?;
                             Ok(())
                         })
@@ -1197,6 +1204,7 @@ async fn process_one(
             until.as_deref(),
             answered_model.as_deref(),
             fallback_reason.as_deref(),
+            primary_duration_ms,
         )?;
         Ok(())
     })
@@ -1763,6 +1771,9 @@ mod tests {
                         missing_information: vec![],
                         questions_to_seller: vec![],
                         photo_findings: vec![],
+                        confirmed_specs: vec![],
+                        seller_claims: vec![],
+                        assumptions: vec![],
                     })
                 }
             })
@@ -2395,6 +2406,9 @@ mod tests {
                         missing_information: vec![],
                         questions_to_seller: vec![],
                         photo_findings: vec![],
+                        confirmed_specs: vec![],
+                        seller_claims: vec![],
+                        assumptions: vec![],
                     })
                 }
             })
@@ -2503,6 +2517,9 @@ mod tests {
                         missing_information: vec![],
                         questions_to_seller: vec![],
                         photo_findings: vec![],
+                        confirmed_specs: vec![],
+                        seller_claims: vec![],
+                        assumptions: vec![],
                     })
                 }
             })

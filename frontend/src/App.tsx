@@ -2,9 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { ArrowLeft, Bookmark, ChevronRight, CircleAlert, Clock3, Download, LayoutGrid, LoaderCircle, MapPin, Moon, Radar, RotateCcw, Search, Settings2, SlidersHorizontal, Square, Sun, X } from "lucide-react"
 import { initTelegram, syncTelegramColors, telegramBackButton, telegramInitData, telegramMainButton, telegramWebApp, watchTelegramChrome } from "./telegram"
 import { ListingCards, ListingDetail, ListingSkeletons, HistorySkeleton } from "./components/Listings"
-import { ResultFilters, type ResultFilterValues } from "./components/ResultFilters"
+import { defaultResultFilters, ResultFilters, type ResultFilterValues } from "./components/ResultFilters"
 import { Settings } from "./components/Settings"
-import type { AccessUser, Bootstrap, CategoryNode, CategorySuggestion, Config, Job, Listing, Run, TelegramAuth, WatchState } from "./types"
+import type { AccessUser, AdminStats, Bootstrap, CategoryNode, CategorySuggestion, Config, Job, Listing, Run, TelegramAuth, WatchState } from "./types"
 
 type Page = "listings" | "favorites" | "history"
 type Filter = "all" | "interesting" | "clarify"
@@ -112,6 +112,11 @@ function App() {
   const [query, setQuery] = useState("")
   const [priceMin, setPriceMin] = useState("")
   const [priceMax, setPriceMax] = useState("")
+  const [conditionFilter, setConditionFilter] = useState("")
+  const [priceDrop, setPriceDrop] = useState(false)
+  const [onlyNew, setOnlyNew] = useState(false)
+  const [minScoreFilter, setMinScoreFilter] = useState("")
+  const [pageVisible, setPageVisible] = useState(() => !document.hidden)
   const [filtersOpen, setFiltersOpen] = useState(false)
   const [refreshTick, setRefreshTick] = useState(0)
   const [listLoading, setListLoading] = useState(false)
@@ -257,12 +262,16 @@ function App() {
   if (query) parameters.set("q", query)
   if (priceMin) parameters.set("min_price_kzt", priceMin)
   if (priceMax) parameters.set("max_price_kzt", priceMax)
+  if (conditionFilter) parameters.set("condition", conditionFilter)
+  if (priceDrop) parameters.set("price_drop", "true")
+  if (onlyNew) parameters.set("new", "true")
+  if (minScoreFilter) parameters.set("min_score", minScoreFilter)
   const listPath = page !== "history" && (page === "favorites" || viewingRun)
     ? `/api/listings?${parameters}` : null
   const currentResults = results?.path === listPath ? results : null
   const items = currentResults?.items ?? []
   const liveRevision = page === "listings" && viewingRun
-    ? `${viewingRun.id}/${viewingRun.saved}/${viewingRun.analyzed}/${viewingRun.pending}/${viewingRun.status}` : ""
+    ? `${viewingRun.id}/${viewingRun.saved}/${viewingRun.analyzed}/${viewingRun.pending}/${viewingRun.status}/${viewingRun.stats?.collection_seconds ?? 0}` : ""
   const refreshRevision = currentResults && currentResults.offset > pageSize ? currentResults.revision : liveRevision
   const historyPhase = running ? "active" : job.phase
 
@@ -272,11 +281,23 @@ function App() {
   }, [search])
 
   useEffect(() => {
-    if (!token) return
+    const handler = () => {
+      const next = !document.hidden
+      setPageVisible(next)
+      if (next) {
+        setStatusRetry((value) => value + 1)
+        setRefreshTick((value) => value + 1)
+      }
+    }
+    document.addEventListener("visibilitychange", handler)
+    return () => document.removeEventListener("visibilitychange", handler)
+  }, [])
+
+  useEffect(() => {
+    if (!token || !pageVisible) return
     const controller = new AbortController()
     let timer: number | undefined
     async function check() {
-      if (document.hidden) { timer = window.setTimeout(check, 2000); return }
       try {
         const current = await request<Job>("/api/scans/current", token ?? "", { signal: controller.signal })
         if (!controller.signal.aborted) {
@@ -296,10 +317,10 @@ function App() {
       controller.abort()
       window.clearTimeout(timer)
     }
-  }, [request, token, running, statusRetry])
+  }, [request, token, running, statusRetry, pageVisible])
 
   useEffect(() => {
-    if (!token) return
+    if (!token || !pageVisible) return
     const controller = new AbortController()
     let timer: number | undefined
     async function loadWatch() {
@@ -312,7 +333,7 @@ function App() {
     }
     void loadWatch()
     return () => { controller.abort(); window.clearTimeout(timer) }
-  }, [request, token, watching, refreshTick])
+  }, [request, token, watching, refreshTick, pageVisible])
 
   useEffect(() => {
     if (!token) return
@@ -368,12 +389,24 @@ function App() {
     setRefreshTick((value) => value + 1)
   }
 
-  async function saveSettings(config: Config, key: string) {
+  async function saveSettings(config: Config, key: string, restart = false) {
     if (!boot || !token) return
     const update = await request<{ has_key: boolean }>("/api/settings", token, {
       method: "PUT", body: JSON.stringify({ config, api_key: key || null }),
     })
     setBoot({ ...boot, config, has_key: update.has_key, setup_completed: true })
+    if (restart) {
+      try { await request("/api/watch/stop", token, { method: "POST" }) } catch { /* already stopped */ }
+      for (let attempt = 0; attempt < 24; attempt += 1) {
+        const current = await request<Job>("/api/scans/current", token).catch(() => null)
+        if (!current || !activePhases.has(current.phase)) break
+        await new Promise((resolve) => window.setTimeout(resolve, 250))
+      }
+      await request("/api/watch", token, { method: "POST", body: "{}" })
+      setJob({ ...idleJob, phase: "queued", watch: true })
+      setNotice("Наблюдение перезапущено с новыми настройками.")
+      setRefreshTick((value) => value + 1)
+    }
     setSettingsOpen(false)
   }
 
@@ -385,6 +418,10 @@ function App() {
     setQuery("")
     setPriceMin("")
     setPriceMax("")
+    setConditionFilter("")
+    setPriceDrop(false)
+    setOnlyNew(false)
+    setMinScoreFilter("")
     setSort("score")
     setError("")
     setNotice("")
@@ -480,6 +517,10 @@ function App() {
     })
   }
 
+  async function loadAdminStats(): Promise<AdminStats> {
+    return request<AdminStats>("/api/admin/stats", token ?? "")
+  }
+
   useEffect(() => watchTelegramChrome(() => {
     if (!manualTheme.current) setTheme(preferredTheme())
   }), [])
@@ -523,6 +564,10 @@ function App() {
     setPriceMin(values.min)
     setPriceMax(values.max)
     setSort(values.sort)
+    setConditionFilter(values.condition)
+    setPriceDrop(values.priceDrop)
+    setOnlyNew(values.onlyNew)
+    setMinScoreFilter(values.minScore)
     setFiltersOpen(false)
   }
 
@@ -546,7 +591,9 @@ function App() {
   const telegram = boot.mode === "telegram"
   const settings = settingsOpen && <Settings open required={!boot.setup_completed} config={boot.config}
     hasKey={boot.has_key} telegram={telegram} isAdmin={!!tgUser?.is_admin} categories={categories}
+    watching={watching}
     onSuggestCategory={suggestCategory} onListUsers={listAccessUsers} onSetAccess={setUserAccess}
+    onLoadStats={tgUser?.is_admin ? loadAdminStats : undefined}
     onClose={() => setSettingsOpen(false)} onSave={saveSettings} returnFocus={returnFocus} />
 
   if (!boot.setup_completed) return <>
@@ -564,7 +611,7 @@ function App() {
   const detailRun = page === "listings" ? viewingRun : null
   const canContinue = !busy && !!detailRun?.pending
   const visible = items.filter((item) => item.listing && (page !== "favorites" || item.favorite))
-  const filtersActive = !!(query || priceMin || priceMax || sort !== "score" || filter !== (onHome ? "interesting" : "all"))
+  const filtersActive = !!(query || priceMin || priceMax || conditionFilter || priceDrop || onlyNew || minScoreFilter || sort !== "score" || filter !== (onHome ? "interesting" : "all"))
   const title = page === "favorites" ? "Избранное" : page === "history" ? "История поисков" : selectedRun ? "Поиск #" + selectedRun : "Находки"
   const loadingFeed = (listPath && !currentResults && listIssue !== listPath) || (!viewingRun && onHome && (running || runsLoading))
 
@@ -608,7 +655,8 @@ function App() {
           <Radar size={16} />
           <span>Наблюдение активно</span>
           {watchState.next_cycle_at && <span> · следующая проверка {new Date(watchState.next_cycle_at).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}</span>}
-          {watchState.last_cycle_at && <span className="watch-last"> · последняя {new Date(watchState.last_cycle_at).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}</span>}
+          {watchState.last_success_at && <span className="watch-last"> · последняя удачная {new Date(watchState.last_success_at).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}</span>}
+          {watchState.last_status && watchState.last_status !== "completed" && <span className="watch-last"> · статус: {watchState.last_status}</span>}
         </div>}
         {watchState?.active && watchState.last_error && <p className="notice notice-error" role="alert">{watchState.last_error}</p>}
       </>}
@@ -655,7 +703,7 @@ function App() {
         {(viewingRun || page === "favorites") && <div className="feed-tools">
           <div className="search-toolbar">
             <label className="search-box"><Search size={18} /><span className="sr-only">Поиск по результатам</span><input type="search" maxLength={200} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Найти в результатах" /></label>
-            <button type="button" className={"icon-btn filter-button " + (priceMin || priceMax || sort !== "score" ? "is-filtered" : "")} aria-label="Фильтры и сортировка" onClick={(event) => {
+            <button type="button" className={"icon-btn filter-button " + (priceMin || priceMax || conditionFilter || priceDrop || onlyNew || minScoreFilter || sort !== "score" ? "is-filtered" : "")} aria-label="Фильтры и сортировка" onClick={(event) => {
               dialogTrigger.current = event.currentTarget
               setFiltersOpen(true)
             }}><SlidersHorizontal size={20} /></button>
@@ -685,7 +733,7 @@ function App() {
                     : filtersActive ? "Измените фильтры или запрос в результатах."
                       : onHome ? "Попробуйте изменить профиль или посмотреть все собранные карточки." : "В этом запуске нет карточек с выбранной оценкой."}</p>
               {filtersActive ? <button type="button" className="btn btn-outline" onClick={() => {
-                setSearch(""); setQuery(""); setFilter("all"); applyFilters({ min: "", max: "", sort: "score" })
+                setSearch(""); setQuery(""); setFilter("all"); applyFilters(defaultResultFilters)
               }}>Сбросить фильтры</button>
                 : page === "favorites" ? <button type="button" className="btn btn-outline" onClick={() => openPage("listings")}>К находкам</button>
                   : onHome && viewingRun && filter === "interesting" && !viewingActiveRun && <button type="button" className="btn btn-outline" onClick={() => setFilter("all")}>Показать все объявления</button>}
@@ -694,7 +742,7 @@ function App() {
       </>}
     </main>
     {settings}
-    {filtersOpen && <ResultFilters initial={{ min: priceMin, max: priceMax, sort }} apply={applyFilters} close={() => setFiltersOpen(false)} returnFocus={returnFocus} />}
+    {filtersOpen && <ResultFilters initial={{ min: priceMin, max: priceMax, sort, condition: conditionFilter, priceDrop, onlyNew, minScore: minScoreFilter }} apply={applyFilters} close={() => setFiltersOpen(false)} returnFocus={returnFocus} />}
     <ListingDetail item={selected} token={token} close={() => setSelected(null)} toggle={(item) => void toggleFavorite(item)} saving={!!selected && savingFavorites.has(selected.id)} returnFocus={returnFocus} />
     <nav className="bottom-nav" aria-label="Основная навигация">
       <div className="nav-inner">{navItems.map(({ id, name, Icon }) => <button key={id} type="button" aria-current={page === id ? "page" : undefined} onClick={() => openPage(id)}>

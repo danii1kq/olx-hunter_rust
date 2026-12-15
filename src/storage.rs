@@ -263,7 +263,11 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
             "CREATE INDEX IF NOT EXISTS listing_history_listing ON listing_history(listing_id, id)",
             [],
         )?;
-        for (column, definition) in [("answered_model", "TEXT"), ("fallback_reason", "TEXT")] {
+        for (column, definition) in [
+            ("answered_model", "TEXT"),
+            ("fallback_reason", "TEXT"),
+            ("duration_ms", "INTEGER"),
+        ] {
             if !column_exists(&transaction, "attempts", column)? {
                 transaction.execute(
                     &format!("ALTER TABLE attempts ADD COLUMN {column} {definition}"),
@@ -1102,10 +1106,11 @@ pub fn finish_extra_attempt(
     outcome: &str,
     answered_model: Option<&str>,
     fallback_reason: Option<&str>,
+    duration_ms: i64,
 ) -> StorageResult<()> {
     connection.execute(
-        "UPDATE attempts SET outcome=?, answered_model=?, fallback_reason=? WHERE id=?",
-        params![outcome, answered_model, fallback_reason, attempt_id],
+        "UPDATE attempts SET outcome=?, answered_model=?, fallback_reason=?, duration_ms=? WHERE id=?",
+        params![outcome, answered_model, fallback_reason, duration_ms, attempt_id],
     )?;
     Ok(())
 }
@@ -1350,12 +1355,13 @@ pub fn finish_attempt(
     retry_time: Option<&str>,
     answered_model: Option<&str>,
     fallback_reason: Option<&str>,
+    duration_ms: i64,
 ) -> StorageResult<()> {
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     transaction.execute(
-        "UPDATE attempts SET outcome=?, answered_model=?, fallback_reason=? WHERE id=?",
-        params![outcome, answered_model, fallback_reason, attempt_id],
+        "UPDATE attempts SET outcome=?, answered_model=?, fallback_reason=?, duration_ms=? WHERE id=?",
+        params![outcome, answered_model, fallback_reason, duration_ms, attempt_id],
     )?;
     if let Some(result) = result {
         transaction.execute(
@@ -1560,6 +1566,8 @@ pub struct ListingQuery {
     pub min_price_kzt: Option<i64>,
     pub max_price_kzt: Option<i64>,
     pub clarify_only: bool,
+    pub condition: Option<String>,
+    pub min_score: Option<u8>,
 }
 
 impl Default for ListingQuery {
@@ -1576,6 +1584,8 @@ impl Default for ListingQuery {
             min_price_kzt: None,
             max_price_kzt: None,
             clarify_only: false,
+            condition: None,
+            min_score: None,
         }
     }
 }
@@ -1645,6 +1655,28 @@ pub fn listing_rows(
                 .map(|title| title.to_lowercase()))
         },
     )?;
+    connection.create_scalar_function(
+        "contains_ci",
+        2,
+        FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let text = ctx
+                .get::<Option<String>>(0)?
+                .unwrap_or_default()
+                .to_lowercase();
+            let needle = ctx
+                .get::<Option<String>>(1)?
+                .unwrap_or_default()
+                .to_lowercase();
+            Ok(text.contains(&needle))
+        },
+    )?;
+    let condition_mode: i64 = match query.condition.as_deref() {
+        Some("new") => 1,
+        Some("used") => 2,
+        _ => 0,
+    };
+    let min_score = i64::from(query.min_score.unwrap_or(0));
     let sql = format!(
         "SELECT i.listing_id, i.run_id, i.snapshot, i.result, i.reason, i.included, i.favorite, i.market_json
          FROM ({source}) i
@@ -1653,6 +1685,18 @@ pub fn listing_rows(
            AND (?5 IS NULL OR json_extract(i.snapshot, '$.price_kzt')>=?5)
            AND (?6 IS NULL OR json_extract(i.snapshot, '$.price_kzt')<=?6)
            AND (?7=0 OR json_extract(i.result, '$.verdict')='clarify')
+           AND (?10=0 OR (?10=1 AND (
+                 contains_ci(COALESCE(json_extract(i.snapshot, '$.attributes.state'), ''), 'нов')
+                 OR contains_ci(COALESCE(json_extract(i.snapshot, '$.attributes.state'), ''), 'new')
+               ))
+               OR (?10=2 AND (
+                 contains_ci(COALESCE(json_extract(i.snapshot, '$.attributes.state'), ''), 'б/у')
+                 OR contains_ci(COALESCE(json_extract(i.snapshot, '$.attributes.state'), ''), 'б у')
+                 OR contains_ci(COALESCE(json_extract(i.snapshot, '$.attributes.state'), ''), 'used')
+                 OR contains_ci(COALESCE(json_extract(i.snapshot, '$.attributes.state'), ''), 'подерж')
+                 OR lower_title(COALESCE(json_extract(i.snapshot, '$.attributes.state'), '')) = 'бу'
+               )))
+           AND (?11=0 OR COALESCE(json_extract(i.result, '$.score'), 0)>=?11)
          ORDER BY {order_by} LIMIT ?8 OFFSET ?9"
     );
     let mut statement = connection.prepare(&sql)?;
@@ -1665,7 +1709,9 @@ pub fn listing_rows(
         query.max_price_kzt,
         query.clarify_only,
         limit,
-        offset
+        offset,
+        condition_mode,
+        min_score
     ])?;
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
@@ -2798,6 +2844,7 @@ mod tests {
             min_price_kzt: None,
             max_price_kzt: None,
             clarify_only: false,
+            ..Default::default()
         };
         let mut rows = listing_rows(&connection, &query).unwrap();
         assert_eq!(rows[0].market.as_ref(), Some(&market));

@@ -22,16 +22,22 @@ const SYSTEM_PROMPT: &str = "Оцени объявление по критери
 уверенность в оценке), summary (строка), pros (массив строк), risks (массив строк), verdict (inspect, clarify \
 или skip), matched_requirements (массив строк - какие требования покупателя подтверждены), \
 missing_information (массив строк - каких сведений не хватает), questions_to_seller (массив строк - что \
-спросить у продавца), photo_findings (массив строк - что видно на фото). \
-В каждом массиве укажи не более пяти пунктов. inspect означает проверить объявление, а не гарантию покупки. \
+спросить у продавца), photo_findings (массив строк - что видно на фото), \
+confirmed_specs (массив строк - характеристики, подтверждённые описанием, параметрами или фото), \
+seller_claims (массив строк - что утверждает продавец без независимого подтверждения), \
+assumptions (массив строк - предположения модели, которые нужно проверить). \
+Разделяй подтверждённые факты, слова продавца и предположения; не выдавай предположения за подтверждённые. \
+Жёсткие лимиты ответа: summary - не длиннее 500 символов (лучше до 180), каждый массив - не более 10 пунктов, \
+каждый пункт - не длиннее 200 символов (для pros и risks достаточно 2-3 пунктов до 90 символов). \
+inspect означает проверить объявление, а не гарантию покупки. \
 Не повторяй пункты. Без ориентира цены не ставь оценку выше 8. market_price_kzt - \
 локальная медиана похожих объявлений, используй её как ориентир, но не как гарантию; если market_price_kzt \
 равен null или market_scope=insufficient, надёжного ориентира нет. inspect допустим только при оценке от 7, \
-skip - при оценке не выше 6. Если к сообщению приложены фото объявления, определи по ним предмет, \
-модель и видимые дефекты и сверь фото с заголовком и описанием. Не придумывай характеристики, \
-которых не видно на фото. Если фото противоречит описанию или модель по фото не читается, \
-укажи это в summary и risks. Пиши кратко и по делу: summary - не длиннее 180 символов, \
-pros и risks - не более 3 пунктов, каждый не длиннее 90 символов, без повторов и воды.";
+skip - при оценке не выше 6. Если совпадение сомнительное, ключевой параметр не подтверждён или данных \
+недостаточно, ставь verdict=clarify, а не inspect или skip. Если к сообщению приложены фото объявления, \
+определи по ним предмет, модель и видимые дефекты и сверь фото с заголовком и описанием. Не придумывай \
+характеристики, которых не видно на фото. Если фото противоречит описанию или модель по фото не читается, \
+укажи это в summary и risks. Пиши кратко и по делу, без повторов и воды.";
 
 /// Model verdict; the string values match the original JSON contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +78,12 @@ pub struct Analysis {
     pub questions_to_seller: Vec<String>,
     #[serde(default)]
     pub photo_findings: Vec<String>,
+    #[serde(default)]
+    pub confirmed_specs: Vec<String>,
+    #[serde(default)]
+    pub seller_claims: Vec<String>,
+    #[serde(default)]
+    pub assumptions: Vec<String>,
 }
 
 impl Analysis {
@@ -86,6 +98,9 @@ impl Analysis {
             .chain(self.missing_information.iter_mut())
             .chain(self.questions_to_seller.iter_mut())
             .chain(self.photo_findings.iter_mut())
+            .chain(self.confirmed_specs.iter_mut())
+            .chain(self.seller_claims.iter_mut())
+            .chain(self.assumptions.iter_mut())
         {
             *item = clean_model_text(item);
         }
@@ -109,6 +124,9 @@ impl Analysis {
             ("missing_information", &self.missing_information),
             ("questions_to_seller", &self.questions_to_seller),
             ("photo_findings", &self.photo_findings),
+            ("confirmed_specs", &self.confirmed_specs),
+            ("seller_claims", &self.seller_claims),
+            ("assumptions", &self.assumptions),
         ] {
             if items.len() > 10 {
                 return Err(format!("{label}: максимум 10 пунктов"));
@@ -298,7 +316,7 @@ pub fn payload_for(listing: &Listing, config: &Config) -> Value {
 
 /// Bump whenever the system prompt or the answer contract changes meaning,
 /// so cached scores from an older contract are not reused.
-pub const ANALYSIS_REVISION: u32 = 5;
+pub const ANALYSIS_REVISION: u32 = 6;
 
 /// Stable SHA-256 over the canonical payload and model id.
 pub fn cache_key(payload: &Value, model: &str) -> String {
@@ -724,6 +742,9 @@ mod tests {
             missing_information: vec![],
             questions_to_seller: vec![],
             photo_findings: vec![],
+            confirmed_specs: vec![],
+            seller_claims: vec![],
+            assumptions: vec![],
         };
         assert!(analysis.validate(None).is_err());
         assert!(analysis.validate(Some(100)).is_ok());
@@ -951,6 +972,9 @@ mod tests {
             missing_information: vec![],
             questions_to_seller: vec![],
             photo_findings: vec![],
+            confirmed_specs: vec![],
+            seller_claims: vec![],
+            assumptions: vec![],
         };
         assert!(base.validate(Some(100)).is_err());
         let long = Analysis {
@@ -973,6 +997,9 @@ mod tests {
             missing_information: vec![],
             questions_to_seller: vec![],
             photo_findings: vec![],
+            confirmed_specs: vec![],
+            seller_claims: vec![],
+            assumptions: vec![],
         };
         assert!(analysis.validate(Some(100)).is_err());
     }

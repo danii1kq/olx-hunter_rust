@@ -39,6 +39,9 @@ export type ListingAnalysis = {
   missing_information?: string[]
   questions_to_seller?: string[]
   photo_findings?: string[]
+  confirmed_specs?: string[]
+  seller_claims?: string[]
+  assumptions?: string[]
 }
 
 export type Listing = {
@@ -59,9 +62,25 @@ export type WatchState = {
   running: boolean
   run_id: number | null
   interval_seconds: number | null
+  use_ai?: boolean | null
   last_cycle_at: string | null
+  last_success_at?: string | null
   next_cycle_at: string | null
+  last_status?: string | null
   last_error: string | null
+}
+
+export type AdminStats = {
+  outbox: Record<string, number>
+  webhook_outbox?: Record<string, number>
+  runs: Record<string, number>
+  attempts_today: number
+  attempts_by_outcome?: Record<string, number>
+  answered_models?: Record<string, number>
+  fallback_reasons?: Record<string, number>
+  avg_model_ms?: number | null
+  pending_queue: number
+  active_watches: { owner_user_id: number; run_id: number | null; interval_seconds: number; use_ai?: boolean; last_cycle_at: string | null; last_success_at?: string | null; next_cycle_at: string | null; last_status?: string; last_error: string | null }[]
 }
 
 export type Run = {

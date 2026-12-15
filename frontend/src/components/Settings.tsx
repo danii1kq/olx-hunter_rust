@@ -1,7 +1,7 @@
-﻿import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+﻿import { useEffect, useMemo, useRef, useState } from "react"
 import * as Dialog from "@radix-ui/react-dialog"
 import { Check, ChevronDown, ChevronLeft, ChevronRight, LockKeyhole, X } from "lucide-react"
-import { defaultConfig, type AccessUser, type CategoryNode, type CategorySuggestion, type Config } from "../types"
+import { defaultConfig, type AccessUser, type AdminStats, type CategoryNode, type CategorySuggestion, type Config } from "../types"
 
 type Props = {
   open: boolean
@@ -10,13 +10,15 @@ type Props = {
   hasKey: boolean
   telegram: boolean
   returnFocus: () => void
+  watching?: boolean
   isAdmin?: boolean
   categories?: CategoryNode[]
   onSuggestCategory?: (q: string) => Promise<CategorySuggestion | null>
   onListUsers?: () => Promise<AccessUser[]>
   onSetAccess?: (userId: number, access: boolean) => Promise<void>
+  onLoadStats?: () => Promise<AdminStats>
   onClose: () => void
-  onSave: (config: Config, key: string) => Promise<void>
+  onSave: (config: Config, key: string, restart?: boolean) => Promise<void>
 }
 
 function cleanInt(value: string): string {
@@ -55,7 +57,36 @@ function AccessAdmin({ onListUsers, onSetAccess }: { onListUsers: () => Promise<
   </div>
 }
 
-export function Settings({ open, required, config, hasKey, telegram, returnFocus, isAdmin = false, categories = [], onSuggestCategory, onListUsers, onSetAccess, onClose, onSave }: Props) {
+function AdminStatsPanel({ onLoadStats }: { onLoadStats: () => Promise<AdminStats> }) {
+  const [stats, setStats] = useState<AdminStats | null>(null)
+  const [error, setError] = useState("")
+  async function reload() {
+    setError("")
+    try { setStats(await onLoadStats()) } catch { setError("Не удалось загрузить статистику сервиса.") }
+  }
+  useEffect(() => { void reload() }, [])
+  const mapLine = (label: string, values?: Record<string, number>) => {
+    const entries = Object.entries(values ?? {})
+    return `${label}: ${entries.length ? entries.map(([key, value]) => `${key} ${value}`).join(", ") : "нет"}`
+  }
+  return <div className="access-admin admin-stats">
+    <h3 className="form-section">Статистика сервиса</h3>
+    {error && <div className="form-error" role="alert">{error} <button type="button" className="btn btn-outline" onClick={() => void reload()}>Обновить</button></div>}
+    {stats === null ? !error && <p className="form-hint" role="status">Загружаем статистику…</p> : <>
+      <p className="form-hint">Запросов к модели сегодня: {stats.attempts_today} · в очереди анализа: {stats.pending_queue}{stats.avg_model_ms ? ` · среднее время ${Math.round(stats.avg_model_ms)} мс` : ""}</p>
+      {stats.attempts_by_outcome && <p className="form-hint">{mapLine("Исходы запросов", stats.attempts_by_outcome)}</p>}
+      {stats.answered_models && <p className="form-hint">{mapLine("Ответившие модели", stats.answered_models)}</p>}
+      {stats.fallback_reasons && <p className="form-hint">{mapLine("Причины fallback", stats.fallback_reasons)}</p>}
+      <p className="form-hint">{mapLine("Telegram outbox", stats.outbox)}</p>
+      {stats.webhook_outbox && <p className="form-hint">{mapLine("Webhook outbox", stats.webhook_outbox)}</p>}
+      <p className="form-hint">{mapLine("Запуски", stats.runs)}</p>
+      <p className="form-hint">Активных наблюдений: {stats.active_watches.length}{stats.active_watches.length > 0 ? ` (${stats.active_watches.map((item) => `#${item.owner_user_id}: ${item.interval_seconds} с`).join(", ")})` : ""}</p>
+      <button type="button" className="btn btn-outline btn-small" onClick={() => void reload()}>Обновить статистику</button>
+    </>}
+  </div>
+}
+
+export function Settings({ open, required, config, hasKey, telegram, returnFocus, watching = false, isAdmin = false, categories = [], onSuggestCategory, onListUsers, onSetAccess, onLoadStats, onClose, onSave }: Props) {
   const initial = config ?? defaultConfig
   const [query, setQuery] = useState(initial.query)
   const [city, setCity] = useState(initial.city)
@@ -134,8 +165,7 @@ export function Settings({ open, required, config, hasKey, telegram, returnFocus
     if (!next && !required) onClose()
   }
 
-  async function submit(event: FormEvent) {
-    event.preventDefault()
+  async function submit(restart = false) {
     if (saving) return
     setError("")
     const parsedMaxPrice = maxPrice.trim() ? Number.parseInt(maxPrice, 10) : null
@@ -190,7 +220,7 @@ export function Settings({ open, required, config, hasKey, telegram, returnFocus
     }
     setSaving(true)
     try {
-      await onSave(next, key.trim())
+      await onSave(next, key.trim(), restart)
       setKey("")
     } catch (err) {
       setError(err instanceof Error ? err.message : "Не удалось сохранить настройки")
@@ -213,7 +243,7 @@ export function Settings({ open, required, config, hasKey, telegram, returnFocus
           <Dialog.Description>Что искать на OLX и по каким критериям отбирать объявления.</Dialog.Description></div>
           {!required && <Dialog.Close asChild><button type="button" className="icon-btn" disabled={saving} aria-label="Закрыть"><X size={20} /></button></Dialog.Close>}
         </div>
-        <form className="settings-form" onSubmit={submit}>
+        <form className="settings-form" onSubmit={(event) => { event.preventDefault(); void submit(false) }}>
           <div className="sheet-scroll settings-fields">
           <div className="field-grid">
             <label className="field field-wide"><span>Запрос</span><input className="input" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Например, ThinkPad T14" maxLength={120} required /></label>
@@ -329,13 +359,17 @@ export function Settings({ open, required, config, hasKey, telegram, returnFocus
           {telegram && <p className="form-hint with-icon"><LockKeyhole size={15} />Ключ модели задаётся на сервере.</p>}
           </details>
 
-          {isAdmin && onListUsers && onSetAccess && <details className="advanced-settings">
-            <summary>Доступ пользователей <ChevronDown size={18} /></summary>
-            <AccessAdmin onListUsers={onListUsers} onSetAccess={onSetAccess} />
+          {isAdmin && ((onListUsers && onSetAccess) || onLoadStats) && <details className="advanced-settings">
+            <summary>Администрирование <ChevronDown size={18} /></summary>
+            {onListUsers && onSetAccess && <AccessAdmin onListUsers={onListUsers} onSetAccess={onSetAccess} />}
+            {onLoadStats && <AdminStatsPanel onLoadStats={onLoadStats} />}
           </details>}
           </div>
-          <div className="sheet-footer">
+          <div className="sheet-footer settings-actions">
             {error && <p className="form-error" role="alert">{error}</p>}
+            {watching && <button type="button" className="btn btn-outline" disabled={saving} onClick={() => void submit(true)}>
+              {saving ? "Сохраняем…" : "Сохранить и перезапустить наблюдение"}
+            </button>}
             <button type="submit" className="btn btn-primary" disabled={saving}>{saving ? "Сохраняем…" : "Сохранить настройки"}</button>
           </div>
         </form>

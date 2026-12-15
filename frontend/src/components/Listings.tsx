@@ -158,6 +158,28 @@ export function ListingCards({ items, select, toggle, saving }: { items: Listing
 
 type PricePoint = { recorded_at: string; price_kzt: number | null; reason: string | null; included: boolean }
 
+function PriceChart({ points }: { points: PricePoint[] }) {
+  const values = points.map((point) => point.price_kzt).filter((value): value is number => value !== null && value > 0)
+  if (values.length < 2) return null
+  const min = Math.min(...values)
+  const max = Math.max(...values)
+  const span = Math.max(1, max - min)
+  const width = 300
+  const height = 78
+  const pad = 8
+  const step = (width - pad * 2) / Math.max(1, points.length - 1)
+  const coords = points.map((point, index) => {
+    const value = point.price_kzt ?? min
+    const x = pad + index * step
+    const y = pad + (height - pad * 2) * (1 - (value - min) / span)
+    return { x, y, value: point.price_kzt }
+  })
+  return <svg className="price-chart" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`График истории цены: от ${price(min)} до ${price(max)}`}>
+    <polyline fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" points={coords.map((point) => `${point.x.toFixed(1)},${point.y.toFixed(1)}`).join(" ")} />
+    {coords.map((point, index) => point.value !== null && <circle key={index} cx={point.x} cy={point.y} r="3" fill="currentColor" />)}
+  </svg>
+}
+
 export function ListingDetail({ item, close, toggle, saving, returnFocus, token }: { item: Listing | null; close: () => void; toggle: (item: Listing) => void; saving: boolean; returnFocus: () => void; token?: string }) {
   const attributes = item?.listing.attributes ? Object.entries(item.listing.attributes).filter(([, value]) => value !== null && value !== "") : []
   const olxUrl = item ? safeOlxLink(item.listing.url) : null
@@ -202,10 +224,13 @@ export function ListingDetail({ item, close, toggle, saving, returnFocus, token 
               {item.market && <div className="market-box">
                 <strong>Медиана {price(item.market.median)}</strong>
                 <span>{marketScopeLabel(item.market.scope)} · выборка {item.market.count} · сопоставимость {comparabilityLabel(item.market.comparability)}</span>
+                <span className="market-range">Диапазон похожих: {price(item.market.low)} - {price(item.market.high)}</span>
+                {item.listing.price_kzt !== null && <span className="market-compare">Ваша цена: {price(item.listing.price_kzt)} · {item.listing.price_kzt < item.market.median ? "ниже медианы" : item.listing.price_kzt > item.market.median ? "выше медианы" : "на уровне медианы"}{item.market.comparability === "low" ? " (сопоставимость низкая, ориентир условный)" : ""}</span>}
                 {isBelowMarket(item) && item.listing.price_kzt !== null && <span className="market-below">Ниже медианы на {Math.round((item.market.median - item.listing.price_kzt) * 100 / item.market.median)}%</span>}
               </div>}
               {priceHistory && priceHistory.length > 1 && <section className="detail-section price-history" aria-label="История цены">
                 <h4>История цены</h4>
+                <PriceChart points={priceHistory} />
                 <ul>{priceHistory.map((point, index) => <li key={index}>
                   <span>{new Date(point.recorded_at).toLocaleDateString("ru-RU", { day: "numeric", month: "short" })}</span>
                   <strong>{price(point.price_kzt)}</strong>
@@ -224,6 +249,9 @@ export function ListingDetail({ item, close, toggle, saving, returnFocus, token 
                   {(item.analysis.photo_findings?.length ?? 0) > 0 && <div><h4>Что видно на фото</h4><ul>{item.analysis.photo_findings?.map((line, index) => <li key={index}>{line}</li>)}</ul></div>}
                   {(item.analysis.matched_requirements?.length ?? 0) > 0 && <div><h4>Подтверждённые требования</h4><ul className="pros">{item.analysis.matched_requirements?.map((line, index) => <li key={index}>{line}</li>)}</ul></div>}
                   {(item.analysis.missing_information?.length ?? 0) > 0 && <div><h4>Не хватает данных</h4><ul>{item.analysis.missing_information?.map((line, index) => <li key={index}>{line}</li>)}</ul></div>}
+                  {(item.analysis.confirmed_specs?.length ?? 0) > 0 && <div><h4>Подтверждённые характеристики</h4><ul className="pros">{item.analysis.confirmed_specs?.map((line, index) => <li key={index}>{line}</li>)}</ul></div>}
+                  {(item.analysis.seller_claims?.length ?? 0) > 0 && <div><h4>Со слов продавца</h4><ul>{item.analysis.seller_claims?.map((line, index) => <li key={index}>{line}</li>)}</ul></div>}
+                  {(item.analysis.assumptions?.length ?? 0) > 0 && <div><h4>Предположения модели</h4><ul className="risks">{item.analysis.assumptions?.map((line, index) => <li key={index}>{line}</li>)}</ul></div>}
                   {(item.analysis.questions_to_seller?.length ?? 0) > 0 && <div><h4>Спросить у продавца</h4><ul>{item.analysis.questions_to_seller?.map((line, index) => <li key={index}>{line}</li>)}</ul></div>}
                 </>}
               </section>
