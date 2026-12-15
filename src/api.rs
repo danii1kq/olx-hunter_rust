@@ -662,14 +662,7 @@ async fn load_request_config(state: &AppState, owner: Option<i64>) -> Result<Con
                 return Err(ApiError::bad_request("Сначала завершите настройку"));
             };
             let mut config = Config::from_profile_json(&profile).map_err(ApiError::bad_request)?;
-            if state
-                .telegram
-                .as_ref()
-                .is_some_and(|settings| settings.is_unlimited(user_id))
-            {
-                config.ai.max_per_run = 0;
-                config.ai.max_per_day = 0;
-            }
+            crate::telegram::apply_server_model_limits(Some(user_id), &mut config);
             Ok(config)
         }
         None => Config::load(&state.config_path).map_err(ApiError::bad_request),
@@ -787,10 +780,12 @@ async fn bootstrap(
                     let parsed = serde_json::from_str::<Value>(&profile)
                         .ok()
                         .and_then(|value| serde_json::from_value::<Config>(value).ok());
-                    let value = parsed
-                        .as_ref()
-                        .and_then(|config| serde_json::to_value(config).ok());
-                    (value, done && parsed.is_some())
+                    let has_config = parsed.is_some();
+                    let value = parsed.and_then(|mut config| {
+                        crate::telegram::apply_server_model_limits(Some(user_id), &mut config);
+                        serde_json::to_value(config).ok()
+                    });
+                    (value, done && has_config)
                 }
                 None => (None, false),
             }
@@ -838,6 +833,7 @@ async fn update_settings(
                 "Требуется авторизация Telegram",
             ));
         };
+        crate::telegram::apply_server_model_limits(Some(user_id), &mut config);
         let profile = config.to_profile_json();
         service::prepare_database(state.db_path.clone(), false)
             .await

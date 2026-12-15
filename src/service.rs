@@ -1261,16 +1261,13 @@ pub async fn resume_analysis(
         let run = storage::find_run(connection, run_id)?
             .ok_or_else(|| ServiceError::Message("Запуск не найден".into()))?;
         let mut config = Config::from_profile_json(&run.profile).map_err(ServiceError::Message)?;
-        // Runs started before unlimited was granted still carry the old
-        // budgets and a daily-limit retry timestamp in their stored
-        // profile. Unlimited owners bypass both, like on a fresh scan.
+        // Runs started before unlimited was granted (or before server-side
+        // limits) still carry old budgets in their stored profile; apply
+        // the current server-managed limits, keeping unlimited exemptions.
+        crate::telegram::apply_server_model_limits(run.owner_user_id, &mut config);
         let unlimited = run
             .owner_user_id
             .is_some_and(|user_id| crate::telegram::env_unlimited_ids().contains(&user_id));
-        if unlimited {
-            config.ai.max_per_run = 0;
-            config.ai.max_per_day = 0;
-        }
         if !unlimited
             && let Some(retry_at) = &run.analysis_retry_at
             && let Ok(retry_at) = DateTime::parse_from_rfc3339(retry_at)

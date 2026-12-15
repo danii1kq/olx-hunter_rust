@@ -56,6 +56,32 @@ pub fn server_model_limits() -> (u32, u32) {
     )
 }
 
+/// Enforces server-managed model limits for a Telegram workspace owner.
+/// `UNLIMITED_TELEGRAM_IDS` users get `0/0`; everyone else is capped to
+/// the server limits (a `0` = unlimited value in a saved profile is
+/// treated as exceeding the limit, not as a bypass). Local runs (no
+/// owner) keep whatever their config file says.
+pub fn apply_server_model_limits(owner_user_id: Option<i64>, config: &mut crate::config::Config) {
+    let Some(user_id) = owner_user_id else {
+        return;
+    };
+    if env_unlimited_ids().contains(&user_id) {
+        config.ai.max_per_run = 0;
+        config.ai.max_per_day = 0;
+        return;
+    }
+    let (max_run, max_day) = server_model_limits();
+    let cap = |value: u32, limit: u32| {
+        if value == 0 || value > limit {
+            limit
+        } else {
+            value
+        }
+    };
+    config.ai.max_per_run = cap(config.ai.max_per_run, max_run);
+    config.ai.max_per_day = cap(config.ai.max_per_day, max_day);
+}
+
 /// Parses a comma-separated Telegram ID list from an environment variable.
 fn parse_telegram_ids(value: Option<String>) -> Vec<i64> {
     value
