@@ -608,13 +608,14 @@ async fn telegram_webhook(
     let Some(settings) = state.telegram.clone() else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "Telegram не настроен"));
     };
-    if let Some(update_id) = update.get("update_id").and_then(Value::as_i64) {
-        let fresh = service::db_call(&state.db_path, move |connection| {
-            Ok(storage::remember_update(connection, update_id)?)
+    let update_id = update.get("update_id").and_then(Value::as_i64);
+    if let Some(update_id) = update_id {
+        let seen = service::db_call(&state.db_path, move |connection| {
+            Ok(storage::telegram_update_seen(connection, update_id)?)
         })
         .await
         .map_err(ApiError::from)?;
-        if !fresh {
+        if seen {
             return Ok(Json(json!({"ok": true, "duplicate": true})));
         }
     }
@@ -624,6 +625,17 @@ async fn telegram_webhook(
             StatusCode::INTERNAL_SERVER_ERROR,
             "webhook error",
         ));
+    }
+    // Acknowledge only after successful processing: if handling failed,
+    // Telegram retries and the update is not lost as a duplicate.
+    if let Some(update_id) = update_id
+        && let Err(error) = service::db_call(&state.db_path, move |connection| {
+            storage::remember_update(connection, update_id)?;
+            Ok(())
+        })
+        .await
+    {
+        eprintln!("Не удалось сохранить update_id: {error}");
     }
     Ok(Json(json!({"ok": true})))
 }
@@ -1370,7 +1382,7 @@ async fn listings(
     };
     let rows = service::db_call(&state.db_path, move |connection| {
         let mut rows = storage::listing_rows(connection, &request)?;
-        storage::enrich_listing_rows(connection, &mut rows)?;
+        storage::enrich_listing_rows(connection, &mut rows, owner)?;
         Ok(rows)
     })
     .await?;
@@ -1388,7 +1400,7 @@ async fn listing_prices(
             return Ok(None);
         }
         Ok(Some(storage::listing_price_history(
-            connection, listing_id,
+            connection, listing_id, owner,
         )?))
     })
     .await?

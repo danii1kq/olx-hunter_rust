@@ -404,9 +404,17 @@ pub async fn deliver_outbox(db_path: &Path, run_id_filter: Option<i64>) -> Resul
                 };
                 let Some(mut item) = storage::notify_item(connection, row.run_id, row.listing_id)?
                 else {
-                    storage::block_outbox_row(connection, row.id, "Объявление не найдено")?;
+                    storage::block_outbox_row(
+                        connection,
+                        row.id,
+                        "Объявление удалено или больше не в подборке",
+                    )?;
                     continue;
                 };
+                if item.analysis_key != row.analysis_key {
+                    storage::block_outbox_row(connection, row.id, "Версия объявления устарела")?;
+                    continue;
+                }
                 let config = run_configs
                     .entry(row.run_id)
                     .or_insert_with(|| {

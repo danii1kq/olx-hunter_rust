@@ -690,17 +690,23 @@ pub struct PricePoint {
     pub included: bool,
 }
 
-/// Price and version history of one listing, oldest first.
+/// Price and version history of one listing, oldest first. Telegram
+/// callers pass the owner so shared listing ids never leak another
+/// user's observation dates, prices and reasons.
 pub fn listing_price_history(
     connection: &Connection,
     listing_id: i64,
+    owner: Option<i64>,
 ) -> StorageResult<Vec<PricePoint>> {
     let mut statement = connection.prepare(
-        "SELECT recorded_at, price_kzt, reason, included
-         FROM listing_history WHERE listing_id=? ORDER BY id",
+        "SELECT h.recorded_at, h.price_kzt, h.reason, h.included
+         FROM listing_history h
+         JOIN runs r ON r.id=h.run_id
+         WHERE h.listing_id=? AND (? IS NULL OR r.owner_user_id=?)
+         ORDER BY h.id",
     )?;
     let points = statement
-        .query_map([listing_id], |row| {
+        .query_map(params![listing_id, owner, owner], |row| {
             Ok(PricePoint {
                 recorded_at: row.get(0)?,
                 price_kzt: row.get(1)?,
@@ -1527,7 +1533,12 @@ fn listing_row_from(row: &Row<'_>) -> rusqlite::Result<ListingRow> {
 }
 
 /// Adds market comparison, price-drop and freshness badges to a feed page.
-pub fn enrich_listing_rows(connection: &Connection, rows: &mut [ListingRow]) -> StorageResult<()> {
+/// `owner` scopes price history to the caller's own runs.
+pub fn enrich_listing_rows(
+    connection: &Connection,
+    rows: &mut [ListingRow],
+    owner: Option<i64>,
+) -> StorageResult<()> {
     if rows.is_empty() {
         return Ok(());
     }
@@ -1569,16 +1580,24 @@ pub fn enrich_listing_rows(connection: &Connection, rows: &mut [ListingRow]) -> 
             row.market = index.stats_for(&config.city, &config.query, &title, &attributes, &url);
         }
         let listing_id = row.id;
-        let previous_price: Option<Option<i64>> = connection
-            .query_row(
-                "SELECT price_kzt FROM listing_history
-                 WHERE listing_id=? AND id < (SELECT max(id) FROM listing_history WHERE listing_id=?)
-                 ORDER BY id DESC LIMIT 1",
-                params![listing_id, listing_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let (Some(Some(previous)), Some(current)) = (previous_price, price)
+        let prices: Vec<i64> = {
+            let mut statement = connection.prepare(
+                "SELECT h.price_kzt FROM listing_history h
+                 JOIN runs r ON r.id=h.run_id
+                 WHERE h.listing_id=? AND h.price_kzt IS NOT NULL
+                   AND (? IS NULL OR r.owner_user_id=?)
+                 ORDER BY h.id DESC LIMIT 2",
+            )?;
+            statement
+                .query_map(params![listing_id, owner, owner], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let previous = match (prices.first().copied(), prices.get(1).copied(), price) {
+            (Some(latest), Some(previous), Some(current)) if latest == current => Some(previous),
+            (Some(latest), _, Some(current)) if latest != current => Some(latest),
+            _ => None,
+        };
+        if let (Some(previous), Some(current)) = (previous, price)
             && previous > current
             && previous > 0
         {
@@ -1721,10 +1740,19 @@ fn notify_item_from_parts(
         previous_price_kzt: None,
         analysis_key: hex::encode(Sha256::digest(
             format!(
-                "{}|{}",
+                "{}|{}|{}|{}",
                 snapshot
                     .get("url")
                     .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                snapshot
+                    .get("content_hash")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                snapshot
+                    .get("price_kzt")
+                    .and_then(Value::as_i64)
+                    .map(|price| price.to_string())
                     .unwrap_or_default(),
                 result
             )
@@ -1773,7 +1801,7 @@ pub fn notify_item(
     let row = connection
         .query_row(
             "SELECT snapshot, result FROM run_items
-             WHERE run_id=? AND listing_id=? AND result IS NOT NULL",
+             WHERE run_id=? AND listing_id=? AND result IS NOT NULL AND included=1",
             params![run_id, listing_id],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
@@ -2209,6 +2237,18 @@ pub fn remember_query_id(
         params![query_id, user_id, timestamp()],
     )?;
     Ok(changed > 0)
+}
+
+/// True when this Telegram update id was already processed successfully.
+pub fn telegram_update_seen(connection: &Connection, update_id: i64) -> StorageResult<bool> {
+    Ok(connection
+        .query_row(
+            "SELECT 1 FROM telegram_updates WHERE update_id=?",
+            [update_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
 }
 
 /// Records a Telegram update id; returns false for duplicates.
@@ -2954,7 +2994,7 @@ mod tests {
             false,
         )
         .unwrap();
-        let points = listing_price_history(&connection, listing_id).unwrap();
+        let points = listing_price_history(&connection, listing_id, None).unwrap();
         assert_eq!(points.len(), 2);
         assert_eq!(points[0].price_kzt, Some(180_000));
         assert_eq!(points[1].price_kzt, Some(158_000));
@@ -2963,8 +3003,139 @@ mod tests {
         assert!(!snapshot_matches_listing(&changed_snapshot, &item));
         // Result sync writes into the latest version row.
         sync_history_result(&connection, run_id, listing_id, Some("{}"), true).unwrap();
-        let points = listing_price_history(&connection, listing_id).unwrap();
+        let points = listing_price_history(&connection, listing_id, None).unwrap();
         assert!(points.last().unwrap().included);
+    }
+
+    #[test]
+    fn price_history_never_mixes_owners() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let mut connection = connect(&path).unwrap();
+        let config =
+            Config::from_toml("query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 500000\n")
+                .unwrap();
+        let run_a = start_run(&mut connection, &config, Some(10)).unwrap();
+        let run_b = start_run(&mut connection, &config, Some(20)).unwrap();
+        let mut item = listing(1);
+        item.price_kzt = Some(100_000);
+        save_item(&mut connection, run_a, &item, None, None, None, false)
+            .unwrap()
+            .unwrap();
+        let listing_id = existing_run_item(&connection, run_a, &item)
+            .unwrap()
+            .unwrap()
+            .0;
+        item.price_kzt = Some(95_000);
+        item.description = "Другая версия".into();
+        replace_run_item_listing(
+            &mut connection,
+            run_a,
+            listing_id,
+            &item,
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        item.price_kzt = Some(200_000);
+        item.description = "Чужой снимок".into();
+        save_item(&mut connection, run_b, &item, None, None, None, false).unwrap();
+
+        let own = listing_price_history(&connection, listing_id, Some(10)).unwrap();
+        assert_eq!(own.len(), 2);
+        assert_eq!(own[0].price_kzt, Some(100_000));
+        assert_eq!(own[1].price_kzt, Some(95_000));
+        let foreign = listing_price_history(&connection, listing_id, Some(20)).unwrap();
+        assert_eq!(foreign.len(), 1);
+        assert_eq!(foreign[0].price_kzt, Some(200_000));
+        assert!(listing_visible_to(&connection, listing_id, Some(10)).unwrap());
+        assert!(!listing_visible_to(&connection, listing_id, Some(99)).unwrap());
+    }
+
+    #[test]
+    fn notification_key_tracks_price_version_and_inclusion() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let mut connection = connect(&path).unwrap();
+        let config =
+            Config::from_toml("query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 500000\n")
+                .unwrap();
+        let run_id = start_run(&mut connection, &config, None).unwrap();
+        let mut item = listing(5);
+        item.price_kzt = Some(100_000);
+        let result =
+            serde_json::json!({"score": 8, "summary": "ok", "pros": [], "risks": [], "verdict": "inspect"})
+                .to_string();
+        save_item(
+            &mut connection,
+            run_id,
+            &item,
+            None,
+            None,
+            Some(&result),
+            true,
+        )
+        .unwrap();
+        let listing_id = existing_run_item(&connection, run_id, &item)
+            .unwrap()
+            .unwrap()
+            .0;
+        let first = notify_item(&connection, run_id, listing_id)
+            .unwrap()
+            .unwrap();
+        // Same result JSON but a lower price is a new notification version.
+        item.price_kzt = Some(95_000);
+        replace_run_item_listing(
+            &mut connection,
+            run_id,
+            listing_id,
+            &item,
+            None,
+            Some(&result),
+            None,
+            true,
+        )
+        .unwrap();
+        let second = notify_item(&connection, run_id, listing_id)
+            .unwrap()
+            .unwrap();
+        assert_ne!(first.analysis_key, second.analysis_key);
+        // Items that leave the shortlist are no longer deliverable.
+        item.price_kzt = Some(90_000);
+        replace_run_item_listing(
+            &mut connection,
+            run_id,
+            listing_id,
+            &item,
+            None,
+            Some(&result),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(
+            notify_item(&connection, run_id, listing_id)
+                .unwrap()
+                .is_none()
+        );
+        // Re-enqueuing the old version does not recreate a stale delivery.
+        enqueue_outbox(
+            &connection,
+            7,
+            &first.analysis_key,
+            run_id,
+            listing_id,
+            Some(100_000),
+        )
+        .unwrap();
+        assert_eq!(
+            outbox_status(&connection, 7, &first.analysis_key)
+                .unwrap()
+                .as_deref(),
+            Some("pending")
+        );
     }
 
     #[test]

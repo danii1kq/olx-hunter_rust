@@ -1076,10 +1076,10 @@ async fn process_one(
                     let fallback_allowed = crate::analysis::fallback_eligible(&error);
                     last_error = Some(error);
                     if retry_text_only {
+                        // The text-only retry is a fresh billable HTTP
+                        // request: reserve a new budget slot and attempt row.
                         with_images = false;
-                        if is_fallback {
-                            attempt_id = None;
-                        }
+                        attempt_id = None;
                         continue;
                     }
                     if is_fallback || !fallback_allowed {
@@ -2143,7 +2143,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            storage::listing_price_history(&connection, listing_id)
+            storage::listing_price_history(&connection, listing_id, None)
                 .unwrap()
                 .len(),
             1
@@ -2160,7 +2160,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mock.calls.load(Ordering::SeqCst), 2);
-        let history = storage::listing_price_history(&connection, listing_id).unwrap();
+        let history = storage::listing_price_history(&connection, listing_id, None).unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].price_kzt, Some(170_000));
         assert_eq!(history[1].price_kzt, Some(150_000));
@@ -2172,5 +2172,107 @@ mod tests {
             )
             .unwrap();
         assert_eq!(notified, 0, "re-evaluated card should be deliverable");
+    }
+
+    struct PhotoCollector;
+
+    impl Collector for PhotoCollector {
+        fn collect(
+            &self,
+            _config: Config,
+            _options: CollectOptions,
+            sink: mpsc::UnboundedSender<Collected>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SearchResult> + Send>> {
+            let photo =
+                "https://frankfurt.apollo.olxcdn.com/v1/files/a/image;s=1000x750".to_string();
+            let _ = sink.send(Collected {
+                listing: Listing {
+                    url: "https://www.olx.kz/d/obyavlenie/photo-ID9.html".into(),
+                    title: "ThinkPad X1".into(),
+                    price_kzt: Some(150_000),
+                    city: Some("Алматы".into()),
+                    published_at: Some(Utc::now()),
+                    description: "Рабочий ноутбук".into(),
+                    image_url: Some(photo.clone()),
+                    photos: vec![photo],
+                    ..Default::default()
+                },
+                reason: None,
+            });
+            Box::pin(async { SearchResult::default() })
+        }
+    }
+
+    struct ImageRetryAnalyser {
+        calls: AtomicUsize,
+    }
+
+    impl Analyser for ImageRetryAnalyser {
+        fn analyse(&self, _payload: Value, _model: String, with_images: bool) -> AnalyseFuture {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if with_images {
+                    Err(AnalysisError::Provider { status: 400 })
+                } else {
+                    Ok(Analysis {
+                        score: 8,
+                        confidence: Some(8),
+                        summary: "ok".into(),
+                        pros: vec![],
+                        risks: vec![],
+                        verdict: Verdict::Inspect,
+                        matched_requirements: vec![],
+                        missing_information: vec![],
+                        questions_to_seller: vec![],
+                        photo_findings: vec![],
+                    })
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn text_only_retry_reserves_its_own_budget() {
+        for (max_per_run, expected_calls, expected_rows, expected_partial) in
+            [(1u32, 1usize, 1i64, true), (2, 2, 2, false)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("data/hunter.sqlite3");
+            prepare_database(db_path.clone(), false).await.unwrap();
+            let mut config = Config::from_toml(&format!(
+                "query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 500000\n[ai]\nworkers = 1\nmax_per_run = {max_per_run}\nmax_per_day = 50\n"
+            ))
+            .unwrap();
+            config.ai.fallback_model = None;
+            let mock = Arc::new(ImageRetryAnalyser {
+                calls: AtomicUsize::new(0),
+            });
+            let mut request = ScanRequest::new(config, db_path.clone());
+            request.use_ai = true;
+            request.limit = Some(1);
+            let outcome = run_scan(request, Arc::new(PhotoCollector), mock.clone(), None)
+                .await
+                .unwrap();
+            assert_eq!(
+                mock.calls.load(Ordering::SeqCst),
+                expected_calls,
+                "max_per_run={max_per_run}"
+            );
+            assert_eq!(outcome.partial, expected_partial);
+            let rows: i64 = db_call(&db_path, |connection| {
+                let count: i64 = connection.query_row(
+                    "SELECT count(*) FROM attempts WHERE outcome != 'reserved'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok(count)
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                rows, expected_rows,
+                "attempt rows for max_per_run={max_per_run}"
+            );
+        }
     }
 }
