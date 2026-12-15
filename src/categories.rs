@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
-use crate::listing::{query_tokens, tokens_match};
+use crate::listing::{query_tokens, tokens_match, tokens_match_name};
 
 /// One category node. `path` is the full slug path (e.g.
 /// `elektronika/telefony-i-aksesuary/mobilnye-telefony-smartfony`).
@@ -172,9 +172,14 @@ pub fn is_generic_query(query: &str, category_id: i64) -> bool {
     for name in path_names(category_id) {
         name_tokens.extend(query_tokens(&name));
     }
-    tokens
-        .iter()
-        .all(|token| name_tokens.iter().any(|name| tokens_match(token, name)))
+    // Literal name/stem matches only: brand words like "iphone"/"айфон"
+    // or "samsung" are text searches inside the category, not requests to
+    // browse the whole category feed.
+    tokens.iter().all(|token| {
+        name_tokens
+            .iter()
+            .any(|name| tokens_match_name(token, name))
+    })
 }
 
 #[cfg(test)]
@@ -221,7 +226,10 @@ mod tests {
     fn generic_queries_are_category_names_only() {
         assert!(is_generic_query("телефон", 85));
         assert!(is_generic_query("смартфоны", 85));
-        assert!(is_generic_query("айфон", 85));
+        // Brands and models are text searches inside the category, not the
+        // whole category feed.
+        assert!(!is_generic_query("айфон", 85));
+        assert!(!is_generic_query("iphone", 85));
         assert!(is_generic_query("ноутбук", 80));
         assert!(!is_generic_query("iphone 13", 85));
         assert!(!is_generic_query("thinkpad", 80));

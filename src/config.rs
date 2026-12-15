@@ -96,6 +96,15 @@ pub struct Config {
     pub desired: Vec<String>,
     #[serde(default)]
     pub red_flags: Vec<String>,
+    /// Keywords that must appear in the title or description.
+    #[serde(default)]
+    pub required_keywords: Vec<String>,
+    /// Keywords that exclude a listing before any model call.
+    #[serde(default)]
+    pub excluded_keywords: Vec<String>,
+    /// Condition filter: `new`, `used` or `None` for any.
+    #[serde(default)]
+    pub condition: Option<String>,
     #[serde(default)]
     pub reference_price_kzt: Option<i64>,
     /// OLX category id to search in (see the category picker); `None`
@@ -170,6 +179,19 @@ impl Config {
         }
         if self.red_flags.len() > 20 {
             return Err("red_flags: не более 20 пунктов".into());
+        }
+        if self.required_keywords.len() > 20 || self.excluded_keywords.len() > 20 {
+            return Err("required_keywords/excluded_keywords: не более 20 пунктов".into());
+        }
+        if let Some(condition) = &self.condition
+            && !matches!(condition.trim(), "new" | "used" | "")
+        {
+            return Err("condition должен быть new, used или пустым".into());
+        }
+        if let Some(condition) = &self.condition
+            && condition.trim().is_empty()
+        {
+            self.condition = None;
         }
         if let Some(reference) = self.reference_price_kzt
             && reference <= 0

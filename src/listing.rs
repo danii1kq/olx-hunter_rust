@@ -257,6 +257,97 @@ pub fn read_listings(path: &Path) -> Result<(Vec<Listing>, usize), String> {
     Ok((result, errors))
 }
 
+/// Titles that describe accessories, spare parts or repair services rather
+/// than the item itself. Filtered before any model call unless the query
+/// itself mentions the same thing ("чехол", "экран", "ремонт").
+const ACCESSORY_MARKERS: &[&str] = &[
+    "аксессуар",
+    "запчаст",
+    "чехол",
+    "защитное стекло",
+    "стекло защит",
+    "плёнка",
+    "пленка",
+    "зарядное устройство",
+    "кабель",
+    "переходник",
+    "аккумулятор для",
+    "батарея для",
+    "дисплей на ",
+    "экран на ",
+    "дисплей для ",
+    "экран для ",
+    "корпус для",
+    "крышка для",
+    "модуль камеры",
+    "ремонт",
+    "разборка",
+];
+
+/// True when the user's query explicitly asks for the same kind of thing
+/// as the marker ("чехол", "аккумулятор", "не работает"), so the filter
+/// must not hide it.
+fn query_mentions(query_lower: &str, marker: &str) -> bool {
+    if query_lower.contains(marker) {
+        return true;
+    }
+    let root = |word: &str| -> Option<String> {
+        let chars: Vec<char> = word.chars().collect();
+        if chars.len() < 4 {
+            return None;
+        }
+        let root_len = chars.len().saturating_sub(2).max(3).min(chars.len());
+        Some(chars.into_iter().take(root_len).collect())
+    };
+    if marker
+        .split_whitespace()
+        .filter_map(root)
+        .any(|part| query_lower.contains(&part))
+    {
+        return true;
+    }
+    // Common synonym pairs so "экран" lets through "дисплей на ..." titles.
+    let synonyms: &[&str] = if marker.contains("экран") || marker.contains("дисплей") {
+        &["экран", "дисплей", "монитор"]
+    } else if marker.contains("стекл")
+        || marker.contains("защит")
+        || marker.contains("лёнк")
+        || marker.contains("ленк")
+    {
+        &["стекло", "защит", "плёнка", "пленка"]
+    } else if marker.contains("заряд") || marker.contains("кабел") {
+        &["заряд", "кабель", "адаптер", "провод"]
+    } else {
+        &[]
+    };
+    synonyms
+        .iter()
+        .filter_map(|word| root(word))
+        .any(|part| query_lower.contains(&part))
+}
+
+fn condition_matches(listing: &Listing, wanted: &str) -> bool {
+    let Some(state) = listing
+        .attributes
+        .get("state")
+        .and_then(Value::as_str)
+        .map(str::to_lowercase)
+    else {
+        return false;
+    };
+    match wanted {
+        "new" => state.contains("нов") || state.contains("new"),
+        "used" => {
+            state.contains("б/у")
+                || state.contains("бу")
+                || state.contains("б у")
+                || state.contains("used")
+                || state.contains("подерж")
+        }
+        _ => false,
+    }
+}
+
 /// Why a listing was skipped, or `None` when it passes every local filter.
 pub fn filter_reason(
     listing: &Listing,
@@ -272,6 +363,38 @@ pub fn filter_reason(
         if config.min_price_kzt.is_some_and(|min| price < min) {
             return Some("price_below_limit");
         }
+    }
+    let haystack = format!("{} {}", listing.title, listing.description).to_lowercase();
+    if config.required_keywords.iter().any(|keyword| {
+        !keyword.trim().is_empty() && !haystack.contains(&keyword.trim().to_lowercase())
+    }) {
+        return Some("missing_required_keyword");
+    }
+    if config.excluded_keywords.iter().any(|keyword| {
+        !keyword.trim().is_empty() && haystack.contains(&keyword.trim().to_lowercase())
+    }) {
+        return Some("excluded_keyword");
+    }
+    if let Some(wanted) = config.condition.as_deref()
+        && !condition_matches(listing, wanted)
+    {
+        return Some("wrong_condition");
+    }
+    let query_lower = config.query.to_lowercase();
+    let title_lower = listing.title.to_lowercase();
+    if let Some(marker) = ACCESSORY_MARKERS
+        .iter()
+        .find(|marker| title_lower.contains(**marker))
+        && !query_mentions(&query_lower, marker)
+    {
+        return Some("accessory_or_parts");
+    }
+    if let Some(marker) = market_exclusion(&format!(
+        "{title_lower} {}",
+        listing.description.to_lowercase()
+    )) && !query_mentions(&query_lower, marker)
+    {
+        return Some("bait_or_broken");
     }
     if let Some(city) = &listing.city
         && city.to_lowercase() != config.city.to_lowercase()
@@ -440,6 +563,12 @@ fn synonym_group(token: &str) -> Option<usize> {
     })
 }
 
+/// Token match without synonyms (equal or shared stem). Used when checking
+/// whether a query literally names a category.
+pub fn tokens_match_name(left: &str, right: &str) -> bool {
+    left == right || stem_match(left, right)
+}
+
 /// True when two tokens denote the same word for search purposes: equal,
 /// in one synonym group, or sharing a stem of at least four characters
 /// ("телефон" vs "телефоны", "ноутбук" vs "ноутбуки").
@@ -455,14 +584,45 @@ pub fn tokens_match(left: &str, right: &str) -> bool {
     stem_match(left, right)
 }
 
+/// Splits mixed letter/digit tokens so "iphone15" and "iphone 15" compare
+/// equal, while "iphone15" still requires the model number to match.
+fn split_alnum(token: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut current_digit: Option<bool> = None;
+    for character in token.chars() {
+        let is_digit = character.is_ascii_digit();
+        if let Some(previous) = current_digit
+            && previous != is_digit
+        {
+            parts.push(std::mem::take(&mut current));
+        }
+        current_digit = Some(is_digit);
+        current.push(character);
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts
+}
+
+/// Search tokens: lowercase words split at letter/digit boundaries.
+pub fn search_tokens(text: &str) -> Vec<String> {
+    query_tokens(text)
+        .into_iter()
+        .flat_map(|token| split_alnum(&token))
+        .collect()
+}
+
 /// True when every query word matches one of the title words, with stem
-/// and synonym expansion (see [`tokens_match`]).
+/// and synonym expansion (see [`tokens_match`]). Compact spellings such
+/// as "iphone15" and spaced "iphone 15" are equivalent.
 pub fn matches_query(title: &str, query: &str) -> bool {
-    let words = query_tokens(query);
+    let words = search_tokens(query);
     if words.is_empty() {
         return false;
     }
-    let title_words = query_tokens(title);
+    let title_words = search_tokens(title);
     words.iter().all(|word| {
         title_words
             .iter()
@@ -521,6 +681,113 @@ mod tests {
         // Specific tokens still have to match.
         assert!(!matches_query("iPhone 12", "iphone 13"));
         assert!(!matches_query("Смартфон Samsung", "ноутбук"));
+    }
+
+    #[test]
+    fn query_matches_compact_and_spaced_model_variants() {
+        for query in ["iphone 15", "iphone15", "IPhone 15", "айфон 15", "айфон15"] {
+            assert!(
+                matches_query("Apple iPhone 15 Pro 256 ГБ", query),
+                "query {query:?} should match iPhone 15"
+            );
+            assert!(
+                matches_query("Айфон 15 Pro Max", query),
+                "query {query:?} should match Айфон 15"
+            );
+        }
+        // The model number is still required: iphone15 must not match 12.
+        assert!(!matches_query("iPhone 12 128GB", "iphone 15"));
+        assert!(!matches_query("iPhone 12 128GB", "iphone15"));
+        assert!(matches_query("iPhone 12 128GB", "iphone12"));
+    }
+
+    #[test]
+    fn keyword_condition_and_accessory_filters_apply_before_ai() {
+        let mut config =
+            Config::from_toml("query = \"iphone 15\"\ncity = \"Алматы\"\nmax_price_kzt = 500000\n")
+                .unwrap();
+        let listing = |title: &str, description: &str, state: Option<&str>| {
+            let mut attributes = BTreeMap::new();
+            if let Some(state) = state {
+                attributes.insert("state".to_string(), Value::String(state.to_string()));
+            }
+            Listing {
+                url: "https://www.olx.kz/d/obyavlenie/x-ID1.html".into(),
+                title: title.into(),
+                price_kzt: Some(300_000),
+                city: Some("Алматы".into()),
+                published_at: Some(now() - Duration::hours(2)),
+                description: description.into(),
+                attributes,
+                ..Default::default()
+            }
+        };
+        let good = listing("iPhone 15 128GB", "Отличное состояние", Some("Б/у"));
+        assert_eq!(filter_reason(&good, &config, now(), None, false), None);
+        // Accessory titles are dropped, but an intentional accessory query works.
+        let accessory = listing("Экран дисплей на все iphone 15", "", Some("Новый"));
+        assert_eq!(
+            filter_reason(&accessory, &config, now(), None, false),
+            Some("accessory_or_parts")
+        );
+        let mut screen_query = config.clone();
+        screen_query.query = "экран iphone".into();
+        assert_eq!(
+            filter_reason(&accessory, &screen_query, now(), None, false),
+            None
+        );
+        // Broken/bait titles are dropped too unless explicitly searched.
+        let broken = listing("iPhone 15 не работает", "", Some("Б/у"));
+        assert_eq!(
+            filter_reason(&broken, &config, now(), None, false),
+            Some("bait_or_broken")
+        );
+        let mut broken_query = config.clone();
+        broken_query.query = "iphone не работает".into();
+        assert_eq!(
+            filter_reason(&broken, &broken_query, now(), None, false),
+            None
+        );
+        // Required / excluded keywords and condition filter.
+        config.required_keywords = vec!["128".into()];
+        assert_eq!(
+            filter_reason(
+                &listing("iPhone 15 256GB", "", Some("Б/у")),
+                &config,
+                now(),
+                None,
+                false
+            ),
+            Some("missing_required_keyword")
+        );
+        config.required_keywords.clear();
+        config.excluded_keywords = vec!["256".into()];
+        assert_eq!(
+            filter_reason(
+                &listing("iPhone 15 256GB", "", Some("Б/у")),
+                &config,
+                now(),
+                None,
+                false
+            ),
+            Some("excluded_keyword")
+        );
+        config.excluded_keywords.clear();
+        config.condition = Some("new".into());
+        assert_eq!(
+            filter_reason(&good, &config, now(), None, false),
+            Some("wrong_condition")
+        );
+        assert_eq!(
+            filter_reason(
+                &listing("iPhone 15 128GB", "", Some("Новый")),
+                &config,
+                now(),
+                None,
+                false
+            ),
+            None
+        );
     }
 
     #[test]

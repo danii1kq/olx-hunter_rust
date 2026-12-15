@@ -33,6 +33,10 @@ pub struct SearchResult {
     pub errors: usize,
     pub error: Option<String>,
     pub limited: bool,
+    /// Pages actually requested from the feed.
+    pub pages: usize,
+    /// Offers inspected across those pages.
+    pub offers: usize,
 }
 
 /// A candidate emitted by a collector.
@@ -340,6 +344,7 @@ async fn collect_with(
     let mut navigations = 0usize;
     let mut selected = 0usize;
     let mut fresh_selected = 0usize;
+    let mut offers_scanned = 0usize;
     let mut empty_batches = 0usize;
     let max_pages = config.max_pages as usize;
     let max_navigations = config.max_navigations as usize;
@@ -358,13 +363,17 @@ async fn collect_with(
             result.limited = true;
             break;
         }
-        let requested: Vec<usize> = (0..PREFETCH)
+        // Never ask for more pages than the remaining navigation budget:
+        // a small max_navigations must limit the batch, not abort the walk.
+        let batch_slots = PREFETCH
+            .min(max_navigations.saturating_sub(navigations))
+            .min(max_pages.saturating_sub(pages));
+        let requested: Vec<usize> = (0..batch_slots)
             .map(|index| offset + index * PAGE_SIZE)
             .filter(|request_offset| *request_offset <= MAX_OFFSET)
-            .take(max_pages - pages)
             .collect();
         let count = requested.len();
-        if count == 0 || navigations + count > max_navigations {
+        if count == 0 {
             result.limited = true;
             break;
         }
@@ -392,6 +401,7 @@ async fn collect_with(
             }
             batch_has_offers = true;
             let full_page = response.offers.len() >= PAGE_SIZE;
+            offers_scanned += response.offers.len();
             for offer in response.offers {
                 if options.stop.is_cancelled() {
                     break 'outer;
@@ -464,6 +474,8 @@ async fn collect_with(
             break;
         }
     }
+    result.pages = pages;
+    result.offers = offers_scanned;
     result
 }
 
@@ -504,8 +516,7 @@ fn offer_to_listing(
         .and_then(Value::as_str)
         .or_else(|| object.get("last_refresh_time").and_then(Value::as_str))
         .or_else(|| object.get("created_time").and_then(Value::as_str))
-        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
-        .map(|date| date.with_timezone(&chrono::Utc));
+        .and_then(sane_offer_date);
     let description = object
         .get("description")
         .and_then(Value::as_str)
@@ -548,6 +559,19 @@ fn offer_to_listing(
     Listing::from_value(&raw).map(Some)
 }
 
+/// Parses an OLX timestamp and rejects implausible dates (far future or
+/// older than ten years) instead of poisoning freshness filters.
+fn sane_offer_date(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let date = chrono::DateTime::parse_from_rfc3339(text)
+        .ok()?
+        .with_timezone(&chrono::Utc);
+    let now = chrono::Utc::now();
+    if date < now - chrono::Duration::days(3650) || date > now + chrono::Duration::days(1) {
+        return None;
+    }
+    Some(date)
+}
+
 fn offer_price(params: Option<&Value>) -> Option<i64> {
     let params = params?.as_array()?;
     for param in params {
@@ -555,6 +579,15 @@ fn offer_price(params: Option<&Value>) -> Option<i64> {
             continue;
         }
         let value = param.get("value")?;
+        let currency = value
+            .get("currency")
+            .and_then(Value::as_str)
+            .map(|code| code.trim().to_ascii_uppercase());
+        // A structured price in another currency is not a tenge amount;
+        // do not silently treat it as KZT. Missing currency is legacy KZT.
+        if currency.as_deref().is_some_and(|code| code != "KZT") {
+            return None;
+        }
         if let Some(price) = value.get("value").and_then(Value::as_i64)
             && price > 0
         {
@@ -774,6 +807,64 @@ mod tests {
         let known = HashSet::from(["1".to_string()]);
         let (count, _) = run_canned(vec![page(0..50)], 10, known).await;
         assert_eq!(count, 49);
+    }
+
+    #[test]
+    fn rejects_foreign_currency_and_implausible_dates() {
+        let mut usd = offer();
+        usd["params"][0] = serde_json::json!({
+            "key": "price",
+            "value": {"value": 1000, "currency": "USD", "label": "1000 $"}
+        });
+        let listing = offer_to_listing(&usd, "thinkpad x1", false, chrono::Utc::now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(listing.price_kzt, None);
+
+        let mut future = offer();
+        let future_date = (chrono::Utc::now() + chrono::Duration::days(30)).to_rfc3339();
+        future["pushup_time"] = Value::String(future_date.clone());
+        future["last_refresh_time"] = Value::String(future_date);
+        let listing = offer_to_listing(&future, "thinkpad x1", false, chrono::Utc::now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(listing.published_at, None);
+        assert!(sane_offer_date("not a date").is_none());
+        assert!(sane_offer_date("1990-01-01T00:00:00+00:00").is_none());
+    }
+
+    #[tokio::test]
+    async fn small_navigation_budget_limits_the_batch_instead_of_aborting() {
+        let fetcher = CannedFetcher {
+            pages: std::sync::Mutex::new(vec![page(0..50), page(50..100), page(100..150)]),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let mut config = Config::from_toml(
+            "query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\nmax_age_hours = 168\nrequest_delay_seconds = 0\n",
+        )
+        .unwrap();
+        config.max_navigations = 2;
+        let result = collect_with(
+            &fetcher,
+            config,
+            CollectOptions {
+                limit: None,
+                known: HashSet::new(),
+                check_known: false,
+                stop: CancellationToken::new(),
+            },
+            sender,
+        )
+        .await;
+        let mut emitted = 0;
+        while receiver.try_recv().is_ok() {
+            emitted += 1;
+        }
+        assert_eq!(emitted, 100);
+        assert_eq!(result.pages, 2);
+        assert_eq!(result.offers, 100);
+        assert!(result.limited);
     }
 
     #[test]

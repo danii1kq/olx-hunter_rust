@@ -356,6 +356,8 @@ pub async fn run_scan(
         "collection_seconds".into(),
         Value::from((started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0),
     );
+    metrics.insert("collection_pages".into(), Value::from(source.pages as u64));
+    metrics.insert("offers_scanned".into(), Value::from(source.offers as u64));
     let mut source_error = source.error;
     if source.errors > 0 && source_error.is_none() {
         source_error = Some(format!(
@@ -438,6 +440,17 @@ pub async fn run_scan(
     })
 }
 
+/// Records how many cards each local filter rejected, for the history UI.
+fn count_skipped(metrics: &mut serde_json::Map<String, Value>, reason: &str) {
+    let map = metrics
+        .entry("skipped_reasons")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if let Some(object) = map.as_object_mut() {
+        let count = object.get(reason).and_then(Value::as_u64).unwrap_or(0) + 1;
+        object.insert(reason.to_string(), Value::from(count));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn store_listing(
     db_path: &Path,
@@ -453,7 +466,10 @@ async fn store_listing(
     started: &Instant,
 ) -> Result<Option<i64>, ServiceError> {
     let reason = filter_reason(listing, config, Utc::now(), Some(started_at), false);
-    if reason.is_some() && !keep_filtered {
+    if let Some(reason) = reason
+        && !keep_filtered
+    {
+        count_skipped(metrics, reason);
         return Ok(None);
     }
     // Watch cycles revisit known cards: unchanged versions skip storage
