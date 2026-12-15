@@ -72,6 +72,10 @@ export function Settings({ open, required, config, hasKey, telegram, returnFocus
   const [fallbackModel, setFallbackModel] = useState(initial.ai.fallback_model ?? "")
   const [desired, setDesired] = useState((config?.desired ?? []).join("\n"))
   const [flags, setFlags] = useState((config?.red_flags ?? []).join("\n"))
+  const [requiredKeywords, setRequiredKeywords] = useState((initial.required_keywords ?? []).join("\n"))
+  const [excludedKeywords, setExcludedKeywords] = useState((initial.excluded_keywords ?? []).join("\n"))
+  const [condition, setCondition] = useState<"" | "new" | "used">(initial.condition ?? "")
+  const [watchInterval, setWatchInterval] = useState(String(initial.watch_interval_seconds ?? 120))
   const [categoryId, setCategoryId] = useState<number | null>(initial.category_id ?? null)
   const [pickerOpen, setPickerOpen] = useState(false)
   const [pickerParent, setPickerParent] = useState(0)
@@ -120,8 +124,8 @@ export function Settings({ open, required, config, hasKey, telegram, returnFocus
   const [key, setKey] = useState("")
   const [error, setError] = useState("")
   const [saving, setSaving] = useState(false)
-  const [initialSnapshot] = useState(() => JSON.stringify({ query: initial.query, city: initial.city, maxPrice: initial.max_price_kzt ? String(initial.max_price_kzt) : "", minPrice: initial.min_price_kzt ? String(initial.min_price_kzt) : "", maxAge: String(initial.max_age_hours), minScore: String(initial.min_score), reference: initial.reference_price_kzt ? String(initial.reference_price_kzt) : "", delay: String(initial.request_delay_seconds), maxPages: String(initial.max_pages), maxNav: String(initial.max_navigations), workers: String(initial.ai.workers), model: initial.ai.model, fallbackModel: initial.ai.fallback_model ?? "", desired: (config?.desired ?? []).join("\n"), flags: (config?.red_flags ?? []).join("\n"), categoryId: initial.category_id ?? null }))
-  const dirty = !!key || JSON.stringify({ query, city, maxPrice, minPrice, maxAge, minScore, reference, delay, maxPages, maxNav, workers, model, fallbackModel, desired, flags, categoryId }) !== initialSnapshot
+  const [initialSnapshot] = useState(() => JSON.stringify({ query: initial.query, city: initial.city, maxPrice: initial.max_price_kzt ? String(initial.max_price_kzt) : "", minPrice: initial.min_price_kzt ? String(initial.min_price_kzt) : "", maxAge: String(initial.max_age_hours), minScore: String(initial.min_score), reference: initial.reference_price_kzt ? String(initial.reference_price_kzt) : "", delay: String(initial.request_delay_seconds), maxPages: String(initial.max_pages), maxNav: String(initial.max_navigations), workers: String(initial.ai.workers), model: initial.ai.model, fallbackModel: initial.ai.fallback_model ?? "", desired: (config?.desired ?? []).join("\n"), flags: (config?.red_flags ?? []).join("\n"), requiredKeywords: (initial.required_keywords ?? []).join("\n"), excludedKeywords: (initial.excluded_keywords ?? []).join("\n"), condition: initial.condition ?? "", watchInterval: String(initial.watch_interval_seconds ?? 120), categoryId: initial.category_id ?? null }))
+  const dirty = !!key || JSON.stringify({ query, city, maxPrice, minPrice, maxAge, minScore, reference, delay, maxPages, maxNav, workers, model, fallbackModel, desired, flags, requiredKeywords, excludedKeywords, condition, watchInterval, categoryId }) !== initialSnapshot
 
   function handleOpenChange(next: boolean) {
     if (next || saving) return
@@ -143,6 +147,7 @@ export function Settings({ open, required, config, hasKey, telegram, returnFocus
     const parsedPages = Number.parseInt(maxPages, 10)
     const parsedNav = Number.parseInt(maxNav, 10)
     const parsedWorkers = Number.parseInt(workers, 10)
+    const parsedWatchInterval = Number.parseInt(watchInterval, 10)
     if (!query.trim()) return setError("Укажите, что вы ищете.")
     if (!city.trim()) return setError("Укажите город.")
     if (parsedMinPrice !== null && (!Number.isFinite(parsedMinPrice) || parsedMinPrice <= 0)) return setError("Цена «от» должна быть больше нуля или пустой - без нижней границы.")
@@ -155,6 +160,7 @@ export function Settings({ open, required, config, hasKey, telegram, returnFocus
     if (!Number.isFinite(parsedPages) || parsedPages < 1 || parsedPages > 100) return setError("Страниц выдачи должно быть от 1 до 100 (50 карточек на страницу).")
     if (!Number.isFinite(parsedNav) || parsedNav < 1 || parsedNav > 500) return setError("Предел переходов должен быть от 1 до 500.")
     if (!Number.isFinite(parsedWorkers) || parsedWorkers < 1 || parsedWorkers > 16) return setError("Параллельных запросов к модели должно быть от 1 до 16.")
+    if (!Number.isFinite(parsedWatchInterval) || parsedWatchInterval < 15 || parsedWatchInterval > 3600) return setError("Интервал наблюдения должен быть от 15 до 3600 секунд.")
     if (!telegram && !hasKey && !key.trim()) return setError("Укажите ключ модели в разделе «Дополнительно».")
     const next: Config = {
       ...initial,
@@ -169,8 +175,12 @@ export function Settings({ open, required, config, hasKey, telegram, returnFocus
       request_delay_seconds: parsedDelay,
       max_pages: parsedPages,
       max_navigations: parsedNav,
+      watch_interval_seconds: parsedWatchInterval,
       desired: desired.split("\n").map((s) => s.trim()).filter(Boolean),
       red_flags: flags.split("\n").map((s) => s.trim()).filter(Boolean),
+      required_keywords: requiredKeywords.split("\n").map((s) => s.trim()).filter(Boolean),
+      excluded_keywords: excludedKeywords.split("\n").map((s) => s.trim()).filter(Boolean),
+      condition: condition || null,
       ai: {
         ...initial.ai,
         model: model.trim() || initial.ai.model,
@@ -289,10 +299,20 @@ export function Settings({ open, required, config, hasKey, telegram, returnFocus
             <label className="field field-wide"><span>Ориентир цены, ₸ <small>необязательно - средняя цена этой модели</small></span><input className="input" inputMode="numeric" value={reference} onChange={(e) => setReference(cleanInt(e.target.value))} placeholder="Например, 230000" /></label>
             <label className="field field-wide"><span>Желаемые параметры</span><small>Каждый с новой строки</small><textarea className="input" rows={3} value={desired} onChange={(e) => setDesired(e.target.value)} placeholder={"16 ГБ оперативной памяти\nSSD от 512 ГБ"} /></label>
             <label className="field field-wide"><span>Красные флаги</span><small>Каждый с новой строки</small><textarea className="input" rows={3} value={flags} onChange={(e) => setFlags(e.target.value)} placeholder={"После ремонта\nДефекты экрана"} /></label>
+            <label className="field field-wide"><span>Обязательные слова <small>объявление без них отсеивается до ИИ</small></span><textarea className="input" rows={2} value={requiredKeywords} onChange={(e) => setRequiredKeywords(e.target.value)} placeholder={"128gb\nАлматы"} /></label>
+            <label className="field field-wide"><span>Исключающие слова <small>аксессуары и запчасти отсеиваются автоматически</small></span><textarea className="input" rows={2} value={excludedKeywords} onChange={(e) => setExcludedKeywords(e.target.value)} placeholder={"реплика\nобмен"} /></label>
+            <label className="field field-wide"><span>Состояние товара</span>
+              <select className="input" value={condition} onChange={(e) => setCondition(e.target.value as "" | "new" | "used")}>
+                <option value="">Любое</option>
+                <option value="new">Новый</option>
+                <option value="used">Б/у</option>
+              </select>
+            </label>
           </div>
 
           <h3 className="form-section">Скорость и объём</h3>
           <div className="field-grid">
+            <label className="field"><span>Интервал наблюдения, с</span><input className="input" inputMode="numeric" value={watchInterval} onChange={(e) => setWatchInterval(cleanInt(e.target.value))} /></label>
             <label className="field"><span>Пауза между запросами, с</span><input className="input" inputMode="decimal" value={delay} onChange={(e) => setDelay(e.target.value.replace(",", "."))} /></label>
             <label className="field"><span>Страниц выдачи</span><input className="input" inputMode="numeric" value={maxPages} onChange={(e) => setMaxPages(cleanInt(e.target.value))} /></label>
             <label className="field"><span>Предел переходов</span><input className="input" inputMode="numeric" value={maxNav} onChange={(e) => setMaxNav(cleanInt(e.target.value))} /></label>

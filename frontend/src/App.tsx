@@ -4,7 +4,7 @@ import { initTelegram, syncTelegramColors, telegramBackButton, telegramInitData,
 import { ListingCards, ListingDetail, ListingSkeletons, HistorySkeleton } from "./components/Listings"
 import { ResultFilters, type ResultFilterValues } from "./components/ResultFilters"
 import { Settings } from "./components/Settings"
-import type { AccessUser, Bootstrap, CategoryNode, CategorySuggestion, Config, Job, Listing, Run, TelegramAuth } from "./types"
+import type { AccessUser, Bootstrap, CategoryNode, CategorySuggestion, Config, Job, Listing, Run, TelegramAuth, WatchState } from "./types"
 
 type Page = "listings" | "favorites" | "history"
 type Filter = "all" | "interesting" | "clarify"
@@ -61,6 +61,27 @@ function phaseLabel(phase: string) {
   return ({ queued: "В очереди", starting: "Запускаем поиск…", searching: "Собираем объявления…", analyzing: "Оценивает модель…", watching: "Следим за новыми объявлениями", completed: "Готово", partial: "Готово частично", failed: "Ошибка", interrupted: "Прервано", running: "Идёт поиск", idle: "Готов к поиску" } as Record<string, string>)[phase] ?? "Готов к поиску"
 }
 
+const skipReasonLabels: Record<string, string> = {
+  price_above_limit: "дороже бюджета",
+  price_below_limit: "дешевле нижней границы",
+  wrong_city: "другой город",
+  outside_age_window: "вне периода",
+  missing_required_keyword: "нет обязательного слова",
+  excluded_keyword: "исключающее слово",
+  wrong_condition: "другое состояние",
+  accessory_or_parts: "аксессуары/запчасти",
+  bait_or_broken: "брак/приманка",
+  unknown_price: "цена неизвестна",
+}
+
+function skipSummary(reasons?: Record<string, number>) {
+  if (!reasons) return ""
+  const entries = Object.entries(reasons).filter(([, count]) => count > 0).sort((a, b) => b[1] - a[1])
+  if (!entries.length) return ""
+  const total = entries.reduce((sum, [, count]) => sum + count, 0)
+  return ` · отсеяно ${total}: ` + entries.slice(0, 3).map(([reason, count]) => `${skipReasonLabels[reason] ?? reason} ${count}`).join(", ")
+}
+
 function App() {
   const [boot, setBoot] = useState<Bootstrap | null>(null)
   const authRequest = useRef<Promise<TelegramAuth> | null>(null)
@@ -83,6 +104,7 @@ function App() {
   const [loadingMore, setLoadingMore] = useState(false)
   const [runs, setRuns] = useState<Run[]>([])
   const [job, setJob] = useState<Job>(idleJob)
+  const [watchState, setWatchState] = useState<WatchState | null>(null)
   const [page, setPage] = useState<Page>("listings")
   const [filter, setFilter] = useState<Filter>("interesting")
   const [sort, setSort] = useState("score")
@@ -219,7 +241,7 @@ function App() {
     }
   }, [request, token])
   const running = activePhases.has(job.phase)
-  const watching = !!job.watch
+  const watching = !!job.watch || !!watchState?.active
   const latestRun = (job.run?.id ?? 0) >= (runs[0]?.id ?? 0) ? job.run : runs[0]
   const viewingRun = selectedRun === null
     ? latestRun
@@ -254,6 +276,7 @@ function App() {
     const controller = new AbortController()
     let timer: number | undefined
     async function check() {
+      if (document.hidden) { timer = window.setTimeout(check, 2000); return }
       try {
         const current = await request<Job>("/api/scans/current", token ?? "", { signal: controller.signal })
         if (!controller.signal.aborted) {
@@ -274,6 +297,22 @@ function App() {
       window.clearTimeout(timer)
     }
   }, [request, token, running, statusRetry])
+
+  useEffect(() => {
+    if (!token) return
+    const controller = new AbortController()
+    let timer: number | undefined
+    async function loadWatch() {
+      try {
+        const state = await request<WatchState>("/api/watch", token ?? "", { signal: controller.signal })
+        if (controller.signal.aborted) return
+        setWatchState(state)
+        if (state.active) timer = window.setTimeout(loadWatch, 5000)
+      } catch { /* watch status is auxiliary */ }
+    }
+    void loadWatch()
+    return () => { controller.abort(); window.clearTimeout(timer) }
+  }, [request, token, watching, refreshTick])
 
   useEffect(() => {
     if (!token) return
@@ -565,6 +604,13 @@ function App() {
             {watching ? <Square size={16} /> : <Radar size={19} />}{watching ? "Остановить" : "Следить"}
           </button>
         </div>
+        {watchState?.active && <div className="status-card watch-card" role="status">
+          <Radar size={16} />
+          <span>Наблюдение активно</span>
+          {watchState.next_cycle_at && <span> · следующая проверка {new Date(watchState.next_cycle_at).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}</span>}
+          {watchState.last_cycle_at && <span className="watch-last"> · последняя {new Date(watchState.last_cycle_at).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}</span>}
+        </div>}
+        {watchState?.active && watchState.last_error && <p className="notice notice-error" role="alert">{watchState.last_error}</p>}
       </>}
 
       <div className="section-title">
@@ -596,7 +642,7 @@ function App() {
             <span className="history-icon"><Clock3 size={18} /></span>
             <span><strong>{run.profile.query || "Поиск #" + run.id}</strong>
               <span className="history-meta">{new Date(run.started_at).toLocaleString("ru-RU", { dateStyle: "medium", timeStyle: "short" })}</span>
-              <span className="history-meta">{run.saved} объявлений · {run.included} подходит</span>
+              <span className="history-meta">{run.saved} объявлений · {run.included} подходит{run.stats?.model_seconds != null ? ` · модель ${run.stats.model_seconds.toFixed(1)} с` : ""}{run.stats?.collection_pages != null ? ` · страниц ${run.stats.collection_pages}` : ""}{run.stats?.offers_scanned != null ? ` · просмотрено ${run.stats.offers_scanned}` : ""}{skipSummary(run.stats?.skipped_reasons)}</span>
             </span><ChevronRight size={18} />
           </button>
           <div className="history-actions"><span className={"history-status " + (run.status === "completed" ? "done" : "")}>{phaseLabel(run.status)}</span>
@@ -649,7 +695,7 @@ function App() {
     </main>
     {settings}
     {filtersOpen && <ResultFilters initial={{ min: priceMin, max: priceMax, sort }} apply={applyFilters} close={() => setFiltersOpen(false)} returnFocus={returnFocus} />}
-    <ListingDetail item={selected} close={() => setSelected(null)} toggle={(item) => void toggleFavorite(item)} saving={!!selected && savingFavorites.has(selected.id)} returnFocus={returnFocus} />
+    <ListingDetail item={selected} token={token} close={() => setSelected(null)} toggle={(item) => void toggleFavorite(item)} saving={!!selected && savingFavorites.has(selected.id)} returnFocus={returnFocus} />
     <nav className="bottom-nav" aria-label="Основная навигация">
       <div className="nav-inner">{navItems.map(({ id, name, Icon }) => <button key={id} type="button" aria-current={page === id ? "page" : undefined} onClick={() => openPage(id)}>
         <span className="nav-icon"><Icon size={21} /></span><span>{name}</span>

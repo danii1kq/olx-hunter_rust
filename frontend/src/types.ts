@@ -7,6 +7,9 @@
   min_score: number
   desired: string[]
   red_flags: string[]
+  required_keywords: string[]
+  excluded_keywords: string[]
+  condition: "new" | "used" | null
   reference_price_kzt: number | null
   category_id: number | null
   request_delay_seconds: number
@@ -16,14 +19,49 @@
   ai: { model: string; fallback_model: string | null; max_per_run: number; max_per_day: number; workers: number }
 }
 
+export type MarketStats = {
+  median: number
+  low: number
+  high: number
+  count: number
+  scope: string
+  comparability: string
+}
+
+export type ListingAnalysis = {
+  score: number
+  confidence?: number | null
+  summary: string
+  pros: string[]
+  risks: string[]
+  verdict: string
+  matched_requirements?: string[]
+  missing_information?: string[]
+  questions_to_seller?: string[]
+  photo_findings?: string[]
+}
+
 export type Listing = {
   id: number
   run_id: number
-  listing: { url: string; title: string; price_kzt: number | null; city: string | null; published_at: string | null; image_url?: string | null; attributes?: Record<string, string | number | boolean | null> }
-  analysis: { score: number; summary: string; pros: string[]; risks: string[]; verdict: string } | null
+  listing: { url: string; title: string; price_kzt: number | null; city: string | null; published_at: string | null; image_url?: string | null; photos?: string[] | null; attributes?: Record<string, string | number | boolean | null> }
+  analysis: ListingAnalysis | null
   favorite: boolean
   included: boolean
   reason: string | null
+  market?: MarketStats | null
+  price_drop_percent?: number | null
+  is_new?: boolean
+}
+
+export type WatchState = {
+  active: boolean
+  running: boolean
+  run_id: number | null
+  interval_seconds: number | null
+  last_cycle_at: string | null
+  next_cycle_at: string | null
+  last_error: string | null
 }
 
 export type Run = {
@@ -40,7 +78,7 @@ export type Run = {
   collection_error: string | null
   analysis_error: string | null
   analysis_retry_at: string | null
-  stats?: { collection_seconds?: number; model_seconds?: number; processed?: number } | null
+  stats?: { collection_seconds?: number; model_seconds?: number; processed?: number; collection_pages?: number; offers_scanned?: number; skipped_reasons?: Record<string, number> } | null
 }
 export type Job = { phase: string; run_id: number | null; run: Run | null; processed: number; error: string | null; watch?: boolean }
 export type Bootstrap = { token: string; mode?: string; setup_completed: boolean; has_key: boolean; config: Config | null }
@@ -51,7 +89,7 @@ export type AccessUser = { user_id: number; chat_id: number; username: string | 
 
 export const defaultConfig: Config = {
   query: "", city: "", min_price_kzt: null, max_price_kzt: 200000, max_age_hours: 72, min_score: 8,
-  desired: [], red_flags: [], reference_price_kzt: null, category_id: null,
+  desired: [], red_flags: [], required_keywords: [], excluded_keywords: [], condition: null, reference_price_kzt: null, category_id: null,
   request_delay_seconds: 0.2, max_pages: 50, max_navigations: 500, watch_interval_seconds: 120,
   ai: { model: "muse-ember-1.1-free", fallback_model: "hy4-flash", max_per_run: 20, max_per_day: 50, workers: 8 },
 }

@@ -8,6 +8,23 @@ export function price(value: number | null) {
   return value === null ? "Цена не указана" : `${new Intl.NumberFormat("ru-RU").format(value)} ₸`
 }
 
+export function marketScopeLabel(scope: string) {
+  switch (scope) {
+    case "model_city":
+    case "spec_city": return "той же модели в вашем городе"
+    case "brand_city": return "того же бренда в вашем городе"
+    case "city": return "по запросу в вашем городе"
+    case "model_country":
+    case "spec_country": return "той же модели по Казахстану"
+    case "brand_country": return "того же бренда по Казахстану"
+    default: return "по запросу по Казахстану"
+  }
+}
+
+export function comparabilityLabel(value: string) {
+  return value === "high" ? "высокая" : value === "medium" ? "средняя" : "низкая"
+}
+
 function verdictLabel(value?: string) {
   if (value === "inspect") return "Стоит проверить"
   if (value === "clarify") return "Нужно уточнить"
@@ -27,8 +44,14 @@ function assessmentStatus(item: Listing) {
     unknown_city: "Город неизвестен",
     unknown_date: "Дата неизвестна",
     price_above_limit: "Дороже бюджета",
+    price_below_limit: "Дешевле нижней границы",
     wrong_city: "Другой город",
     outside_age_window: "За пределами периода",
+    missing_required_keyword: "Нет обязательного слова",
+    excluded_keyword: "Исключающее слово",
+    wrong_condition: "Другое состояние",
+    accessory_or_parts: "Аксессуар или запчасть",
+    bait_or_broken: "Брак или приманка",
     not_analyzed: "Без оценки",
   }
   return item.reason ? labels[item.reason] || "Без оценки" : "Без оценки"
@@ -64,9 +87,9 @@ function scoreClass(score: number) {
   return score >= 8 ? "high" : score >= 6 ? "mid" : "low"
 }
 
-function Picture({ item, eager = false, detail = false }: { item: Listing; eager?: boolean; detail?: boolean }) {
+function Picture({ item, eager = false, detail = false, url }: { item: Listing; eager?: boolean; detail?: boolean; url?: string | null }) {
   const [failed, setFailed] = useState(false)
-  const source = safeImageUrl(item.listing.image_url)
+  const source = safeImageUrl(url ?? item.listing.image_url)
   useEffect(() => setFailed(false), [source])
   return <span className={detail ? "card-photo detail-photo" : "card-photo"}>{source && !failed
     ? <img src={source} alt="" loading={eager ? "eager" : "lazy"} referrerPolicy="no-referrer" onError={() => setFailed(true)} />
@@ -108,6 +131,11 @@ export function ListingCards({ items, select, toggle, saving }: { items: Listing
         {item.analysis && <span className={"score-badge " + scoreClass(item.analysis.score)}><Sparkles size={14} /> {item.analysis.score}/10</span>}
       </span>
       <span className="card-body">
+        {(item.is_new || (item.price_drop_percent ?? 0) > 0 || (item.market && item.listing.price_kzt !== null && item.listing.price_kzt < item.market.median)) && <span className="card-badges">
+          {item.is_new && <span className="tag tag-new">Новое</span>}
+          {(item.price_drop_percent ?? 0) > 0 && <span className="tag tag-drop">Цена ↓ {item.price_drop_percent}%</span>}
+          {item.market && item.listing.price_kzt !== null && item.listing.price_kzt < item.market.median && <span className="tag tag-market">Ниже рынка</span>}
+        </span>}
         <span className="card-price">{price(item.listing.price_kzt)}</span>
         <span className="card-title">{item.listing.title}</span>
         <span className="card-meta">
@@ -122,9 +150,26 @@ export function ListingCards({ items, select, toggle, saving }: { items: Listing
   </article>)}</div>
 }
 
-export function ListingDetail({ item, close, toggle, saving, returnFocus }: { item: Listing | null; close: () => void; toggle: (item: Listing) => void; saving: boolean; returnFocus: () => void }) {
+type PricePoint = { recorded_at: string; price_kzt: number | null; reason: string | null; included: boolean }
+
+export function ListingDetail({ item, close, toggle, saving, returnFocus, token }: { item: Listing | null; close: () => void; toggle: (item: Listing) => void; saving: boolean; returnFocus: () => void; token?: string }) {
   const attributes = item?.listing.attributes ? Object.entries(item.listing.attributes).filter(([, value]) => value !== null && value !== "") : []
   const olxUrl = item ? safeOlxLink(item.listing.url) : null
+  const [photoIndex, setPhotoIndex] = useState(0)
+  const [priceHistory, setPriceHistory] = useState<PricePoint[] | null>(null)
+  const photos = (item?.listing.photos ?? []).map((url) => safeImageUrl(url)).filter((url): url is string => !!url)
+  useEffect(() => { setPhotoIndex(0) }, [item?.id])
+  useEffect(() => {
+    if (!item) return
+    setPriceHistory(null)
+    if (!token) return
+    let cancelled = false
+    fetch(`/api/listings/${item.id}/prices`, { headers: { Authorization: `Bearer ${token}` } })
+      .then((response) => response.ok ? response.json() as Promise<PricePoint[]> : [])
+      .then((points) => { if (!cancelled) setPriceHistory(points) })
+      .catch(() => { if (!cancelled) setPriceHistory([]) })
+    return () => { cancelled = true }
+  }, [item?.id, token])
   return <Dialog.Root open={!!item} onOpenChange={(open) => { if (!open) close() }}>
     <Dialog.Portal>
       <Dialog.Overlay className="dialog-overlay" />
@@ -135,7 +180,12 @@ export function ListingDetail({ item, close, toggle, saving, returnFocus }: { it
             <Dialog.Close asChild><button type="button" className="icon-btn" aria-label="Закрыть"><X size={20} /></button></Dialog.Close>
           </div>
           <div className="sheet-scroll">
-            <Picture item={item} eager detail />
+            <Picture item={item} eager detail url={photos[photoIndex] ?? item.listing.image_url} />
+            {photos.length > 1 && <div className="detail-gallery" role="group" aria-label="Фотографии объявления">
+              {photos.map((url, index) => <button type="button" key={url + index} className={"gallery-thumb " + (index === photoIndex ? "is-active" : "")} aria-label={`Фото ${index + 1}`} aria-pressed={index === photoIndex} onClick={() => setPhotoIndex(index)}>
+                <img src={url} alt="" loading="lazy" referrerPolicy="no-referrer" />
+              </button>)}
+            </div>}
             <div className="detail-body">
               <p className="detail-price">{price(item.listing.price_kzt)}</p>
               <h2 className="detail-title">{item.listing.title}</h2>
@@ -143,6 +193,18 @@ export function ListingDetail({ item, close, toggle, saving, returnFocus }: { it
                 <span><MapPin size={15} />{item.listing.city || "Город не указан"}</span>
                 <span><CalendarDays size={15} />{date(item.listing.published_at)}</span>
               </div>
+              {item.market && <div className="market-box">
+                <strong>Медиана {price(item.market.median)}</strong>
+                <span>{marketScopeLabel(item.market.scope)} · выборка {item.market.count} · сопоставимость {comparabilityLabel(item.market.comparability)}</span>
+                {item.listing.price_kzt !== null && item.listing.price_kzt < item.market.median && <span className="market-below">Ниже медианы на {Math.round((item.market.median - item.listing.price_kzt) * 100 / item.market.median)}%</span>}
+              </div>}
+              {priceHistory && priceHistory.length > 1 && <section className="detail-section price-history" aria-label="История цены">
+                <h4>История цены</h4>
+                <ul>{priceHistory.map((point, index) => <li key={index}>
+                  <span>{new Date(point.recorded_at).toLocaleDateString("ru-RU", { day: "numeric", month: "short" })}</span>
+                  <strong>{price(point.price_kzt)}</strong>
+                </li>)}</ul>
+              </section>}
               <section className="detail-section analysis-section" aria-label="Оценка объявления">
                 <div className="analysis-heading">
                   <h3>{assessmentStatus(item)}</h3>
@@ -150,8 +212,13 @@ export function ListingDetail({ item, close, toggle, saving, returnFocus }: { it
                 </div>
                 {item.analysis && <>
                   <p>{item.analysis.summary}</p>
+                  {item.analysis.confidence != null && <p className="analysis-confidence">Уверенность модели: {item.analysis.confidence}/10</p>}
                   {item.analysis.pros.length > 0 && <div><h4>Почему подходит</h4><ul className="pros">{item.analysis.pros.map((line, index) => <li key={index}>{line}</li>)}</ul></div>}
                   {item.analysis.risks.length > 0 && <div><h4>Что проверить</h4><ul className="risks">{item.analysis.risks.map((line, index) => <li key={index}>{line}</li>)}</ul></div>}
+                  {(item.analysis.photo_findings?.length ?? 0) > 0 && <div><h4>Что видно на фото</h4><ul>{item.analysis.photo_findings?.map((line, index) => <li key={index}>{line}</li>)}</ul></div>}
+                  {(item.analysis.matched_requirements?.length ?? 0) > 0 && <div><h4>Подтверждённые требования</h4><ul className="pros">{item.analysis.matched_requirements?.map((line, index) => <li key={index}>{line}</li>)}</ul></div>}
+                  {(item.analysis.missing_information?.length ?? 0) > 0 && <div><h4>Не хватает данных</h4><ul>{item.analysis.missing_information?.map((line, index) => <li key={index}>{line}</li>)}</ul></div>}
+                  {(item.analysis.questions_to_seller?.length ?? 0) > 0 && <div><h4>Спросить у продавца</h4><ul>{item.analysis.questions_to_seller?.map((line, index) => <li key={index}>{line}</li>)}</ul></div>}
                 </>}
               </section>
               {attributes.length > 0 && <section className="detail-section"><h3>Характеристики</h3>

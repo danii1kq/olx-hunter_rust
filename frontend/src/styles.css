@@ -369,3 +369,21 @@ button.category-row-main:hover, button.category-row:hover { background: var(--ti
 }
 @media (min-width: 900px) { .feed { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
+
+.card-badges { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 6px; }
+.tag { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; line-height: 1.6; }
+.tag-new { background: var(--tint); color: var(--accent); }
+.tag-drop { background: var(--amber-tint); color: var(--amber); }
+.tag-market { background: var(--tint); color: var(--accent); }
+.detail-gallery { display: flex; gap: 8px; overflow-x: auto; padding: 10px 16px 4px; scrollbar-width: none; }
+.gallery-thumb { flex: none; width: 64px; height: 52px; padding: 0; border-radius: 10px; overflow: hidden; border: 2px solid transparent; background: var(--tint); cursor: pointer; }
+.gallery-thumb.is-active { border-color: var(--accent); }
+.gallery-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.market-box { display: flex; flex-direction: column; gap: 3px; margin: 10px 0 4px; padding: 10px 12px; border-radius: 11px; background: var(--tint); font-size: 13px; }
+.market-box strong { font-size: 15px; }
+.market-below { color: var(--accent); font-weight: 650; }
+.analysis-confidence { font-size: 12.5px; color: var(--muted); margin-top: 6px; }
+.price-history ul { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 4px; }
+.price-history li { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; padding: 4px 0; border-bottom: 1px solid var(--line); }
+.watch-card { flex-wrap: wrap; row-gap: 2px; font-weight: 500; }
+.watch-last { color: var(--muted); }
