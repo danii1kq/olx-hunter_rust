@@ -1701,6 +1701,26 @@ pub async fn serve(root: PathBuf, bind: &str) -> anyhow::Result<()> {
         telegram,
     });
     restore_watches(&state).await;
+    // Daily SQLite backups with a 7-day retention window.
+    let backup_db = db_path.clone();
+    let backup_dir = backup_db
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("backups");
+    tokio::spawn(async move {
+        loop {
+            let db = backup_db.clone();
+            let dir = backup_dir.clone();
+            let result = service::db_call(&db, move |connection| {
+                Ok(storage::daily_backup(connection, &dir, 7)?)
+            })
+            .await;
+            if let Err(error) = result {
+                eprintln!("Резервная копия не создана: {error}");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
+        }
+    });
     // Durable outbox worker: drains due Telegram deliveries with backoff.
     let delivery_db = db_path;
     tokio::spawn(async move {

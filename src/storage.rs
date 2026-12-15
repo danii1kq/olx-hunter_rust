@@ -2220,6 +2220,38 @@ pub fn remember_update(connection: &Connection, update_id: i64) -> StorageResult
     Ok(changed > 0)
 }
 
+/// Creates today's backup in `dir` (once per day) and keeps only the
+/// newest `keep` daily files. Returns the path when a backup exists.
+pub fn daily_backup(
+    connection: &Connection,
+    dir: &Path,
+    keep: usize,
+) -> StorageResult<Option<PathBuf>> {
+    std::fs::create_dir_all(dir).map_err(|error| StorageError::Message(error.to_string()))?;
+    let path = dir.join(format!("hunter-{}.sqlite3", Utc::now().format("%Y%m%d")));
+    if !path.exists() {
+        backup_to(connection, &path)?;
+    }
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|error| StorageError::Message(error.to_string()))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().and_then(|extension| extension.to_str()) == Some("sqlite3")
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("hunter-"))
+        })
+        .collect();
+    files.sort();
+    while files.len() > keep.max(1) {
+        let oldest = files.remove(0);
+        let _ = std::fs::remove_file(oldest);
+    }
+    Ok(Some(path))
+}
+
 /// Writes a consistent SQLite backup to `path` via `VACUUM INTO`.
 pub fn backup_to(connection: &Connection, path: &Path) -> StorageResult<()> {
     if let Some(parent) = path.parent() {
@@ -2933,5 +2965,34 @@ mod tests {
         sync_history_result(&connection, run_id, listing_id, Some("{}"), true).unwrap();
         let points = listing_price_history(&connection, listing_id).unwrap();
         assert!(points.last().unwrap().included);
+    }
+
+    #[test]
+    fn daily_backup_creates_today_file_and_prunes_old_ones() {
+        let (dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let connection = connect(&path).unwrap();
+        let backups = dir.path().join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        for day in 1..=9 {
+            std::fs::write(backups.join(format!("hunter-2025010{day}.sqlite3")), b"old").unwrap();
+        }
+        let created = daily_backup(&connection, &backups, 7).unwrap().unwrap();
+        assert!(created.exists());
+        assert!(created.is_file());
+        let remaining: Vec<_> = std::fs::read_dir(&backups)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(remaining.len(), 7);
+        assert!(
+            remaining
+                .iter()
+                .all(|name| name != "hunter-20250101.sqlite3")
+        );
+        // Second call on the same day reuses the file instead of failing.
+        let again = daily_backup(&connection, &backups, 7).unwrap().unwrap();
+        assert_eq!(created, again);
     }
 }
