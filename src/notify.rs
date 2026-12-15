@@ -308,35 +308,104 @@ async fn send_webhook(url: &str, run_id: i64, items: &[NotifyItem]) -> Result<()
     }
 }
 
-/// Regional median comes from local comparable listings, never from the model.
-async fn fill_market(db_path: &Path, run_id: i64, items: &mut [NotifyItem]) {
-    let targets = items.to_vec();
-    let market_db = db_path.to_path_buf();
-    let markets: Vec<Option<MarketStats>> = db_call(&market_db, move |connection| {
-        let Some(run) = storage::find_run(connection, run_id)? else {
-            return Ok(Vec::new());
-        };
-        let Ok(config) = Config::from_profile_json(&run.profile) else {
-            return Ok(Vec::new());
-        };
-        let snapshots = storage::market_snapshots(connection)?;
-        let index = crate::market::MarketIndex::from_snapshots(&snapshots);
-        let mut stats = Vec::new();
-        for item in &targets {
-            stats.push(index.stats_for(
-                &config.city,
-                &config.query,
-                &item.title,
-                &item.attributes,
-                &item.url,
-            ));
+/// Drains due JSON-webhook deliveries. Webhook state/retries live in
+/// `webhook_outbox` and never share status with Telegram deliveries.
+pub async fn deliver_webhook_outbox(db_path: &Path, worker_id: &str) -> Result<usize, String> {
+    let Some(url) = webhook_url() else {
+        return Ok(0);
+    };
+    let worker = worker_id.to_string();
+    let prepared: Vec<(storage::WebhookRow, NotifyItem)> = {
+        let db = db_path.to_path_buf();
+        db_call(&db, move |connection| {
+            let due = storage::claim_due_webhook_outbox(connection, &worker, 100)?;
+            if due.is_empty() {
+                return Ok(Vec::new());
+            }
+            let snapshots = storage::market_snapshots(connection)?;
+            let index = crate::market::MarketIndex::from_snapshots(&snapshots);
+            let mut run_configs: std::collections::HashMap<i64, Option<Config>> =
+                std::collections::HashMap::new();
+            let mut prepared = Vec::new();
+            for row in due {
+                let Some(mut item) = storage::notify_item(connection, row.run_id, row.listing_id)?
+                else {
+                    storage::block_webhook_row(
+                        connection,
+                        row.id,
+                        "Объявление удалено или не в подборке",
+                    )?;
+                    continue;
+                };
+                if item.analysis_key != row.analysis_key {
+                    storage::block_webhook_row(connection, row.id, "Версия объявления устарела")?;
+                    continue;
+                }
+                let config = run_configs
+                    .entry(row.run_id)
+                    .or_insert_with(|| {
+                        storage::find_run(connection, row.run_id)
+                            .ok()
+                            .flatten()
+                            .and_then(|run| Config::from_profile_json(&run.profile).ok())
+                    })
+                    .clone();
+                if let Some(config) = config {
+                    item.market = index.stats_for(
+                        &config.city,
+                        &config.query,
+                        &item.title,
+                        &item.attributes,
+                        &item.url,
+                    );
+                }
+                prepared.push((row, item));
+            }
+            Ok(prepared)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    };
+    let mut groups: std::collections::BTreeMap<i64, Vec<(storage::WebhookRow, NotifyItem)>> =
+        std::collections::BTreeMap::new();
+    for (row, item) in prepared {
+        groups.entry(row.run_id).or_default().push((row, item));
+    }
+    let mut sent = 0usize;
+    let mut first_error: Option<String> = None;
+    for (run_id, group) in groups {
+        let payload: Vec<NotifyItem> = group.iter().map(|(_, item)| item.clone()).collect();
+        match send_webhook(&url, run_id, &payload).await {
+            Ok(()) => {
+                for (row, _) in group {
+                    let id = row.id;
+                    let _ = db_call(db_path, move |connection| {
+                        storage::mark_webhook_sent(connection, id)?;
+                        Ok(())
+                    })
+                    .await;
+                    sent += 1;
+                }
+            }
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error.clone());
+                }
+                for (row, _) in group {
+                    let id = row.id;
+                    let text = error.clone();
+                    let _ = db_call(db_path, move |connection| {
+                        storage::record_webhook_failure(connection, id, &text, None)?;
+                        Ok(())
+                    })
+                    .await;
+                }
+            }
         }
-        Ok(stats)
-    })
-    .await
-    .unwrap_or_default();
-    for (item, market) in items.iter_mut().zip(markets) {
-        item.market = market;
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(sent),
     }
 }
 
@@ -601,26 +670,24 @@ pub async fn notify_new_items(
             first_error = Some(error.to_string());
         }
     }
-    if let Some(url) = &webhook {
-        let mut payload: Vec<NotifyItem> = items.iter().map(|(_, item)| item.clone()).collect();
-        fill_market(db_path, run_id, &mut payload).await;
-        match send_webhook(url, run_id, &payload).await {
-            Ok(()) => {
-                // Webhook-only setups have no outbox marking deliveries.
-                if token.is_none() || recipients.is_empty() {
-                    let ids: Vec<i64> = items.iter().map(|(id, _)| *id).collect();
-                    let _ = db_call(db_path, move |connection| {
-                        storage::mark_notified(connection, run_id, &ids)?;
-                        Ok(())
-                    })
-                    .await;
-                }
+    if webhook.is_some() {
+        // Webhook delivery has its own durable queue/state, independent of
+        // Telegram outbox statuses and retries.
+        let entries: Vec<(i64, String)> = items
+            .iter()
+            .map(|(id, item)| (*id, item.analysis_key.clone()))
+            .collect();
+        let queued = db_call(db_path, move |connection| {
+            for (listing_id, key) in &entries {
+                storage::enqueue_webhook_outbox(connection, run_id, *listing_id, key)?;
             }
-            Err(error) => {
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
-            }
+            Ok(())
+        })
+        .await;
+        if let Err(error) = queued
+            && first_error.is_none()
+        {
+            first_error = Some(error.to_string());
         }
     }
     match first_error {

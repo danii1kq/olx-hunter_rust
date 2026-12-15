@@ -1777,6 +1777,11 @@ pub async fn serve(root: PathBuf, bind: &str) -> anyhow::Result<()> {
                 Ok(_) => {}
                 Err(error) => eprintln!("Ошибка доставки уведомлений: {error}"),
             }
+            if let Err(error) =
+                crate::notify::deliver_webhook_outbox(&delivery_db, &worker_id).await
+            {
+                eprintln!("Ошибка доставки webhook: {error}");
+            }
         }
     });
     let listener = tokio::net::TcpListener::bind(bind).await?;

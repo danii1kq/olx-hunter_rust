@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::listing::{Listing, olx_id};
 use sha2::{Digest, Sha256};
 
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 const BASE_SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS listings (
@@ -107,6 +107,20 @@ const BASE_SCHEMA: &[&str] = &[
         price_kzt INTEGER,
         delivered_at TEXT NOT NULL,
         PRIMARY KEY (recipient_user_id, listing_id)
+    )",
+    "CREATE TABLE IF NOT EXISTS webhook_outbox (
+        id INTEGER PRIMARY KEY,
+        run_id INTEGER NOT NULL,
+        listing_id INTEGER NOT NULL,
+        analysis_key TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at TEXT,
+        last_error TEXT,
+        locked_by TEXT,
+        locked_until TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
     )",
 ];
 
@@ -2174,6 +2188,129 @@ pub fn block_outbox_row(
     Ok(())
 }
 
+/// One queued JSON-webhook delivery, tracked independently of Telegram.
+#[derive(Debug, Clone)]
+pub struct WebhookRow {
+    pub id: i64,
+    pub run_id: i64,
+    pub listing_id: i64,
+    pub analysis_key: String,
+    pub attempts: i64,
+}
+
+pub fn enqueue_webhook_outbox(
+    connection: &Connection,
+    run_id: i64,
+    listing_id: i64,
+    analysis_key: &str,
+) -> StorageResult<bool> {
+    let now = timestamp();
+    let changed = connection.execute(
+        "INSERT OR IGNORE INTO webhook_outbox(run_id,listing_id,analysis_key,status,created_at,updated_at)
+         VALUES (?,?,?,'pending',?,?)",
+        params![run_id, listing_id, analysis_key, now, now],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn claim_due_webhook_outbox(
+    connection: &mut Connection,
+    worker_id: &str,
+    limit: i64,
+) -> StorageResult<Vec<WebhookRow>> {
+    let now = timestamp();
+    let lease =
+        (Utc::now() + chrono::Duration::seconds(300)).to_rfc3339_opts(SecondsFormat::Micros, false);
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let rows: Vec<WebhookRow> = {
+        let mut statement = transaction.prepare(
+            "SELECT id, run_id, listing_id, analysis_key, attempts
+             FROM webhook_outbox
+             WHERE (
+                    (status IN ('pending', 'failed')
+                     AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
+                 OR (status = 'sending' AND (locked_until IS NULL OR locked_until <= ?))
+             )
+             ORDER BY id LIMIT ?",
+        )?;
+        statement
+            .query_map(params![now, now, limit], |row| {
+                Ok(WebhookRow {
+                    id: row.get(0)?,
+                    run_id: row.get(1)?,
+                    listing_id: row.get(2)?,
+                    analysis_key: row.get(3)?,
+                    attempts: row.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for row in &rows {
+        transaction.execute(
+            "UPDATE webhook_outbox SET status='sending', locked_by=?, locked_until=?, updated_at=?
+             WHERE id=?",
+            params![worker_id, lease, now, row.id],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(rows)
+}
+
+pub fn mark_webhook_sent(connection: &Connection, webhook_id: i64) -> StorageResult<()> {
+    connection.execute(
+        "UPDATE webhook_outbox SET status='sent', attempts=attempts+1, last_error=NULL,
+            next_attempt_at=NULL, locked_by=NULL, locked_until=NULL, updated_at=? WHERE id=?",
+        params![timestamp(), webhook_id],
+    )?;
+    Ok(())
+}
+
+pub fn record_webhook_failure(
+    connection: &Connection,
+    webhook_id: i64,
+    error: &str,
+    retry_after_seconds: Option<u64>,
+) -> StorageResult<()> {
+    let attempts: i64 = connection
+        .query_row(
+            "SELECT attempts FROM webhook_outbox WHERE id=?",
+            [webhook_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let next_attempt = attempts + 1;
+    let delay = retry_after_seconds
+        .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX).min(3600))
+        .unwrap_or_else(|| retry_delay_seconds(next_attempt));
+    connection.execute(
+        "UPDATE webhook_outbox SET status='failed', attempts=?, last_error=?,
+            next_attempt_at=?, locked_by=NULL, locked_until=NULL, updated_at=? WHERE id=?",
+        params![
+            next_attempt,
+            error,
+            retry_timestamp(delay),
+            timestamp(),
+            webhook_id
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn block_webhook_row(
+    connection: &Connection,
+    webhook_id: i64,
+    reason: &str,
+) -> StorageResult<()> {
+    connection.execute(
+        "UPDATE webhook_outbox SET status='blocked', last_error=?,
+            locked_by=NULL, locked_until=NULL, updated_at=? WHERE id=?",
+        params![reason, timestamp(), webhook_id],
+    )?;
+    Ok(())
+}
+
 fn string_list(value: Option<&Value>) -> Vec<String> {
     value
         .and_then(Value::as_array)
@@ -3057,6 +3194,65 @@ mod tests {
         assert_eq!(status, "sent");
         assert!(locked_by.is_none());
         assert!(locked_until.is_none());
+    }
+
+    #[test]
+    fn webhook_delivery_state_is_independent_from_telegram() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let mut connection = connect(&path).unwrap();
+        let (run_id, listing_id) = seed_included_item(&mut connection);
+        enqueue_outbox(
+            &connection,
+            42,
+            "telegram-key",
+            run_id,
+            listing_id,
+            Some(170_000),
+        )
+        .unwrap();
+        assert!(enqueue_webhook_outbox(&connection, run_id, listing_id, "webhook-key").unwrap());
+        assert!(!enqueue_webhook_outbox(&connection, run_id, listing_id, "webhook-key").unwrap());
+        let telegram = claim_due_outbox(&mut connection, "w", None, 10).unwrap();
+        assert_eq!(telegram.len(), 1);
+        let webhook = claim_due_webhook_outbox(&mut connection, "w", 10).unwrap();
+        assert_eq!(webhook.len(), 1);
+        assert_eq!(webhook[0].analysis_key, "webhook-key");
+        assert!(
+            claim_due_webhook_outbox(&mut connection, "w2", 10)
+                .unwrap()
+                .is_empty()
+        );
+        // Confirming Telegram does not mark the webhook as delivered.
+        mark_outbox_sent(&mut connection, telegram[0].id, 10, run_id, listing_id).unwrap();
+        assert!(
+            claim_due_webhook_outbox(&mut connection, "w2", 10)
+                .unwrap()
+                .is_empty()
+        );
+        record_webhook_failure(&connection, webhook[0].id, "HTTP 500", None).unwrap();
+        assert!(
+            claim_due_webhook_outbox(&mut connection, "w2", 10)
+                .unwrap()
+                .is_empty()
+        );
+        connection
+            .execute(
+                "UPDATE webhook_outbox SET next_attempt_at='2000-01-01T00:00:00.000000+00:00'",
+                [],
+            )
+            .unwrap();
+        let retry = claim_due_webhook_outbox(&mut connection, "w2", 10).unwrap();
+        assert_eq!(retry.len(), 1);
+        mark_webhook_sent(&connection, retry[0].id).unwrap();
+        let status: String = connection
+            .query_row(
+                "SELECT status FROM webhook_outbox WHERE id=?",
+                [retry[0].id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "sent");
     }
 
     #[test]
