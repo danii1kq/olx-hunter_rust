@@ -428,14 +428,7 @@ pub fn reserve_attempt(
         .to_string();
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let daily: i64 = transaction.query_row(
-        "SELECT count(*) FROM attempts a JOIN runs r ON r.id=a.run_id
-         WHERE a.started_at>=? AND a.started_at<? AND r.owner_user_id IS (
-             SELECT owner_user_id FROM runs WHERE id=?
-         )",
-        params![today, tomorrow, run_id],
-        |row| row.get(0),
-    )?;
+    let daily = daily_attempt_count(&transaction, run_id, &today, &tomorrow)?;
     // A per-day budget of 0 means unlimited: attempts are still recorded.
     if per_day != 0 && daily >= i64::from(per_day) {
         transaction.commit()?;
@@ -456,6 +449,72 @@ pub fn reserve_attempt(
     )?;
     transaction.commit()?;
     Ok(Some(id))
+}
+
+fn daily_attempt_count(
+    connection: &Connection,
+    run_id: i64,
+    today: &str,
+    tomorrow: &str,
+) -> StorageResult<i64> {
+    Ok(connection.query_row(
+        "SELECT count(*) FROM attempts a JOIN runs r ON r.id=a.run_id
+         WHERE a.started_at>=? AND a.started_at<? AND r.owner_user_id IS (
+             SELECT owner_user_id FROM runs WHERE id=?
+         )",
+        params![today, tomorrow, run_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// Reserves one additional model request (text-only retry or fallback
+/// model) inside the daily budget. Unlike the primary reservation it does
+/// not mark the card as requiring explicit retry confirmation.
+pub fn reserve_extra_attempt(
+    connection: &mut Connection,
+    run_id: i64,
+    cache_key: &str,
+    per_day: u32,
+) -> StorageResult<Option<i64>> {
+    let now = Utc::now();
+    let day = now.date_naive();
+    let today = day.format("%Y-%m-%d").to_string();
+    let tomorrow = (day + chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let daily = daily_attempt_count(&transaction, run_id, &today, &tomorrow)?;
+    if per_day != 0 && daily >= i64::from(per_day) {
+        transaction.commit()?;
+        return Ok(None);
+    }
+    transaction.execute(
+        "INSERT INTO attempts(run_id,cache_key,started_at,outcome) VALUES (?,?,?,'extra_reserved')",
+        params![
+            run_id,
+            cache_key,
+            now.to_rfc3339_opts(SecondsFormat::Micros, false)
+        ],
+    )?;
+    let id = transaction.last_insert_rowid();
+    transaction.commit()?;
+    Ok(Some(id))
+}
+
+/// Records the outcome of an additional model request.
+pub fn finish_extra_attempt(
+    connection: &Connection,
+    attempt_id: i64,
+    outcome: &str,
+    answered_model: Option<&str>,
+    fallback_reason: Option<&str>,
+) -> StorageResult<()> {
+    connection.execute(
+        "UPDATE attempts SET outcome=?, answered_model=?, fallback_reason=? WHERE id=?",
+        params![outcome, answered_model, fallback_reason, attempt_id],
+    )?;
+    Ok(())
 }
 
 /// One run with aggregate counters, shaped exactly like the frontend expects.

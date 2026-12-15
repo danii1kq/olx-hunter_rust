@@ -290,12 +290,12 @@ pub enum AnalysisError {
     InvalidResponse(String),
 }
 
-pub type AnalyseFuture =
-    Pin<Box<dyn Future<Output = Result<(Analysis, String), AnalysisError>> + Send>>;
+pub type AnalyseFuture = Pin<Box<dyn Future<Output = Result<Analysis, AnalysisError>> + Send>>;
 
-/// Anything that can score a payload with a model.
+/// Anything that can score a payload with one model request. Fallback
+/// selection, text-only retries and budget reservation live in the service.
 pub trait Analyser: Send + Sync {
-    fn analyse(&self, payload: Value, model: String, fallback: Option<String>) -> AnalyseFuture;
+    fn analyse(&self, payload: Value, model: String, with_images: bool) -> AnalyseFuture;
 }
 
 /// Reads the API key from the runtime override or the environment.
@@ -353,40 +353,14 @@ impl Default for HttpAnalyser {
 }
 
 impl Analyser for HttpAnalyser {
-    fn analyse(&self, payload: Value, model: String, fallback: Option<String>) -> AnalyseFuture {
+    fn analyse(&self, payload: Value, model: String, with_images: bool) -> AnalyseFuture {
         let client = self.client.clone();
-        Box::pin(async move {
-            let mut last_error: Option<AnalysisError> = None;
-            let with_images = !payload_photos(&payload).is_empty();
-            for candidate in model_candidates(&model, fallback.as_deref()) {
-                let mut attempt = ask_model(&client, &payload, &candidate, true).await;
-                // A gateway or model that rejects image parts answers with
-                // a request-shape error; retry the same model text-only
-                // instead of failing the whole analysis.
-                if with_images
-                    && let Err(error) = &attempt
-                    && image_shape_error(error)
-                {
-                    attempt = ask_model(&client, &payload, &candidate, false).await;
-                }
-                match attempt {
-                    Ok(analysis) => return Ok((analysis, candidate)),
-                    Err(error) => {
-                        let retryable = fallback_eligible(&error);
-                        last_error = Some(error);
-                        if !retryable {
-                            break;
-                        }
-                    }
-                }
-            }
-            Err(last_error.unwrap_or(AnalysisError::Unavailable))
-        })
+        Box::pin(async move { ask_model(&client, &payload, &model, with_images).await })
     }
 }
 
 /// Ordered unique model ids to try: primary first, then the fallback.
-fn model_candidates(primary: &str, fallback: Option<&str>) -> Vec<String> {
+pub fn model_candidates(primary: &str, fallback: Option<&str>) -> Vec<String> {
     let mut candidates = vec![primary.trim().to_string()];
     if let Some(fallback) = fallback.map(str::trim).filter(|name| !name.is_empty())
         && fallback != primary.trim()
@@ -396,7 +370,7 @@ fn model_candidates(primary: &str, fallback: Option<&str>) -> Vec<String> {
     candidates
 }
 
-fn fallback_eligible(error: &AnalysisError) -> bool {
+pub fn fallback_eligible(error: &AnalysisError) -> bool {
     // 403 also covers region/model availability errors from the gateway;
     // a genuine bad key answers 401 and must not burn a second call.
     matches!(
@@ -417,7 +391,7 @@ const MAX_MODEL_OUTPUT_BYTES: usize = 8 * 1024;
 /// Photo URLs attached to a payload. At most two, resized to 800x600:
 /// the first photo carries almost all identification value, and large
 /// images dominate per-call latency and prefill cost.
-fn payload_photos(payload: &Value) -> Vec<String> {
+pub fn payload_photos(payload: &Value) -> Vec<String> {
     payload
         .get("listing")
         .and_then(|listing| listing.get("photos"))
@@ -436,7 +410,7 @@ fn payload_photos(payload: &Value) -> Vec<String> {
 
 /// True for gateway rejections of the request shape itself (as opposed to
 /// availability or auth), where a text-only retry may still succeed.
-fn image_shape_error(error: &AnalysisError) -> bool {
+pub fn image_shape_error(error: &AnalysisError) -> bool {
     matches!(
         error,
         AnalysisError::Provider { status } if [400, 404, 413, 415, 422].contains(status)

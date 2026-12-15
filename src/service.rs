@@ -694,6 +694,47 @@ async fn run_analysis_pool(
     }
 }
 
+enum ExtraReservation {
+    Reserved(i64),
+    BudgetExhausted,
+    DailyLimit,
+    DbError,
+}
+
+/// Reserves both the per-run budget slot and the daily attempt row for an
+/// additional model request (text-only retry or fallback model).
+async fn reserve_extra_model_call(
+    db_path: &Path,
+    run_id: i64,
+    cache_key: &str,
+    config: &Config,
+    budget: &Arc<Budget>,
+) -> ExtraReservation {
+    if !budget.try_reserve(config.ai.max_per_run) {
+        return ExtraReservation::BudgetExhausted;
+    }
+    let db = db_path.to_path_buf();
+    let key = cache_key.to_string();
+    let per_day = config.ai.max_per_day;
+    match db_call(&db, move |connection| {
+        Ok(storage::reserve_extra_attempt(
+            connection, run_id, &key, per_day,
+        )?)
+    })
+    .await
+    {
+        Ok(Some(id)) => ExtraReservation::Reserved(id),
+        Ok(None) => {
+            budget.release();
+            ExtraReservation::DailyLimit
+        }
+        Err(_) => {
+            budget.release();
+            ExtraReservation::DbError
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_one(
     db_path: &Path,
@@ -850,57 +891,164 @@ async fn process_one(
         }
     };
 
-    let started = Instant::now();
-    let payload_for_key = payload.clone();
-    let fallback_model = config.ai.fallback_model.clone();
-    let response = analyser
-        .analyse(payload, model.clone(), fallback_model)
-        .await;
-    model_seconds.fetch_add(started.elapsed().as_millis() as u64, Ordering::SeqCst);
+    // One HTTP request per reservation: the primary call already holds
+    // `attempt`; a text-only retry and every fallback-model call reserve
+    // both the per-run budget and the daily attempt row before going out.
+    let candidates = crate::analysis::model_candidates(&model, config.ai.fallback_model.as_deref());
+    let has_photos = !crate::analysis::payload_photos(&payload).is_empty();
+    let mut last_error: Option<AnalysisError> = None;
+    let mut success: Option<(Analysis, String)> = None;
+    'candidates: for (candidate_index, candidate) in candidates.iter().enumerate() {
+        let is_fallback = candidate_index > 0;
+        let candidate_key = cache_key(&payload, candidate);
+        let mut with_images = has_photos;
+        let mut attempt_id: Option<i64> = (!is_fallback).then_some(attempt);
+        loop {
+            let reservation = match attempt_id {
+                Some(id) => id,
+                None => {
+                    match reserve_extra_model_call(db_path, run_id, &candidate_key, config, budget)
+                        .await
+                    {
+                        ExtraReservation::Reserved(id) => {
+                            attempt_id = Some(id);
+                            id
+                        }
+                        ExtraReservation::BudgetExhausted => {
+                            pause.pause("Достигнут лимит текущей сессии анализа.", None);
+                            break 'candidates;
+                        }
+                        ExtraReservation::DailyLimit => {
+                            let tomorrow = Utc::now().date_naive() + chrono::Duration::days(1);
+                            let until = tomorrow
+                                .and_hms_opt(0, 0, 0)
+                                .map(|date| date.and_utc().to_rfc3339());
+                            pause.pause("Достигнут суточный лимит запросов к модели.", until);
+                            break 'candidates;
+                        }
+                        ExtraReservation::DbError => {
+                            pause.pause(
+                                "Ошибка локальной базы данных. Проверьте историю запуска.",
+                                None,
+                            );
+                            break 'candidates;
+                        }
+                    }
+                }
+            };
+            let call_started = Instant::now();
+            let response = analyser
+                .analyse(payload.clone(), candidate.clone(), with_images)
+                .await;
+            model_seconds.fetch_add(call_started.elapsed().as_millis() as u64, Ordering::SeqCst);
+            let is_primary_row = reservation == attempt;
+            match response {
+                Ok(analysis) => {
+                    if !is_primary_row {
+                        let extra_outcome = if is_fallback {
+                            "fallback_success"
+                        } else {
+                            "image_retry_success"
+                        };
+                        let extra_db = db_path.to_path_buf();
+                        let extra_model = candidate.clone();
+                        if let Err(error) = db_call(&extra_db, move |connection| {
+                            storage::finish_extra_attempt(
+                                connection,
+                                reservation,
+                                extra_outcome,
+                                Some(&extra_model),
+                                None,
+                            )?;
+                            Ok(())
+                        })
+                        .await
+                        {
+                            eprintln!("Не удалось записать попытку модели: {error}");
+                        }
+                    }
+                    success = Some((analysis, candidate.clone()));
+                    break 'candidates;
+                }
+                Err(error) => {
+                    if !is_primary_row {
+                        let extra_db = db_path.to_path_buf();
+                        let _ = db_call(&extra_db, move |connection| {
+                            storage::finish_extra_attempt(
+                                connection,
+                                reservation,
+                                "extra_failed",
+                                None,
+                                None,
+                            )?;
+                            Ok(())
+                        })
+                        .await;
+                    }
+                    let retry_text_only = with_images && crate::analysis::image_shape_error(&error);
+                    let fallback_allowed = crate::analysis::fallback_eligible(&error);
+                    last_error = Some(error);
+                    if retry_text_only {
+                        with_images = false;
+                        if is_fallback {
+                            attempt_id = None;
+                        }
+                        continue;
+                    }
+                    if is_fallback || !fallback_allowed {
+                        break 'candidates;
+                    }
+                    continue 'candidates;
+                }
+            }
+        }
+    }
 
     let mut store_key = key.clone();
     let mut answered_model: Option<String> = None;
     let mut fallback_reason: Option<String> = None;
-    let (outcome, mut reason, result): (&str, Option<&str>, Option<String>) = match &response {
-        Ok((analysis, used_model)) => {
-            store_key = cache_key(&payload_for_key, used_model);
+    let (outcome, mut reason, result): (&str, Option<&str>, Option<String>) = match success {
+        Some((analysis, used_model)) => {
+            store_key = cache_key(&payload, &used_model);
             answered_model = Some(used_model.clone());
-            if used_model != &model {
+            if used_model != model {
                 fallback_reason = Some("primary_failed".into());
                 eprintln!("Fallback model used: primary={model} answered={used_model}");
             }
             (
                 "success",
                 None,
-                Some(serde_json::to_string(analysis).expect("analysis is serializable")),
+                Some(serde_json::to_string(&analysis).expect("analysis is serializable")),
             )
         }
-        Err(AnalysisError::AuthRejected { .. }) | Err(AnalysisError::MissingKey) => {
-            pause.pause(
-                "Модель отклонила ключ или доступ. Проверьте настройки.",
+        None => match last_error.unwrap_or(AnalysisError::Unavailable) {
+            AnalysisError::AuthRejected { .. } | AnalysisError::MissingKey => {
+                pause.pause(
+                    "Модель отклонила ключ или доступ. Проверьте настройки.",
+                    None,
+                );
+                ("auth_rejected", Some("analysis_pending"), None)
+            }
+            AnalysisError::RateLimited { retry_at } => {
+                pause.pause(
+                    "Сервис модели ограничил запросы. Продолжите анализ после паузы.",
+                    retry_at.clone(),
+                );
+                ("rate_limited", Some("analysis_pending"), None)
+            }
+            AnalysisError::Unavailable | AnalysisError::Provider { .. } => {
+                pause.pause(
+                    "Ошибка сервиса модели. Для текущей карточки нужен явный повтор.",
+                    None,
+                );
+                ("ambiguous", Some("retry_requires_confirmation"), None)
+            }
+            AnalysisError::InvalidResponse(_) => (
+                "invalid_response",
+                Some("retry_requires_confirmation"),
                 None,
-            );
-            ("auth_rejected", Some("analysis_pending"), None)
-        }
-        Err(AnalysisError::RateLimited { retry_at }) => {
-            pause.pause(
-                "Сервис модели ограничил запросы. Продолжите анализ после паузы.",
-                retry_at.clone(),
-            );
-            ("rate_limited", Some("analysis_pending"), None)
-        }
-        Err(AnalysisError::Unavailable) | Err(AnalysisError::Provider { .. }) => {
-            pause.pause(
-                "Ошибка сервиса модели. Для текущей карточки нужен явный повтор.",
-                None,
-            );
-            ("ambiguous", Some("retry_requires_confirmation"), None)
-        }
-        Err(AnalysisError::InvalidResponse(_)) => (
-            "invalid_response",
-            Some("retry_requires_confirmation"),
-            None,
-        ),
+            ),
+        },
     };
     if matches!(outcome, "ambiguous" | "invalid_response") && total > 0 {
         reason = Some("retry_limit");
@@ -910,27 +1058,6 @@ async fn process_one(
         .and_then(|result| result_included(result, config))
         .unwrap_or(false);
     let keep_payload = result.is_none() && reason != Some("retry_limit");
-    if fallback_reason.is_some() {
-        // The fallback call is a second billable attempt; count it too.
-        let fallback_key = store_key.clone();
-        let answered = answered_model.clone();
-        let reason_text = fallback_reason.clone();
-        if let Err(error) = db_call(db_path, move |connection| {
-            storage::record_attempt(
-                connection,
-                run_id,
-                &fallback_key,
-                "fallback_success",
-                answered.as_deref(),
-                reason_text.as_deref(),
-            )?;
-            Ok(())
-        })
-        .await
-        {
-            eprintln!("Не удалось записать попытку fallback-модели: {error}");
-        }
-    }
     let (message, until) = {
         let message = pause.message.lock().expect("pause mutex").clone();
         let until = pause.until.lock().expect("pause mutex").clone();
@@ -1301,12 +1428,7 @@ mod tests {
     }
 
     impl Analyser for MockAnalyser {
-        fn analyse(
-            &self,
-            payload: Value,
-            model: String,
-            _fallback: Option<String>,
-        ) -> AnalyseFuture {
+        fn analyse(&self, payload: Value, _model: String, _with_images: bool) -> AnalyseFuture {
             self.calls.fetch_add(1, Ordering::SeqCst);
             *self.last_payload.lock().unwrap() = Some(payload);
             let fail = self.fail_always.load(Ordering::SeqCst);
@@ -1314,16 +1436,13 @@ mod tests {
                 if fail {
                     Err(AnalysisError::InvalidResponse("synthetic failure".into()))
                 } else {
-                    Ok((
-                        Analysis {
-                            score: 8,
-                            summary: "Проверить".into(),
-                            pros: vec![],
-                            risks: vec![],
-                            verdict: Verdict::Inspect,
-                        },
-                        model,
-                    ))
+                    Ok(Analysis {
+                        score: 8,
+                        summary: "Проверить".into(),
+                        pros: vec![],
+                        risks: vec![],
+                        verdict: Verdict::Inspect,
+                    })
                 }
             })
         }
@@ -1489,18 +1608,64 @@ mod tests {
             .await
             .unwrap();
         assert!(first.partial);
-        assert_eq!(analyser.calls.load(Ordering::SeqCst), 1);
+        // Primary and fallback are two real HTTP requests.
+        assert_eq!(analyser.calls.load(Ordering::SeqCst), 2);
         // A second scan does not retry without confirmation.
         let second = run_scan(request.clone(), collector.clone(), analyser.clone(), None)
             .await
             .unwrap();
         assert!(second.partial);
-        assert_eq!(analyser.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(analyser.calls.load(Ordering::SeqCst), 2);
         request.retry_failed = true;
         let _ = run_scan(request, collector, analyser.clone(), None)
             .await
             .unwrap();
-        assert_eq!(analyser.calls.load(Ordering::SeqCst), 2);
+        // Retry repeats both requests.
+        assert_eq!(analyser.calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn fallback_request_requires_its_own_budget() {
+        for (budget_line, per_run, per_day) in [
+            ("max_per_run = 1\nmax_per_day = 0", 1, 0),
+            ("max_per_run = 0\nmax_per_day = 1", 0, 1),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("data/hunter.sqlite3");
+            prepare_database(db_path.clone(), false).await.unwrap();
+            let collector = Arc::new(MockCollector {
+                calls: AtomicUsize::new(0),
+                seen_known: Mutex::new(Vec::new()),
+            });
+            let mock = analyser();
+            mock.fail_always.store(true, Ordering::SeqCst);
+            let mut limited = Config::from_toml(&format!(
+                "query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n[ai]\nworkers = 1\nfallback_model = \"hy4-flash\"\n{budget_line}\n"
+            ))
+            .unwrap();
+            limited.ai.max_per_run = per_run;
+            limited.ai.max_per_day = per_day;
+            let mut request = ScanRequest::new(limited, db_path.clone());
+            request.use_ai = true;
+            let outcome = run_scan(request, collector, mock.clone(), None)
+                .await
+                .unwrap();
+            assert!(outcome.partial);
+            // The fallback call is denied before any HTTP request goes out.
+            assert_eq!(
+                mock.calls.load(Ordering::SeqCst),
+                1,
+                "fallback bypassed the budget ({budget_line})"
+            );
+            let attempts_count = db_call(&db_path, |connection| {
+                let count: i64 =
+                    connection.query_row("SELECT count(*) FROM attempts", [], |row| row.get(0))?;
+                Ok(count)
+            })
+            .await
+            .unwrap();
+            assert_eq!(attempts_count, 1);
+        }
     }
 
     /// A run started under tight limits: three pending payloads, the daily
