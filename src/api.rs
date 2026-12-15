@@ -312,6 +312,7 @@ pub fn create_app_with_state(options: AppOptions) -> (Router, AppState) {
         .route("/api/access/users", get(access_users))
         .route("/api/access/grant", post(access_grant))
         .route("/api/access/revoke", post(access_revoke))
+        .route("/api/admin/stats", get(admin_stats))
         .route("/", get(index))
         .route("/assets/{*asset}", get(asset));
     let router = match state.mode {
@@ -488,8 +489,24 @@ async fn telegram_security(
     response
 }
 
-async fn healthz(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({"ok": true, "mode": state.mode.as_str()}))
+async fn healthz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
+    let db_ok = service::db_call(&state.db_path, |connection| {
+        connection.query_row("SELECT 1", [], |_| Ok(()))?;
+        Ok(())
+    })
+    .await
+    .is_ok();
+    if db_ok {
+        (
+            StatusCode::OK,
+            Json(json!({"ok": true, "mode": state.mode.as_str(), "db": "ok"})),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok": false, "mode": state.mode.as_str(), "db": "error"})),
+        )
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -699,6 +716,76 @@ async fn suggest_category(Query(query): Query<SuggestQuery>) -> Json<Value> {
         })),
         None => Json(json!({"category_id": null})),
     }
+}
+
+/// Service health for the owner: watches, queues, AI attempts and outbox.
+async fn admin_stats(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&state, &context)?;
+    let stats = service::db_call(&state.db_path, |connection| {
+        let mut outbox = serde_json::Map::new();
+        {
+            let mut statement = connection
+                .prepare("SELECT status, count(*) FROM telegram_outbox GROUP BY status")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (status, count) = row?;
+                outbox.insert(status, json!(count));
+            }
+        }
+        let mut runs = serde_json::Map::new();
+        {
+            let mut statement =
+                connection.prepare("SELECT status, count(*) FROM runs GROUP BY status")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (status, count) = row?;
+                runs.insert(status, json!(count));
+            }
+        }
+        let today = chrono::Utc::now()
+            .date_naive()
+            .format("%Y-%m-%d")
+            .to_string();
+        let attempts_today: i64 = connection.query_row(
+            "SELECT count(*) FROM attempts WHERE started_at>=?",
+            [&today],
+            |row| row.get(0),
+        )?;
+        let pending_queue: i64 = connection.query_row(
+            "SELECT count(*) FROM run_items WHERE analysis_input IS NOT NULL AND result IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        let watches: Vec<Value> = storage::active_watches(connection)?
+            .into_iter()
+            .map(|watch| {
+                json!({
+                    "owner_user_id": watch.owner_user_id,
+                    "run_id": watch.run_id,
+                    "interval_seconds": watch.interval_seconds,
+                    "last_cycle_at": watch.last_cycle_at,
+                    "next_cycle_at": watch.next_cycle_at,
+                    "last_error": watch.last_error,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "outbox": outbox,
+            "runs": runs,
+            "attempts_today": attempts_today,
+            "pending_queue": pending_queue,
+            "active_watches": watches,
+        }))
+    })
+    .await?;
+    Ok(Json(stats))
 }
 
 async fn access_users(
@@ -1282,7 +1369,9 @@ async fn listings(
         clarify_only: query.verdict.is_some(),
     };
     let rows = service::db_call(&state.db_path, move |connection| {
-        Ok(storage::listing_rows(connection, &request)?)
+        let mut rows = storage::listing_rows(connection, &request)?;
+        storage::enrich_listing_rows(connection, &mut rows)?;
+        Ok(rows)
     })
     .await?;
     Ok(Json(rows))

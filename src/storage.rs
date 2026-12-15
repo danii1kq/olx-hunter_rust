@@ -13,7 +13,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::config::Config;
-use crate::listing::{Listing, matches_query, olx_id};
+use crate::listing::{Listing, olx_id};
 use sha2::{Digest, Sha256};
 
 pub const SCHEMA_VERSION: i64 = 8;
@@ -1332,6 +1332,11 @@ pub struct ListingRow {
     pub reason: Option<String>,
     pub included: bool,
     pub favorite: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub market: Option<crate::market::MarketStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price_drop_percent: Option<i64>,
+    pub is_new: bool,
 }
 
 /// Ordering options for the listing feed.
@@ -1515,7 +1520,84 @@ fn listing_row_from(row: &Row<'_>) -> rusqlite::Result<ListingRow> {
         reason: row.get(4)?,
         included: row.get::<_, i64>(5)? != 0,
         favorite: row.get::<_, i64>(6)? != 0,
+        market: None,
+        price_drop_percent: None,
+        is_new: false,
     })
+}
+
+/// Adds market comparison, price-drop and freshness badges to a feed page.
+pub fn enrich_listing_rows(connection: &Connection, rows: &mut [ListingRow]) -> StorageResult<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let snapshots = market_snapshots(connection)?;
+    let index = crate::market::MarketIndex::from_snapshots(&snapshots);
+    let mut configs: std::collections::HashMap<i64, Option<Config>> =
+        std::collections::HashMap::new();
+    for row in rows {
+        let title = row
+            .listing
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let url = row
+            .listing
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let price = row.listing.get("price_kzt").and_then(Value::as_i64);
+        let attributes = row
+            .listing
+            .get("attributes")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let run_id = row.run_id;
+        let config = configs
+            .entry(run_id)
+            .or_insert_with(|| {
+                find_run(connection, run_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|run| Config::from_profile_json(&run.profile).ok())
+            })
+            .clone();
+        if let Some(config) = config {
+            row.market = index.stats_for(&config.city, &config.query, &title, &attributes, &url);
+        }
+        let listing_id = row.id;
+        let previous_price: Option<Option<i64>> = connection
+            .query_row(
+                "SELECT price_kzt FROM listing_history
+                 WHERE listing_id=? AND id < (SELECT max(id) FROM listing_history WHERE listing_id=?)
+                 ORDER BY id DESC LIMIT 1",
+                params![listing_id, listing_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let (Some(Some(previous)), Some(current)) = (previous_price, price)
+            && previous > current
+            && previous > 0
+        {
+            row.price_drop_percent = Some((previous - current) * 100 / previous);
+        }
+        let first_seen: Option<String> = connection
+            .query_row(
+                "SELECT first_seen FROM listings WHERE id=?",
+                [listing_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(first_seen) = first_seen
+            && let Ok(date) = chrono::DateTime::parse_from_rfc3339(&first_seen)
+        {
+            row.is_new = Utc::now() - date.with_timezone(&Utc) < chrono::Duration::hours(48);
+        }
+    }
+    Ok(())
 }
 
 /// Toggles a favorite. In Telegram mode (`owner` set) favorites are
