@@ -62,10 +62,18 @@ pub fn server_model_limits() -> (u32, u32) {
 /// treated as exceeding the limit, not as a bypass). Local runs (no
 /// owner) keep whatever their config file says.
 pub fn apply_server_model_limits(owner_user_id: Option<i64>, config: &mut crate::config::Config) {
+    apply_model_limits(owner_user_id, config, &env_unlimited_ids());
+}
+
+pub(crate) fn apply_model_limits(
+    owner_user_id: Option<i64>,
+    config: &mut crate::config::Config,
+    unlimited: &[i64],
+) {
     let Some(user_id) = owner_user_id else {
         return;
     };
-    if env_unlimited_ids().contains(&user_id) {
+    if unlimited.contains(&user_id) {
         config.ai.max_per_run = 0;
         config.ai.max_per_day = 0;
         return;

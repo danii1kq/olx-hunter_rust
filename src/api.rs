@@ -1525,16 +1525,14 @@ async fn listings(
     }
     let requested_limit = query.limit.unwrap_or(200).clamp(1, 500);
     let requested_offset = query.offset.unwrap_or(0).max(0);
-    // Price-drop and freshness badges are derived from history and
-    // first_seen during enrichment, so fetch the bounded candidate window
-    // and paginate after applying those filters.
-    let extra_filter = query.price_drop || query.new;
     let request = storage::ListingQuery {
         run_id: query.run_id,
         favorites: query.favorites,
         included_only: query.included,
-        limit: if extra_filter { 500 } else { requested_limit },
-        offset: if extra_filter { 0 } else { requested_offset },
+        limit: requested_limit,
+        offset: requested_offset,
+        only_new: query.new,
+        price_drop: query.price_drop,
         sort: query
             .sort
             .as_deref()
@@ -1549,30 +1547,9 @@ async fn listings(
         min_score: query.min_score,
     };
     let rows = service::db_call(&state.db_path, move |connection| {
-        let mut rows = storage::listing_rows(connection, &request)?;
-        storage::enrich_listing_rows(connection, &mut rows, owner)?;
-        Ok(rows)
+        Ok(storage::listing_feed(connection, &request)?)
     })
     .await?;
-    let rows: Vec<storage::ListingRow> = if extra_filter {
-        let filtered = rows.into_iter().filter(|row| {
-            (!query.price_drop || row.price_drop_percent.unwrap_or(0) > 0)
-                && (!query.new || row.is_new)
-        });
-        let mut result = Vec::new();
-        for (index, row) in filtered.enumerate() {
-            if (index as i64) < requested_offset {
-                continue;
-            }
-            if result.len() >= requested_limit as usize {
-                break;
-            }
-            result.push(row);
-        }
-        result
-    } else {
-        rows
-    };
     Ok(Json(rows))
 }
 

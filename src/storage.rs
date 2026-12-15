@@ -1575,6 +1575,8 @@ pub struct ListingQuery {
     pub min_price_kzt: Option<i64>,
     pub max_price_kzt: Option<i64>,
     pub clarify_only: bool,
+    pub only_new: bool,
+    pub price_drop: bool,
     pub condition: Option<String>,
     pub min_score: Option<u8>,
 }
@@ -1593,6 +1595,8 @@ impl Default for ListingQuery {
             min_price_kzt: None,
             max_price_kzt: None,
             clarify_only: false,
+            only_new: false,
+            price_drop: false,
             condition: None,
             min_score: None,
         }
@@ -1605,6 +1609,7 @@ pub fn listing_rows(
     connection: &Connection,
     query: &ListingQuery,
 ) -> StorageResult<Vec<ListingRow>> {
+    let by_badge = query.only_new || query.price_drop;
     let limit = query.limit.clamp(1, 500);
     let offset = query.offset.max(0);
     let (source, run_id, order_by) = if query.favorites {
@@ -1717,14 +1722,48 @@ pub fn listing_rows(
         query.min_price_kzt,
         query.max_price_kzt,
         query.clarify_only,
-        limit,
-        offset,
+        if by_badge { -1 } else { limit },
+        if by_badge { 0 } else { offset },
         condition_mode,
         min_score
     ])?;
     let mut result = Vec::new();
-    while let Some(row) = rows.next()? {
-        result.push(listing_row_from(row)?);
+    if !by_badge {
+        while let Some(row) = rows.next()? {
+            result.push(listing_row_from(row)?);
+        }
+        return Ok(result);
+    }
+
+    // Keep one ordered cursor. Apply the same owner-scoped badges as the UI
+    // before counting matches toward the page, without loading the whole run.
+    let mut skip = offset;
+    let mut batch = Vec::with_capacity(256);
+    let now = Utc::now();
+    loop {
+        while batch.len() < 256 {
+            let Some(row) = rows.next()? else { break };
+            batch.push(listing_row_from(row)?);
+        }
+        if batch.is_empty() {
+            break;
+        }
+        add_badges(connection, &mut batch, query.owner_user_id, now)?;
+        for row in batch.drain(..) {
+            if (query.only_new && !row.is_new)
+                || (query.price_drop && row.price_drop_percent.unwrap_or(0) <= 0)
+            {
+                continue;
+            }
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            result.push(row);
+            if result.len() == limit as usize {
+                return Ok(result);
+            }
+        }
     }
     Ok(result)
 }
@@ -1747,6 +1786,19 @@ fn listing_row_from(row: &Row<'_>) -> rusqlite::Result<ListingRow> {
     })
 }
 
+/// Load market comparisons only for the requested page.
+pub fn listing_feed(
+    connection: &Connection,
+    query: &ListingQuery,
+) -> StorageResult<Vec<ListingRow>> {
+    let mut rows = listing_rows(connection, query)?;
+    if !query.only_new && !query.price_drop {
+        add_badges(connection, &mut rows, query.owner_user_id, Utc::now())?;
+    }
+    add_market(connection, &mut rows)?;
+    Ok(rows)
+}
+
 /// Adds market comparison, price-drop and freshness badges to a feed page.
 /// `owner` scopes price history to the caller's own runs.
 pub fn enrich_listing_rows(
@@ -1754,10 +1806,20 @@ pub fn enrich_listing_rows(
     rows: &mut [ListingRow],
     owner: Option<i64>,
 ) -> StorageResult<()> {
+    add_badges(connection, rows, owner, Utc::now())?;
+    add_market(connection, rows)
+}
+
+fn add_badges(
+    connection: &Connection,
+    rows: &mut [ListingRow],
+    owner: Option<i64>,
+    now: chrono::DateTime<Utc>,
+) -> StorageResult<()> {
     if rows.is_empty() {
         return Ok(());
     }
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     // Fetch the two latest owner-scoped prices and first_seen in two bulk
     // queries instead of two queries per card.
     let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
@@ -1803,6 +1865,31 @@ pub fn enrich_listing_rows(
             first_seen_map.insert(row.get(0)?, row.get(1)?);
         }
     }
+    for row in rows {
+        let price = row.listing.get("price_kzt").and_then(Value::as_i64);
+        let prices = history.get(&row.id).cloned().unwrap_or_default();
+        let previous = match (prices.first().copied(), prices.get(1).copied(), price) {
+            (Some(latest), Some(previous), Some(current)) if latest == current => Some(previous),
+            (Some(latest), _, Some(current)) if latest != current => Some(latest),
+            _ => None,
+        };
+        if let (Some(previous), Some(current)) = (previous, price)
+            && previous > current
+            && previous > 0
+        {
+            row.price_drop_percent = Some((previous - current) * 100 / previous);
+        }
+        if let Some(first_seen) = first_seen_map.get(&row.id)
+            && let Ok(date) = chrono::DateTime::parse_from_rfc3339(first_seen)
+        {
+            row.is_new = now - date.with_timezone(&Utc) < chrono::Duration::hours(48);
+        }
+    }
+    Ok(())
+}
+
+fn add_market(connection: &Connection, rows: &mut [ListingRow]) -> StorageResult<()> {
+    use std::collections::{HashMap, HashSet};
     let mut configs: HashMap<i64, Option<Config>> = HashMap::new();
     let mut lazy_index: Option<crate::market::MarketIndex> = None;
     let mut seen_ids: HashSet<i64> = HashSet::new();
@@ -1849,24 +1936,6 @@ pub fn enrich_listing_rows(
                         index.stats_for(&config.city, &config.query, &title, &attributes, &url);
                 }
             }
-        }
-        let price = row.listing.get("price_kzt").and_then(Value::as_i64);
-        let prices = history.get(&row.id).cloned().unwrap_or_default();
-        let previous = match (prices.first().copied(), prices.get(1).copied(), price) {
-            (Some(latest), Some(previous), Some(current)) if latest == current => Some(previous),
-            (Some(latest), _, Some(current)) if latest != current => Some(latest),
-            _ => None,
-        };
-        if let (Some(previous), Some(current)) = (previous, price)
-            && previous > current
-            && previous > 0
-        {
-            row.price_drop_percent = Some((previous - current) * 100 / previous);
-        }
-        if let Some(first_seen) = first_seen_map.get(&row.id)
-            && let Ok(date) = chrono::DateTime::parse_from_rfc3339(first_seen)
-        {
-            row.is_new = Utc::now() - date.with_timezone(&Utc) < chrono::Duration::hours(48);
         }
     }
     Ok(())
@@ -3787,6 +3856,43 @@ mod tests {
         sync_history_result(&connection, run_id, listing_id, Some("{}"), true).unwrap();
         let points = listing_price_history(&connection, listing_id, None).unwrap();
         assert!(points.last().unwrap().included);
+    }
+
+    #[test]
+    fn badge_filters_paginate_past_500_candidates() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let connection = connect(&path).unwrap();
+        connection.execute_batch(
+            "INSERT INTO runs(id, started_at, status, profile, owner_user_id)
+             VALUES (1, '2026-01-01', 'completed', '{}', 10), (2, '2026-01-01', 'completed', '{}', 20);
+             WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<504)
+             INSERT INTO listings(id, url, first_seen, last_seen)
+             SELECT n, 'item/'||n, CASE WHEN n <= 3 THEN strftime('%Y-%m-%dT%H:%M:%SZ','now')
+                 ELSE '2020-01-01T00:00:00Z' END, '2026-01-01' FROM ids;
+             INSERT INTO run_items(run_id, listing_id, snapshot)
+             SELECT 1, id, json_object('price_kzt',90) FROM listings;
+             INSERT INTO listing_history(listing_id, run_id, price_kzt, recorded_at, snapshot)
+             VALUES (1,1,100,'2026-01-01','{}'), (2,1,100,'2026-01-01','{}'), (3,2,200,'2026-01-01','{}');"
+        ).unwrap();
+        let mut query = ListingQuery {
+            owner_user_id: Some(10),
+            run_id: Some(1),
+            only_new: true,
+            limit: 1,
+            ..Default::default()
+        };
+        let page = |q: &ListingQuery| listing_feed(&connection, q).unwrap();
+        assert_eq!(page(&query)[0].id, 3);
+        query.price_drop = true;
+        let first = page(&query);
+        assert_eq!(first[0].id, 2);
+        assert_eq!(first[0].price_drop_percent, Some(10));
+        query.offset = 1;
+        assert_eq!(page(&query)[0].id, 1);
+        query.only_new = false;
+        query.offset = 2;
+        assert!(page(&query).is_empty());
     }
 
     #[test]

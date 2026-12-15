@@ -1586,6 +1586,25 @@ pub async fn resume_analysis(
     analyser: Arc<dyn Analyser>,
     progress: Option<ProgressFn>,
 ) -> Result<(bool, Option<String>), ServiceError> {
+    resume_with_exemptions(
+        db_path,
+        run_id,
+        retry_failed,
+        analyser,
+        progress,
+        crate::telegram::env_unlimited_ids(),
+    )
+    .await
+}
+
+async fn resume_with_exemptions(
+    db_path: PathBuf,
+    run_id: i64,
+    retry_failed: bool,
+    analyser: Arc<dyn Analyser>,
+    progress: Option<ProgressFn>,
+    unlimited: Vec<i64>,
+) -> Result<(bool, Option<String>), ServiceError> {
     let progress = progress.unwrap_or_else(no_progress);
     let _lock = ScanLock::acquire(&db_path.parent().unwrap_or(Path::new(".")).join("scan.lock"))?;
     let (config, ids, owner_user_id) = db_call(&db_path, move |connection| {
@@ -1595,7 +1614,7 @@ pub async fn resume_analysis(
         // Runs started before unlimited was granted (or before server-side
         // limits) still carry old budgets in their stored profile; apply
         // the current server-managed limits, keeping unlimited exemptions.
-        crate::telegram::apply_server_model_limits(run.owner_user_id, &mut config);
+        crate::telegram::apply_model_limits(run.owner_user_id, &mut config, &unlimited);
         if let Some(retry_at) = &run.analysis_retry_at
             && let Ok(retry_at) = DateTime::parse_from_rfc3339(retry_at)
             && retry_at.with_timezone(&Utc) > Utc::now()
@@ -2066,11 +2085,8 @@ mod tests {
         .await
         .unwrap();
         let mock = analyser();
-        // SAFETY: only this test (owner 42) depends on the variable; the
-        // limited-owner test uses 43, which is never listed here.
-        unsafe { std::env::set_var("UNLIMITED_TELEGRAM_IDS", "42") };
-        let outcome = resume_analysis(db_path.clone(), run_id, false, mock.clone(), None).await;
-        unsafe { std::env::remove_var("UNLIMITED_TELEGRAM_IDS") };
+        let outcome =
+            resume_with_exemptions(db_path, run_id, false, mock.clone(), None, vec![42]).await;
         let (partial, _) = outcome.unwrap();
         assert!(!partial);
         assert_eq!(mock.calls.load(Ordering::SeqCst), 3);
@@ -2082,10 +2098,8 @@ mod tests {
         let db_path = dir.path().join("data/hunter.sqlite3");
         prepare_database(db_path.clone(), false).await.unwrap();
         let run_id = seed_limited_run(&db_path, 42).await;
-        // SAFETY: owner 42 is only used by unlimited tests here.
-        unsafe { std::env::set_var("UNLIMITED_TELEGRAM_IDS", "42") };
-        let result = resume_analysis(db_path, run_id, false, analyser(), None).await;
-        unsafe { std::env::remove_var("UNLIMITED_TELEGRAM_IDS") };
+        let result =
+            resume_with_exemptions(db_path, run_id, false, analyser(), None, vec![42]).await;
         let error = result.unwrap_err().to_string();
         assert!(error.contains("ограничивает запросы"), "{error}");
     }
