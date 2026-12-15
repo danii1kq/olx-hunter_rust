@@ -131,8 +131,12 @@ pub fn photo_caption(item: &NotifyItem) -> String {
     if let Some(market) = &item.market {
         let scope_note = market.scope_label();
         caption.push_str(&format!(
-            "\n📊 Медиана {scope_note}: ~{} ₸ ({}–{}, выборка {})",
-            market.median, market.low, market.high, market.count
+            "\n📊 Медиана {scope_note}: ~{} ₸ ({}–{}, выборка {}, сопоставимость {})",
+            market.median,
+            market.low,
+            market.high,
+            market.count,
+            market.comparability_label()
         ));
         if let Some(price) = item.price_kzt
             && market.median > 0
@@ -197,8 +201,10 @@ fn telegram_item_block(item: &NotifyItem) -> String {
     }
     if let Some(market) = &item.market {
         block.push_str(&format!(
-            "\n  Медиана по региону: ~{} ₸ (выборка {})",
-            market.median, market.count
+            "\n  Медиана по региону: ~{} ₸ (выборка {}, сопоставимость {})",
+            market.median,
+            market.count,
+            market.comparability_label()
         ));
     }
     block
@@ -321,6 +327,7 @@ async fn fill_market(db_path: &Path, run_id: i64, items: &mut [NotifyItem]) {
                 &config.query,
                 &item.title,
                 &item.attributes,
+                &item.url,
             )?;
             stats.push(market_stats_min(&prices, scope, min_count));
         }
@@ -411,6 +418,7 @@ pub async fn deliver_outbox(db_path: &Path, run_id_filter: Option<i64>) -> Resul
                         &config.query,
                         &item.title,
                         &item.attributes,
+                        &item.url,
                     )?;
                     item.market = market_stats_min(&prices, scope, min_count);
                 }
@@ -731,6 +739,7 @@ mod tests {
             high: 110_000,
             count: 12,
             scope: "spec".into(),
+            comparability: "medium".into(),
         });
         sample.summary = "Проверить состояние".into();
         for (text, expected) in [

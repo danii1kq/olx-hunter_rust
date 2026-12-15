@@ -520,6 +520,7 @@ async fn store_listing(
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             let title = listing.title.clone();
+            let url = listing.url.clone();
             let (prices, scope, min_count) = db_call(db_path, move |connection| {
                 Ok(storage::market_sample(
                     connection,
@@ -527,6 +528,7 @@ async fn store_listing(
                     &query,
                     &title,
                     &attributes,
+                    &url,
                 )?)
             })
             .await?;
@@ -534,6 +536,15 @@ async fn store_listing(
                 prepared["criteria"]["market_price_kzt"] = serde_json::json!(stats.median);
                 prepared["criteria"]["market_scope"] = serde_json::json!(stats.scope);
                 prepared["criteria"]["market_sample"] = serde_json::json!(stats.count);
+                prepared["criteria"]["market_comparability"] =
+                    serde_json::json!(stats.comparability);
+            } else {
+                // Explicitly tell the model there is no reliable local anchor
+                // instead of silently omitting the field.
+                prepared["criteria"]["market_price_kzt"] = Value::Null;
+                prepared["criteria"]["market_scope"] = serde_json::json!("insufficient");
+                prepared["criteria"]["market_note"] =
+                    serde_json::json!("недостаточно похожих объявлений для надёжного ориентира");
             }
         }
         let key = cache_key(&prepared, &config.ai.model);
@@ -1596,10 +1607,15 @@ mod tests {
                 } else {
                     Ok(Analysis {
                         score: 8,
+                        confidence: Some(8),
                         summary: "Проверить".into(),
                         pros: vec![],
                         risks: vec![],
                         verdict: Verdict::Inspect,
+                        matched_requirements: vec![],
+                        missing_information: vec![],
+                        questions_to_seller: vec![],
+                        photo_findings: vec![],
                     })
                 }
             })

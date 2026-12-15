@@ -19,6 +19,8 @@ pub struct MarketStats {
     /// `model_city`, `spec_city`, `brand_city`, `city`, their `_country`
     /// counterparts, or `country`.
     pub scope: String,
+    /// `high` (same model), `medium` (specs/brand) or `low` (query pool).
+    pub comparability: String,
 }
 
 impl MarketStats {
@@ -33,6 +35,64 @@ impl MarketStats {
             _ => "по запросу по Казахстану",
         }
     }
+
+    pub fn comparability_label(&self) -> &'static str {
+        match self.comparability.as_str() {
+            "high" => "высокая",
+            "medium" => "средняя",
+            _ => "низкая",
+        }
+    }
+}
+
+fn comparability_for(scope: &str) -> &'static str {
+    match scope {
+        "model_city" | "model_country" => "high",
+        "spec_city" | "spec_country" | "brand_city" | "brand_country" => "medium",
+        _ => "low",
+    }
+}
+
+/// Modification tokens that distinguish variants of the same model:
+/// iPhone 14 vs 14 Pro Max, Galaxy S23 vs S23 Ultra, etc.
+pub fn model_modifiers(title: &str) -> Vec<String> {
+    const MODIFIERS: &[(&str, &str)] = &[
+        ("pro", "pro"),
+        ("про", "pro"),
+        ("max", "max"),
+        ("макс", "max"),
+        ("plus", "plus"),
+        ("плюс", "plus"),
+        ("mini", "mini"),
+        ("мини", "mini"),
+        ("ultra", "ultra"),
+        ("ультра", "ultra"),
+        ("se", "se"),
+        ("lite", "lite"),
+        ("лайт", "lite"),
+        ("fe", "fe"),
+        ("air", "air"),
+        ("note", "note"),
+        ("fold", "fold"),
+        ("flip", "flip"),
+        ("neo", "neo"),
+        ("touch", "touch"),
+        ("edge", "edge"),
+        ("gt", "gt"),
+        ("rs", "rs"),
+    ];
+    let mut found: Vec<String> = crate::listing::query_tokens(title)
+        .into_iter()
+        .filter_map(|token| {
+            MODIFIERS
+                .iter()
+                .find(|(word, _)| *word == token)
+                .map(|(_, normalized)| (*normalized).to_string())
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    found
 }
 
 /// Brand tokens seen in OLX titles, mapped to a normalized brand id.
@@ -164,6 +224,7 @@ pub fn market_stats_min(prices: &[i64], scope: &str, min_count: usize) -> Option
         high: percentile(&filtered, 0.75),
         count: filtered.len(),
         scope: scope.to_string(),
+        comparability: comparability_for(scope).to_string(),
     })
 }
 
@@ -231,6 +292,18 @@ mod tests {
         let stats = market_stats_min(&prices, "model_city", 8).unwrap();
         assert_eq!(stats.count, 8);
         assert_eq!(stats.scope_label(), "той же модели в вашем городе");
+    }
+
+    #[test]
+    fn modifiers_distinguish_model_variants() {
+        assert_eq!(model_modifiers("iPhone 14 Pro Max"), vec!["max", "pro"]);
+        assert_eq!(model_modifiers("Айфон 14 про макс"), vec!["max", "pro"]);
+        assert!(model_modifiers("Galaxy S23").is_empty());
+        assert_eq!(model_modifiers("Galaxy S23 Ultra"), vec!["ultra"]);
+        let stats = market_stats(&[100; 10], "model_city").unwrap();
+        assert_eq!(stats.comparability_label(), "высокая");
+        let stats = market_stats(&[100; 10], "city").unwrap();
+        assert_eq!(stats.comparability_label(), "низкая");
     }
 
     #[test]

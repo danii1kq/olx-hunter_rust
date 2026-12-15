@@ -1711,6 +1711,7 @@ pub fn market_sample(
     query: &str,
     target_title: &str,
     target_attributes: &serde_json::Map<String, Value>,
+    exclude_url: &str,
 ) -> StorageResult<(Vec<i64>, &'static str, usize)> {
     let mut statement = connection.prepare(
         "SELECT i.snapshot FROM run_items i JOIN listings l ON l.id=i.listing_id
@@ -1729,6 +1730,12 @@ pub fn market_sample(
     let spec_eligible = effective.len() >= 2;
     let target_brand = crate::market::brand_of(target_title, target_attributes);
     let target_model = crate::market::model_token(target_title);
+    let target_modifiers = crate::market::model_modifiers(target_title);
+    let target_state = target_attributes
+        .get("state")
+        .and_then(Value::as_str)
+        .map(str::to_lowercase);
+    let freshness_cutoff = Utc::now() - chrono::Duration::days(30);
     let mut model_city = Vec::new();
     let mut spec_city = Vec::new();
     let mut brand_city = Vec::new();
@@ -1745,6 +1752,23 @@ pub fn market_sample(
             .and_then(Value::as_bool)
             .is_some_and(|eligible| !eligible)
         {
+            continue;
+        }
+        // Never compare the listing with itself or with stale market data.
+        if !exclude_url.is_empty()
+            && snapshot
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|url| url == exclude_url)
+        {
+            continue;
+        }
+        let published_at = snapshot
+            .get("published_at")
+            .and_then(Value::as_str)
+            .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+            .map(|date| date.with_timezone(&Utc));
+        if !published_at.is_some_and(|date| date >= freshness_cutoff) {
             continue;
         }
         let title = snapshot
@@ -1766,18 +1790,30 @@ pub fn market_sample(
             .and_then(Value::as_str)
             .is_some_and(|candidate| candidate.to_lowercase() == city.to_lowercase());
         let attributes = snapshot.get("attributes").and_then(Value::as_object);
+        let attrs_ref = attributes.unwrap_or(&empty_attrs);
+        let candidate_state = attrs_ref
+            .get("state")
+            .and_then(Value::as_str)
+            .map(str::to_lowercase);
+        let same_state = match &target_state {
+            Some(state) => candidate_state.as_deref() == Some(state.as_str()),
+            None => true,
+        };
         let matches_spec = spec_eligible
             && effective.iter().all(|(key, value)| {
-                attributes
-                    .and_then(|attrs| attrs.get(key.as_str()))
+                attrs_ref
+                    .get(key.as_str())
                     .is_some_and(|candidate| candidate == *value)
             });
-        let attrs_ref = attributes.unwrap_or(&empty_attrs);
         let is_brand = target_brand.is_some()
             && crate::market::brand_of(title, attrs_ref).as_deref() == target_brand.as_deref();
         let is_model = is_brand
             && target_model.is_some()
-            && crate::market::model_token(title).as_deref() == target_model.as_deref();
+            && crate::market::model_token(title).as_deref() == target_model.as_deref()
+            && crate::market::model_modifiers(title) == target_modifiers;
+        if !same_state {
+            continue;
+        }
         country_all.push(price);
         if matches_spec {
             spec_country.push(price);
@@ -2278,7 +2314,7 @@ mod tests {
         let run_id = start_run(&mut connection, &config, None).unwrap();
         for index in 0..9 {
             let mut item = listing(100 + index);
-            item.title = format!("iPhone 12 128GB {index}");
+            item.title = format!("iPhone 12 Pro Max 128GB {index}");
             item.price_kzt = Some(110_000 + index * 2_000);
             save_item(&mut connection, run_id, &item, None, None, None, false).unwrap();
         }
@@ -2294,6 +2330,7 @@ mod tests {
             "телефон",
             "iPhone 12 Pro Max 256 GB",
             &serde_json::Map::new(),
+            "",
         )
         .unwrap();
         assert_eq!(scope, "model_city");
