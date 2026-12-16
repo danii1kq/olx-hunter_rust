@@ -15,14 +15,14 @@ use serde_json::Value;
 use crate::listing::{Listing, query_tokens};
 
 static SLASH_MEMORY_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(\d{1,2})\s*(?:/|\+|плюс)\s*(\d{2,4})\s*(?:gb|gv|гб|g|тб|tb)?")
+    Regex::new(r"(?i)(\d{1,2})\s*(?:/|\+|плюс)\s*(\d{2,4})\s*(?:gb|gv|гб|g|тб|tb)?\b")
         .expect("valid regex")
 });
 static STORAGE_UNIT_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)(\d{1,4})\s*(gb|gv|гб|тб|tb|g)\b").expect("valid regex"));
 static RAM_UNIT_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?i)(?:(\d{1,3})\s*(?:gb|гб)\s*(?:ram|озу|оператив\w*)|(?:ram|озу|оператив\w*)\s*[:\-]?\s*(\d{1,3})\s*(?:gb|гб)?)",
+        r"(?i)(?:(\d{1,3})\s*[:\-]?\s*(?:gb|гб)\s*[:\-]?\s*(?:ram|озу|оператив\w*)|(?:ram|озу|оператив\w*)\s*[:\-]?\s*(\d{1,3})\s*(?:gb|гб)?)",
     )
     .expect("valid regex")
 });
@@ -286,6 +286,10 @@ fn condition_of(title: &str, attributes: &BTreeMap<String, Value>) -> Option<Str
 
 fn parse_storage_number(number: u32, unit: &str) -> Option<u32> {
     if number == 0 || number > 4096 {
+        return None;
+    }
+    // "2026г" is a year, not 2026 GB.
+    if (1900..=2100).contains(&number) && unit == "г" {
         return None;
     }
     if unit.starts_with('т') || unit.eq_ignore_ascii_case("tb") {
@@ -1718,6 +1722,24 @@ mod tests {
         assert_ne!(redmi4.model_key, redmi5.model_key);
         assert!(redmi4.variant.contains("4g"));
         assert!(redmi5.variant.contains("5g"));
+
+        // A year next to "г" and "32:GB:ОЗУ" must not be read as a
+        // 7/2026 GB config: the listing has no proven storage and is excluded.
+        let year_listing = recognize(&listing(
+            "Новый Сенсорный ThinkPad T14/ Ultra 7 / 2026г/ 32:GB:Озу",
+            serde_json::json!({"laptop_manufacturer": "Lenovo", "state": "Б/у"}),
+        ));
+        assert_eq!(year_listing.storage_gb, None);
+        assert_eq!(year_listing.ram_gb, Some(32));
+        assert_eq!(year_listing.generation.as_deref(), Some("t14"));
+        assert_eq!(year_listing.exclusion.as_deref(), Some("unknown_storage"));
+        assert!(
+            !year_listing
+                .model_key
+                .as_deref()
+                .unwrap_or_default()
+                .contains("2026")
+        );
     }
 
     #[test]
