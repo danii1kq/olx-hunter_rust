@@ -95,16 +95,178 @@ impl Drop for ScanLock {
     }
 }
 
+#[cfg(not(test))]
+const DB_RETRY_DELAYS_MS: &[u64] = &[50, 100, 200, 400, 800, 1600];
+#[cfg(test)]
+const DB_RETRY_DELAYS_MS: &[u64] = &[5, 10, 20, 40, 80];
+
+#[derive(Default)]
+struct DbDiagnostics {
+    errors: AtomicU64,
+    retries: AtomicU64,
+    max_ms: AtomicU64,
+    last_error: Mutex<Option<String>>,
+}
+
+static DB_DIAGNOSTICS_BY_PATH: once_cell::sync::Lazy<Mutex<HashMap<PathBuf, Arc<DbDiagnostics>>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
+static DB_QUEUES: once_cell::sync::Lazy<AsyncMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> =
+    once_cell::sync::Lazy::new(|| AsyncMutex::new(HashMap::new()));
+
+fn diagnostics_for(path: &Path) -> Arc<DbDiagnostics> {
+    let mut map = DB_DIAGNOSTICS_BY_PATH.lock().expect("db diagnostics mutex");
+    map.entry(path.to_path_buf())
+        .or_insert_with(|| Arc::new(DbDiagnostics::default()))
+        .clone()
+}
+
+async fn db_queue(path: &Path) -> Arc<AsyncMutex<()>> {
+    let key = path.to_path_buf();
+    let mut queues = DB_QUEUES.lock().await;
+    queues
+        .entry(key)
+        .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+        .clone()
+}
+
+fn sqlite_busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(code, _)
+            if matches!(
+                code.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+pub(crate) fn is_transient_db_error(error: &ServiceError) -> bool {
+    match error {
+        ServiceError::Sqlite(error) => sqlite_busy(error),
+        ServiceError::Storage(StorageError::Sqlite(error)) => sqlite_busy(error),
+        ServiceError::Message(message) => {
+            let lowered = message.to_lowercase();
+            lowered.contains("database is locked")
+                || lowered.contains("database table is locked")
+                || lowered.contains("sqlite_busy")
+                || lowered.contains("sqlite_locked")
+        }
+        _ => false,
+    }
+}
+
+fn record_db_error(diagnostics: &DbDiagnostics, error: &ServiceError) {
+    diagnostics.errors.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut last) = diagnostics.last_error.lock() {
+        *last = Some(error.to_string());
+    }
+}
+
+fn record_db_duration(diagnostics: &DbDiagnostics, ms: u64) {
+    let mut current = diagnostics.max_ms.load(Ordering::Relaxed);
+    while ms > current {
+        match diagnostics.max_ms.compare_exchange_weak(
+            current,
+            ms,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(value) => current = value,
+        }
+    }
+}
+
+/// Snapshot of SQLite contention diagnostics for one database path.
+pub fn db_diagnostics_for(path: &Path) -> Value {
+    json_diagnostics(&diagnostics_for(path))
+}
+
+/// Snapshot of SQLite contention diagnostics for the admin panel and tests.
+pub fn db_diagnostics() -> Value {
+    let map = DB_DIAGNOSTICS_BY_PATH.lock().expect("db diagnostics mutex");
+    let mut errors = 0u64;
+    let mut retries = 0u64;
+    let mut max_ms = 0u64;
+    let mut last_error = None;
+    for diagnostics in map.values() {
+        errors += diagnostics.errors.load(Ordering::SeqCst);
+        retries += diagnostics.retries.load(Ordering::SeqCst);
+        max_ms = max_ms.max(diagnostics.max_ms.load(Ordering::Relaxed));
+        if let Ok(value) = diagnostics.last_error.lock()
+            && value.is_some()
+        {
+            last_error = value.clone();
+        }
+    }
+    serde_json::json!({
+        "errors": errors,
+        "retries": retries,
+        "max_ms": max_ms,
+        "last_error": last_error,
+    })
+}
+
+fn json_diagnostics(diagnostics: &DbDiagnostics) -> serde_json::Value {
+    let last_error = diagnostics
+        .last_error
+        .lock()
+        .ok()
+        .and_then(|value| value.clone());
+    serde_json::json!({
+        "errors": diagnostics.errors.load(Ordering::SeqCst),
+        "retries": diagnostics.retries.load(Ordering::SeqCst),
+        "max_ms": diagnostics.max_ms.load(Ordering::Relaxed),
+        "last_error": last_error,
+    })
+}
+
 /// Runs a short blocking database section on the blocking pool.
+///
+/// All application operations for one database path are serialized through a
+/// shared queue, and transient SQLITE_BUSY/SQLITE_LOCKED failures are retried
+/// with bounded exponential backoff. This makes concurrent scans, market
+/// refreshes, outbox workers and HTTP reads unable to starve each other.
 pub async fn db_call<T, F>(path: &Path, work: F) -> Result<T, ServiceError>
 where
     T: Send + 'static,
-    F: FnOnce(&mut Connection) -> Result<T, ServiceError> + Send + 'static,
+    F: FnMut(&mut Connection) -> Result<T, ServiceError> + Send + 'static,
 {
     let path = path.to_path_buf();
+    let diagnostics = diagnostics_for(&path);
+    let queue = db_queue(&path).await;
+    let _guard = queue.lock().await;
     tokio::task::spawn_blocking(move || {
-        let mut connection = storage::connect(&path)?;
-        work(&mut connection)
+        let mut work = work;
+        let mut retry_index = 0usize;
+        loop {
+            let started = Instant::now();
+            let outcome = (|| {
+                let mut connection = storage::connect(&path)?;
+                work(&mut connection)
+            })();
+            record_db_duration(&diagnostics, started.elapsed().as_millis() as u64);
+            match outcome {
+                Ok(value) => return Ok(value),
+                Err(error) => {
+                    if is_transient_db_error(&error) {
+                        record_db_error(&diagnostics, &error);
+                        if let Some(delay) = DB_RETRY_DELAYS_MS.get(retry_index) {
+                            retry_index += 1;
+                            diagnostics.retries.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(*delay));
+                            continue;
+                        }
+                    } else if matches!(
+                        error,
+                        ServiceError::Sqlite(_) | ServiceError::Storage(StorageError::Sqlite(_))
+                    ) {
+                        record_db_error(&diagnostics, &error);
+                    }
+                    return Err(error);
+                }
+            }
+        }
     })
     .await
     .map_err(|error| ServiceError::Message(format!("фоновая задача упала: {error}")))?
@@ -122,10 +284,8 @@ pub async fn prepare_database(path: PathBuf, recover: bool) -> Result<(), Servic
         false
     };
     if already_ready && !recover {
-        let backfill_path = path.clone();
-        db_call(&path, move |_| {
-            let mut connection = storage::connect(&backfill_path)?;
-            crate::market::ensure_market_backfill(&mut connection)?;
+        db_call(&path, move |connection| {
+            crate::market::ensure_market_backfill(connection)?;
             Ok(())
         })
         .await?;
@@ -140,10 +300,8 @@ pub async fn prepare_database(path: PathBuf, recover: bool) -> Result<(), Servic
                 Ok(())
             })
             .await?;
-            let backfill_path = path.clone();
-            db_call(&path, move |_| {
-                let mut connection = storage::connect(&backfill_path)?;
-                crate::market::ensure_market_backfill(&mut connection)?;
+            db_call(&path, move |connection| {
+                crate::market::ensure_market_backfill(connection)?;
                 Ok(())
             })
             .await?;
@@ -239,10 +397,8 @@ pub async fn run_scan(
         Ok(())
     })
     .await?;
-    let backfill_path = db_path.clone();
-    db_call(&db_path, move |_| {
-        let mut connection = storage::connect(&backfill_path)?;
-        crate::market::ensure_market_backfill(&mut connection)?;
+    db_call(&db_path, move |connection| {
+        crate::market::ensure_market_backfill(connection)?;
         Ok(())
     })
     .await?;
@@ -596,9 +752,12 @@ async fn flush_market_observations(db_path: &Path, batch: &mut Vec<Listing>) {
     }
     let db = db_path.to_path_buf();
     if let Err(error) = db_call(&db, move |connection| {
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for row in &rows {
-            storage::upsert_market_observation(connection, row)?;
+            storage::upsert_market_observation(&transaction, row)?;
         }
+        transaction.commit()?;
         Ok(())
     })
     .await
@@ -1487,6 +1646,50 @@ impl Default for WatchOptions {
     }
 }
 
+fn watch_retry_delay(interval: u64, failures: u32) -> std::time::Duration {
+    let seconds = (1u64 << failures.min(4)).min(interval.max(1)).max(1);
+    std::time::Duration::from_secs(seconds)
+}
+
+async fn wait_or_stop(stop: &CancellationToken, wait: std::time::Duration) {
+    tokio::select! {
+        _ = stop.cancelled() => {}
+        _ = tokio::time::sleep(wait) => {}
+    }
+}
+
+async fn record_watch_retry(
+    db_path: &Path,
+    owner_key: i64,
+    run_id: Option<i64>,
+    error: &str,
+    wait: std::time::Duration,
+) {
+    let now = Utc::now();
+    let cycle_at = now.to_rfc3339_opts(SecondsFormat::Micros, false);
+    let next_at = (now
+        + chrono::Duration::from_std(wait)
+            .unwrap_or_else(|_| chrono::Duration::seconds(wait.as_secs().max(1) as i64)))
+    .to_rfc3339_opts(SecondsFormat::Micros, false);
+    let db = db_path.to_path_buf();
+    let error = error.to_string();
+    let _ = db_call(&db, move |connection| {
+        storage::recover_scans(connection, None)?;
+        storage::update_watch_cycle(
+            connection,
+            owner_key,
+            run_id,
+            &cycle_at,
+            None,
+            Some(&next_at),
+            Some(&error),
+            "retrying",
+        )?;
+        Ok(())
+    })
+    .await;
+}
+
 /// Repeats scans in one run until `stop` is cancelled, persisting the
 /// watch state and cycle timestamps in SQLite so a server restart can
 /// restore it.
@@ -1545,6 +1748,9 @@ pub async fn run_watch(
     let error_text = result.as_ref().err().map(|error| error.to_string());
     let db = db_path;
     let _ = db_call(&db, move |connection| {
+        if status == "error" {
+            storage::recover_scans(connection, None)?;
+        }
         storage::set_watch_inactive(connection, owner_key, status, error_text.as_deref())?;
         Ok(())
     })
@@ -1568,6 +1774,7 @@ async fn watch_loop(
     let mut run_id: Option<i64> = options.initial_run_id;
     let mut first_cycle = true;
     let mut exit_status: &'static str = "stopped";
+    let mut db_failures: u32 = 0;
     while !stop.is_cancelled() {
         if first_cycle {
             first_cycle = false;
@@ -1601,10 +1808,28 @@ async fn watch_loop(
         // unlimited ones, and persists in runs.analysis_retry_at between
         // cycles: skip model work until the cooldown expires.
         if let Some(id) = run_id {
-            let retry_at = db_call(&db_path, move |connection| {
+            let retry_at = match db_call(&db_path, move |connection| {
                 Ok(storage::find_run(connection, id)?.and_then(|run| run.analysis_retry_at))
             })
-            .await?;
+            .await
+            {
+                Ok(value) => value,
+                Err(error) if is_transient_db_error(&error) => {
+                    db_failures += 1;
+                    let wait = watch_retry_delay(interval, db_failures);
+                    let message = format!("Временная ошибка базы данных: {error}");
+                    progress(Progress {
+                        phase: Some("watching".into()),
+                        run_id,
+                        error: Some(message.clone()),
+                        ..Default::default()
+                    });
+                    record_watch_retry(&db_path, owner_key, run_id, &message, wait).await;
+                    wait_or_stop(&stop, wait).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if let Some(retry_at) = retry_at
                 && let Ok(until) = DateTime::parse_from_rfc3339(&retry_at)
                 && until.with_timezone(&Utc) > Utc::now()
@@ -1666,11 +1891,30 @@ async fn watch_loop(
             None
         };
         if let Some(owner) = owner_user_id.filter(|_| !options.admin) {
-            let allowed = db_call(&db_path, move |connection| {
+            let allowed = match db_call(&db_path, move |connection| {
                 Ok(storage::telegram_user(connection, owner)?
                     .is_some_and(|user| user.access || crate::telegram::is_env_admin(user.user_id)))
             })
-            .await?;
+            .await
+            {
+                Ok(value) => value,
+                Err(error) if is_transient_db_error(&error) => {
+                    drop(permit);
+                    db_failures += 1;
+                    let wait = watch_retry_delay(interval, db_failures);
+                    let message = format!("Временная ошибка базы данных: {error}");
+                    progress(Progress {
+                        phase: Some("watching".into()),
+                        run_id,
+                        error: Some(message.clone()),
+                        ..Default::default()
+                    });
+                    record_watch_retry(&db_path, owner_key, run_id, &message, wait).await;
+                    wait_or_stop(&stop, wait).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if !allowed || stop.is_cancelled() {
                 drop(permit);
                 if !allowed {
@@ -1708,6 +1952,7 @@ async fn watch_loop(
         drop(permit);
         match outcome {
             Ok(outcome) => {
+                db_failures = 0;
                 run_id = Some(outcome.run_id);
                 let cycle_now = Utc::now();
                 let cycle_at = cycle_now.to_rfc3339_opts(SecondsFormat::Micros, false);
@@ -1751,6 +1996,20 @@ async fn watch_loop(
                 error: Some("Уже выполняется другое сканирование.".into()),
                 ..Default::default()
             }),
+            Err(error) if is_transient_db_error(&error) => {
+                db_failures += 1;
+                let wait = watch_retry_delay(interval, db_failures);
+                let message = format!("Временная ошибка базы данных: {error}");
+                progress(Progress {
+                    phase: Some("watching".into()),
+                    run_id,
+                    error: Some(message.clone()),
+                    ..Default::default()
+                });
+                record_watch_retry(&db_path, owner_key, run_id, &message, wait).await;
+                wait_or_stop(&stop, wait).await;
+                continue;
+            }
             Err(error) => return Err(error),
         }
         tokio::select! {
@@ -3084,7 +3343,7 @@ mod tests {
                     city: Some("Алматы".into()),
                     published_at: Some(Utc::now()),
                     description: "Телефон в хорошем состоянии".into(),
-                    attributes,
+                    attributes: attributes.clone(),
                     ..Default::default()
                 };
                 let target_id = storage::save_item(
@@ -3418,7 +3677,7 @@ mod tests {
             db_call(&db_path, move |connection| {
                 storage::upsert_market_observation(connection, &observation)?;
                 let run_id = storage::start_run(connection, &config(), None)?;
-                let mut first = reusable;
+                let mut first = reusable.clone();
                 first.description.clear();
                 let first_id = storage::save_item(
                     connection,
@@ -3654,5 +3913,231 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stale, 1, "market change must mark the AI answer stale");
+    }
+
+    struct CycleCollector {
+        calls: AtomicUsize,
+        stop: CancellationToken,
+        stop_at: usize,
+    }
+
+    impl Collector for CycleCollector {
+        fn collect(
+            &self,
+            _config: Config,
+            _options: CollectOptions,
+            sink: mpsc::UnboundedSender<Collected>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SearchResult> + Send>> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call >= self.stop_at {
+                self.stop.cancel();
+            }
+            let listing = Listing {
+                url: format!("https://www.olx.kz/d/obyavlenie/cycle-ID{call}.html"),
+                title: "Samsung Galaxy S24 128GB".into(),
+                price_kzt: Some(138_000 + call as i64),
+                city: Some("Алматы".into()),
+                published_at: Some(Utc::now()),
+                description: "Телефон в рабочем состоянии".into(),
+                attributes: serde_json::json!({
+                    "state": "Б/у",
+                    "capacity": "128 Гб",
+                    "mobile_phone_manufacturer": "Samsung"
+                })
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+                ..Default::default()
+            };
+            let _ = sink.send(Collected {
+                listing,
+                reason: None,
+            });
+            Box::pin(async { SearchResult::default() })
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_survives_temporary_sqlite_lock_and_resumes_after_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data/hunter.sqlite3");
+        prepare_database(db_path.clone(), false).await.unwrap();
+        let profile = config().to_profile_json();
+        db_call(&db_path, move |connection| {
+            storage::save_watch(connection, 0, None, &profile, 15, false)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let lock_db = db_path.clone();
+        let lock_handle = std::thread::spawn(move || {
+            let connection = storage::connect(&lock_db).unwrap();
+            connection.execute_batch("BEGIN EXCLUSIVE").unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(850));
+            connection.execute_batch("ROLLBACK").unwrap();
+        });
+        locked_rx.recv().unwrap();
+        let before = db_diagnostics_for(&db_path);
+        let stop = CancellationToken::new();
+        let collector = Arc::new(CycleCollector {
+            calls: AtomicUsize::new(0),
+            stop: stop.clone(),
+            stop_at: 1,
+        });
+        let result = watch_loop(
+            config(),
+            db_path.clone(),
+            collector.clone(),
+            analyser(),
+            Arc::new(|_| {}),
+            stop.clone(),
+            WatchOptions {
+                interval_seconds: Some(1),
+                use_ai: false,
+                ..Default::default()
+            },
+            None,
+            1,
+        )
+        .await;
+        lock_handle.join().unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            collector.calls.load(Ordering::SeqCst),
+            1,
+            "watch must resume automatically after SQLite lock release"
+        );
+        let after = db_diagnostics_for(&db_path);
+        assert!(
+            after["retries"].as_u64().unwrap() > before["retries"].as_u64().unwrap(),
+            "SQLITE_BUSY retry must be recorded: {before} -> {after}"
+        );
+        let connection = storage::connect(&db_path).unwrap();
+        let row = storage::watch_for(&connection, 0).unwrap().unwrap();
+        assert_eq!(row.last_status, "completed");
+        assert_eq!(row.last_error, None);
+    }
+
+    #[tokio::test]
+    async fn hundred_watch_cycles_with_parallel_market_analysis_and_outbox_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data/hunter.sqlite3");
+        prepare_database(db_path.clone(), false).await.unwrap();
+        let seed_run = db_call(&db_path, move |connection| {
+            Ok(storage::start_run(connection, &config(), None)?)
+        })
+        .await
+        .unwrap();
+        let before = db_diagnostics_for(&db_path);
+        let mut writers = Vec::new();
+        for worker in 0..4usize {
+            let db = db_path.clone();
+            writers.push(tokio::spawn(async move {
+                for index in 0..25usize {
+                    let sequence = worker * 100 + index;
+                    let db = db.clone();
+                    db_call(&db, move |connection| {
+                        let now = storage::timestamp();
+                        let title = "Apple iPhone 14 128GB".to_string();
+                        let snapshot = serde_json::json!({
+                            "url": format!("https://www.olx.kz/d/obyavlenie/obs-ID{sequence}.html"),
+                            "title": title,
+                            "price_kzt": 138_000 + sequence as i64,
+                            "city": "Алматы",
+                            "published_at": now,
+                            "attributes": {"state": "Б/у", "capacity": "128 Гб"}
+                        })
+                        .to_string();
+                        let row = storage::MarketObservationRow {
+                            url: format!("https://www.olx.kz/d/obyavlenie/obs-ID{sequence}.html"),
+                            olx_id: Some(format!("obs-ID{sequence}")),
+                            model_key: "smartphone:apple:iphone:14|storage=128".into(),
+                            base_model_key: Some("smartphone:apple:iphone:14".into()),
+                            city: Some("Алматы".into()),
+                            price_kzt: 138_000 + sequence as i64,
+                            published_at: Some(now.clone()),
+                            seller_id: Some(format!("seller-{worker}")),
+                            snapshot,
+                            source: "search".into(),
+                            observed_at: now.clone(),
+                            last_seen_at: now.clone(),
+                            expires_at: "2099-01-01T00:00:00Z".into(),
+                        };
+                        storage::upsert_market_observation(connection, &row)?;
+                        storage::record_attempt(
+                            connection,
+                            seed_run,
+                            &format!("key-{sequence}"),
+                            "success",
+                            Some("test-model"),
+                            None,
+                        )?;
+                        connection.execute(
+                            "INSERT OR IGNORE INTO telegram_outbox(
+                                 recipient_user_id, analysis_key, run_id, listing_id, status,
+                                 created_at, updated_at
+                             ) VALUES (?,?,?,NULL,'pending',?,?)",
+                            rusqlite::params![
+                                1000 + worker as i64,
+                                format!("cycle-outbox-{sequence}"),
+                                seed_run,
+                                now,
+                                now
+                            ],
+                        )?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                }
+            }));
+        }
+        let stop = CancellationToken::new();
+        let collector = Arc::new(CycleCollector {
+            calls: AtomicUsize::new(0),
+            stop: stop.clone(),
+            stop_at: 100,
+        });
+        let started = std::time::Instant::now();
+        run_watch(
+            config(),
+            db_path.clone(),
+            collector.clone(),
+            analyser(),
+            None,
+            stop,
+            WatchOptions {
+                interval_seconds: Some(0),
+                use_ai: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        for writer in writers {
+            writer.await.unwrap();
+        }
+        assert_eq!(collector.calls.load(Ordering::SeqCst), 100);
+        let after = db_diagnostics_for(&db_path);
+        assert_eq!(
+            after["errors"].as_u64().unwrap(),
+            before["errors"].as_u64().unwrap(),
+            "application write queue must avoid SQLite errors: {before} -> {after}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "100 watch cycles took too long: {:?}",
+            started.elapsed()
+        );
+        let connection = storage::connect(&db_path).unwrap();
+        let row = storage::watch_for(&connection, 0).unwrap().unwrap();
+        assert!(!row.active);
+        assert_eq!(row.last_status, "stopped");
+        assert_eq!(storage::market_observation_count(&connection).unwrap(), 100);
     }
 }

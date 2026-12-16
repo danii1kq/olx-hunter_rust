@@ -897,16 +897,14 @@ pub enum MarketRefreshError {
 
 async fn market_db<T: Send + 'static>(
     db_path: &Path,
-    work: impl FnOnce(&mut Connection) -> Result<T, StorageError> + Send + 'static,
+    work: impl FnMut(&mut Connection) -> Result<T, StorageError> + Send + 'static,
 ) -> Result<T, MarketRefreshError> {
-    let path = db_path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        let mut connection = storage::connect(&path)
-            .map_err(|error| MarketRefreshError::Storage(error.to_string()))?;
-        work(&mut connection).map_err(|error| MarketRefreshError::Storage(error.to_string()))
+    let mut work = work;
+    crate::service::db_call(db_path, move |connection| {
+        work(connection).map_err(crate::service::ServiceError::Storage)
     })
     .await
-    .map_err(|error| MarketRefreshError::Storage(error.to_string()))?
+    .map_err(|error| MarketRefreshError::Storage(error.to_string()))
 }
 
 fn cache_times() -> (String, String) {
@@ -1363,7 +1361,7 @@ pub async fn refresh_market_for_listing(
         if target_assessment.is_none() {
             let mut item_assessment =
                 index.assess(&target_for_db, &city_for_db, target_for_db.price_kzt, "olx");
-            item_assessment.updated_at = refreshed_for_db;
+            item_assessment.updated_at = refreshed_for_db.clone();
             target_assessment = Some(item_assessment);
         }
         Ok(target_assessment.expect("assessment is always set"))
@@ -1375,6 +1373,7 @@ pub async fn refresh_market_for_listing(
 
 enum MarketQueueJob {
     Refresh {
+        key: String,
         db_path: PathBuf,
         collector: Arc<dyn Collector>,
         listing: Box<Listing>,
@@ -1383,8 +1382,74 @@ enum MarketQueueJob {
     Flush(tokio::sync::oneshot::Sender<()>),
 }
 
+#[derive(Default)]
+struct MarketQueueState {
+    pending_keys: HashSet<String>,
+    running: Option<String>,
+    last_error: Option<String>,
+    last_started_at: Option<String>,
+    last_finished_at: Option<String>,
+    next_retry_at: Option<String>,
+    processed: u64,
+    coalesced: u64,
+    dropped: u64,
+    retries: u64,
+}
+
+static MARKET_QUEUE_STATE: Lazy<std::sync::Mutex<MarketQueueState>> =
+    Lazy::new(|| std::sync::Mutex::new(MarketQueueState::default()));
+
+const MARKET_QUEUE_CAPACITY: usize = 64;
+const MARKET_RETRY_DELAY_SECONDS: i64 = 300;
+
+fn queue_key(db_path: &Path, base_model_key: &str, city: &str) -> String {
+    format!(
+        "{}|{}|{}",
+        db_path.display(),
+        base_model_key,
+        city.trim().to_lowercase()
+    )
+}
+
+fn now_text() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false)
+}
+
+/// Background market worker diagnostics for admin/health UI.
+pub fn queue_status() -> Value {
+    let state = MARKET_QUEUE_STATE.lock().expect("market queue state mutex");
+    let next_retry_at = state.next_retry_at.clone();
+    let state_name = if state.running.is_some() {
+        "running"
+    } else if !state.pending_keys.is_empty() {
+        "queued"
+    } else if next_retry_at
+        .as_deref()
+        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+        .is_some_and(|until| until.with_timezone(&Utc) > Utc::now())
+    {
+        "retrying"
+    } else {
+        "idle"
+    };
+    serde_json::json!({
+        "state": state_name,
+        "pending": state.pending_keys.len(),
+        "running": state.running,
+        "processed": state.processed,
+        "coalesced": state.coalesced,
+        "dropped": state.dropped,
+        "retries": state.retries,
+        "last_error": state.last_error,
+        "last_started_at": state.last_started_at,
+        "last_finished_at": state.last_finished_at,
+        "next_retry_at": state.next_retry_at,
+        "capacity": MARKET_QUEUE_CAPACITY,
+    })
+}
+
 static MARKET_QUEUE: Lazy<mpsc::Sender<MarketQueueJob>> = Lazy::new(|| {
-    let (sender, mut receiver) = mpsc::channel::<MarketQueueJob>(64);
+    let (sender, mut receiver) = mpsc::channel::<MarketQueueJob>(MARKET_QUEUE_CAPACITY);
     std::thread::Builder::new()
         .name("olx-market-refresh".into())
         .spawn(move || {
@@ -1393,21 +1458,69 @@ static MARKET_QUEUE: Lazy<mpsc::Sender<MarketQueueJob>> = Lazy::new(|| {
                 .enable_all()
                 .build()
                 .expect("market refresh runtime is valid");
+            let handle = runtime.handle().clone();
             runtime.block_on(async move {
                 while let Some(job) = receiver.recv().await {
                     match job {
                         MarketQueueJob::Refresh {
+                            key,
                             db_path,
                             collector,
                             listing,
                             city,
                         } => {
-                            if let Err(error) = refresh_market_for_listing(
-                                db_path, collector, *listing, city, false,
-                            )
-                            .await
                             {
-                                eprintln!("Не удалось обновить рыночные данные: {error}");
+                                let mut state =
+                                    MARKET_QUEUE_STATE.lock().expect("market queue state mutex");
+                                state.running = Some(key.clone());
+                                state.last_started_at = Some(now_text());
+                                state.next_retry_at = None;
+                            }
+                            let result = refresh_market_for_listing(
+                                db_path.clone(),
+                                collector.clone(),
+                                (*listing).clone(),
+                                city.clone(),
+                                false,
+                            )
+                            .await;
+                            let mut retry_job = None;
+                            {
+                                let mut state =
+                                    MARKET_QUEUE_STATE.lock().expect("market queue state mutex");
+                                state.running = None;
+                                state.pending_keys.remove(&key);
+                                state.processed += 1;
+                                state.last_finished_at = Some(now_text());
+                                match result {
+                                    Ok(_) => {
+                                        state.last_error = None;
+                                        state.next_retry_at = None;
+                                    }
+                                    Err(error) => {
+                                        let message =
+                                            format!("Не удалось обновить рыночные данные: {error}");
+                                        eprintln!("{message}");
+                                        let retry_at = (Utc::now()
+                                            + chrono::Duration::seconds(
+                                                MARKET_RETRY_DELAY_SECONDS,
+                                            ))
+                                        .to_rfc3339_opts(SecondsFormat::Micros, false);
+                                        state.last_error = Some(message);
+                                        state.next_retry_at = Some(retry_at);
+                                        state.retries += 1;
+                                        retry_job = Some((db_path, collector, listing, city));
+                                    }
+                                }
+                            }
+                            if let Some((db_path, collector, listing, city)) = retry_job {
+                                handle.spawn(async move {
+                                    tokio::time::sleep(std::time::Duration::from_secs(
+                                        MARKET_RETRY_DELAY_SECONDS as u64,
+                                    ))
+                                    .await;
+                                    enqueue_market_refresh(db_path, collector, *listing, city);
+                                });
                             }
                         }
                         MarketQueueJob::Flush(done) => {
@@ -1422,8 +1535,8 @@ static MARKET_QUEUE: Lazy<mpsc::Sender<MarketQueueJob>> = Lazy::new(|| {
 });
 
 /// Schedules a bounded background OLX market refresh. Normal scanning never
-/// waits for these searches; duplicate model jobs are coalesced by the
-/// 12-hour cache and per-model lock inside `refresh_market_for_listing`.
+/// waits for these searches; duplicate model/city jobs are coalesced before
+/// they enter the queue and a full queue is reported honestly in stats.
 pub fn enqueue_market_refresh(
     db_path: PathBuf,
     collector: Arc<dyn Collector>,
@@ -1434,17 +1547,43 @@ pub fn enqueue_market_refresh(
     if !identity.comparable() {
         return;
     }
-    if let Err(error) = MARKET_QUEUE.try_send(MarketQueueJob::Refresh {
+    let model_key = identity
+        .model_key
+        .clone()
+        .expect("comparable identity has model_key");
+    let base_key = identity
+        .base_model_key
+        .clone()
+        .unwrap_or_else(|| model_key.clone());
+    let key = queue_key(&db_path, &base_key, &city);
+    {
+        let mut state = MARKET_QUEUE_STATE.lock().expect("market queue state mutex");
+        if !state.pending_keys.insert(key.clone()) {
+            state.coalesced += 1;
+            return;
+        }
+    }
+    let job = MarketQueueJob::Refresh {
+        key: key.clone(),
         db_path,
         collector,
         listing: Box::new(listing),
         city,
-    }) {
+    };
+    if let Err(error) = MARKET_QUEUE.try_send(job) {
         match error {
             mpsc::error::TrySendError::Full(_) => {
-                eprintln!("Очередь рыночных обновлений заполнена, задача отложена.");
+                let mut state = MARKET_QUEUE_STATE.lock().expect("market queue state mutex");
+                state.pending_keys.remove(&key);
+                state.dropped += 1;
+                state.last_error = Some("Очередь фонового обновления рынка заполнена".into());
             }
-            mpsc::error::TrySendError::Closed(_) => {}
+            mpsc::error::TrySendError::Closed(_) => {
+                let mut state = MARKET_QUEUE_STATE.lock().expect("market queue state mutex");
+                state.pending_keys.remove(&key);
+                state.dropped += 1;
+                state.last_error = Some("Фоновый обработчик рынка недоступен".into());
+            }
         }
     }
 }

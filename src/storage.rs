@@ -176,11 +176,16 @@ pub enum StorageError {
 
 pub type StorageResult<T> = Result<T, StorageError>;
 
+#[cfg(not(test))]
+const BUSY_TIMEOUT_MS: i64 = 2_000;
+#[cfg(test)]
+const BUSY_TIMEOUT_MS: i64 = 100;
+
 /// Opens one connection with the pragmas the application relies on.
 pub fn connect(path: &Path) -> StorageResult<Connection> {
     let connection = Connection::open(path)?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
-    connection.pragma_update(None, "busy_timeout", 15_000)?;
+    connection.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
     Ok(connection)
 }
 
@@ -1179,6 +1184,55 @@ pub fn watch_for(connection: &Connection, owner_key: i64) -> StorageResult<Optio
 pub fn active_watches(connection: &Connection) -> StorageResult<Vec<WatchRow>> {
     let mut statement = connection.prepare(&format!(
         "{WATCH_SELECT} WHERE active=1 ORDER BY owner_user_id"
+    ))?;
+    let rows = statement
+        .query_map([], watch_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Watches that should run at server startup: active ones and watches that
+/// were deactivated only because SQLite was temporarily busy/locked. Access
+/// and saved profile/settings are re-checked by the caller before spawning.
+pub fn watches_to_restore(connection: &Connection) -> StorageResult<Vec<WatchRow>> {
+    let mut statement = connection.prepare(&format!(
+        "{WATCH_SELECT}
+         WHERE active=1 OR (
+             active=0 AND last_status IN ('error', 'retrying')
+             AND (
+                 lower(COALESCE(last_error, '')) LIKE '%database is locked%'
+                 OR lower(COALESCE(last_error, '')) LIKE '%database table is locked%'
+                 OR lower(COALESCE(last_error, '')) LIKE '%sqlite_busy%'
+                 OR lower(COALESCE(last_error, '')) LIKE '%sqlite_locked%'
+             )
+         )
+         ORDER BY owner_user_id"
+    ))?;
+    let rows = statement
+        .query_map([], watch_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Latest watch row stopped/failing because of an error, for health checks.
+pub fn watch_problem(connection: &Connection) -> StorageResult<Option<WatchRow>> {
+    Ok(connection
+        .query_row(
+            &format!(
+                "{WATCH_SELECT}
+                 WHERE (active=1 AND last_status IN ('error', 'retrying'))
+                    OR (active=0 AND last_status='error')
+                 ORDER BY updated_at DESC LIMIT 1"
+            ),
+            [],
+            watch_from_row,
+        )
+        .optional()?)
+}
+
+pub fn recent_watches(connection: &Connection) -> StorageResult<Vec<WatchRow>> {
+    let mut statement = connection.prepare(&format!(
+        "{WATCH_SELECT} ORDER BY active DESC, updated_at DESC LIMIT 50"
     ))?;
     let rows = statement
         .query_map([], watch_from_row)?

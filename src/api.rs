@@ -517,7 +517,10 @@ async fn telegram_security(
 async fn healthz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
     let schema = service::db_call(&state.db_path, |connection| {
         connection.query_row("SELECT 1", [], |_| Ok(()))?;
-        Ok(storage::schema_version(connection)?)
+        Ok((
+            storage::schema_version(connection)?,
+            storage::watch_problem(connection)?,
+        ))
     })
     .await;
     let worker_alive = state
@@ -526,27 +529,39 @@ async fn healthz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
         .expect("heartbeat mutex is not poisoned")
         .is_some_and(|at| at.elapsed() < Duration::from_secs(120));
     match schema {
-        Ok(schema) if schema == storage::SCHEMA_VERSION && worker_alive => (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "mode": state.mode.as_str(),
-                "db": "ok",
-                "schema": schema,
-                "worker": "ok",
-            })),
-        ),
-        Ok(schema) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "ok": false,
-                "mode": state.mode.as_str(),
-                "db": "ok",
-                "schema": schema,
-                "expected_schema": storage::SCHEMA_VERSION,
-                "worker": if worker_alive { "ok" } else { "stale" },
-            })),
-        ),
+        Ok((schema, watch_problem))
+            if schema == storage::SCHEMA_VERSION && worker_alive && watch_problem.is_none() =>
+        {
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "mode": state.mode.as_str(),
+                    "db": "ok",
+                    "schema": schema,
+                    "worker": "ok",
+                    "watches": "ok",
+                    "market_worker": crate::market::queue_status()["state"],
+                })),
+            )
+        }
+        Ok((schema, watch_problem)) => {
+            let watch_failed = watch_problem.is_some();
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "ok": false,
+                    "mode": state.mode.as_str(),
+                    "db": "ok",
+                    "schema": schema,
+                    "expected_schema": storage::SCHEMA_VERSION,
+                    "worker": if worker_alive { "ok" } else { "stale" },
+                    "watches": if watch_failed { "error" } else { "ok" },
+                    "watch_error": watch_problem.as_ref().and_then(|row| row.last_error.clone()),
+                    "market_worker": crate::market::queue_status()["state"],
+                })),
+            )
+        }
         Err(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
@@ -555,6 +570,8 @@ async fn healthz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
                 "db": "error",
                 "schema": null,
                 "worker": if worker_alive { "ok" } else { "stale" },
+                "watches": "unknown",
+                "market_worker": crate::market::queue_status()["state"],
             })),
         ),
     }
@@ -787,7 +804,14 @@ async fn admin_stats(
     context: Option<axum::Extension<TelegramContext>>,
 ) -> Result<Json<Value>, ApiError> {
     require_admin(&state, &context)?;
-    let stats = service::db_call(&state.db_path, |connection| {
+    let worker_heartbeat_age = state
+        .worker_heartbeat
+        .lock()
+        .expect("heartbeat mutex is not poisoned")
+        .map(|at| at.elapsed().as_secs());
+    let delivery_worker_alive = worker_heartbeat_age.is_some_and(|age| age < 120);
+    let sqlite_diagnostics = service::db_diagnostics_for(&state.db_path);
+    let stats = service::db_call(&state.db_path, move |connection| {
         let mut outbox = serde_json::Map::new();
         {
             let mut statement = connection
@@ -977,6 +1001,24 @@ async fn admin_stats(
                 })
             })
             .collect();
+        let watch_problem = storage::watch_problem(connection)?;
+        let watch_rows: Vec<Value> = storage::recent_watches(connection)?
+            .into_iter()
+            .map(|watch| {
+                json!({
+                    "owner_user_id": watch.owner_user_id,
+                    "run_id": watch.run_id,
+                    "interval_seconds": watch.interval_seconds,
+                    "active": watch.active,
+                    "use_ai": watch.use_ai,
+                    "last_cycle_at": watch.last_cycle_at,
+                    "last_success_at": watch.last_success_at,
+                    "next_cycle_at": watch.next_cycle_at,
+                    "last_status": watch.last_status,
+                    "last_error": watch.last_error,
+                })
+            })
+            .collect();
         Ok(json!({
             "outbox": outbox,
             "webhook_outbox": webhook_outbox,
@@ -988,6 +1030,22 @@ async fn admin_stats(
             "avg_model_ms": avg_model_ms,
             "pending_queue": pending_queue,
             "stale_cards": stale_cards,
+            "watches_health": {
+                "ok": watch_problem.is_none(),
+                "active_count": watches.len(),
+                "problem_run_id": watch_problem.as_ref().and_then(|row| row.run_id),
+                "problem_status": watch_problem.as_ref().map(|row| row.last_status.clone()),
+                "problem_error": watch_problem.as_ref().and_then(|row| row.last_error.clone()),
+                "rows": watch_rows,
+            },
+            "delivery": {
+                "worker_alive": delivery_worker_alive,
+                "heartbeat_age_seconds": worker_heartbeat_age,
+                "outbox": outbox,
+                "webhook_outbox": webhook_outbox,
+            },
+            "market_worker": crate::market::queue_status(),
+            "sqlite": sqlite_diagnostics,
             "market": {
                 "total_cards": total_cards,
                 "with_median": cards_with_median,
@@ -1405,7 +1463,7 @@ fn spawn_watch_job(
 /// deactivated instead of being resurrected.
 async fn restore_watches(state: &AppState) {
     let rows = match service::db_call(&state.db_path, |connection| {
-        Ok(storage::active_watches(connection)?)
+        Ok(storage::watches_to_restore(connection)?)
     })
     .await
     {
