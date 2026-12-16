@@ -37,6 +37,16 @@ export type MarketSample = {
   seller_id?: string | null
 }
 
+export type MarketBucket = {
+  scope: string
+  label: string
+  status: string
+  found: number
+  required: number
+  stats?: MarketStats | null
+  message?: string | null
+}
+
 export type MarketAssessment = {
   version?: number
   status: string
@@ -55,11 +65,18 @@ export type MarketAssessment = {
   target_price_kzt?: number | null
   delta_kzt?: number | null
   delta_percent?: number | null
+  city_bucket?: MarketBucket | null
+  country_bucket?: MarketBucket | null
 }
 
 export type ListingAnalysis = {
   score: number
   confidence?: number | null
+  requirements_score?: number | null
+  condition_score?: number | null
+  trust_score?: number | null
+  price_score?: number | null
+  risk_score?: number | null
   summary: string
   pros: string[]
   risks: string[]
@@ -111,6 +128,24 @@ export type AdminStats = {
   fallback_reasons?: Record<string, number>
   avg_model_ms?: number | null
   pending_queue: number
+  stale_cards?: number
+  market?: {
+    total_cards: number
+    with_median: number
+    median_share_percent: number
+    statuses: Record<string, number>
+    excluded_reasons: Record<string, number>
+    observations_fresh: number
+    observations_total: number
+    observations_by_source: Record<string, number>
+    cache_fresh: number
+    cache_total: number
+    refresh_used_hour: number
+    refresh_remaining_hour: number
+    refresh_limit_hour: number
+    olx_errors_total: number
+    olx_errors_today: number
+  }
   active_watches: { owner_user_id: number; run_id: number | null; interval_seconds: number; use_ai?: boolean; last_cycle_at: string | null; last_success_at?: string | null; next_cycle_at: string | null; last_status?: string; last_error: string | null }[]
 }
 

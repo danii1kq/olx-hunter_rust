@@ -232,6 +232,10 @@ export default function App() {
           </>}
       </div>
       {showDetail && <ListingDetail key={detail.run_id + "-" + detail.id} item={detail} wide={wide} onFullscreen={setFullscreen} request={request} token={token}
+        onUpdated={updated => catalog.patchItem(updated.id, {
+          listing: updated.listing, analysis: updated.analysis, reason: updated.reason,
+          included: updated.included, market: updated.market, analysis_stale: updated.analysis_stale,
+        })}
         close={() => setSelected(null)} toggle={() => void catalog.toggle(detail)} saving={catalog.saving.has(detail.id)} returnFocus={returnFocus} />}
     </main>
     {settings}

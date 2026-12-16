@@ -46,6 +46,9 @@
 .market-model { margin: 4px 0 0; color: var(--text); }
 .market-meta { margin: 2px 0 0; }
 .market-note { margin: 6px 0 0; color: var(--muted); font-size: 12px; line-height: 1.4; }
+.market-buckets { display: grid; gap: 4px; margin: 8px 0 4px; }
+.market-bucket { margin: 0; padding: 6px 9px; border-radius: 9px; background: var(--tint); font-size: 12px; }
+.market-bucket-unreliable { color: var(--danger, #b42318); }
 .market-warning strong { display: block; color: var(--text); margin-bottom: 4px; }
 .market-warning p { margin: 4px 0; }
 .market-samples, .market-excluded { margin-top: 8px; }
@@ -55,6 +58,14 @@
 .analogs li a span { grid-column: 1; font-size: 13px; overflow-wrap: anywhere; }
 .analogs li a small { grid-column: 1; color: var(--muted); font-size: 11px; }
 .analogs li a strong { grid-column: 2; grid-row: 1 / span 2; align-self: center; white-space: nowrap; font-size: 13px; display: inline-flex; align-items: center; gap: 4px; }
+.score-components { display: grid; gap: 7px; margin: 8px 0 12px; }
+.score-components h4 { margin: 0; }
+.score-component { display: grid; grid-template-columns: minmax(0, 1fr) 92px auto; align-items: center; gap: 8px; font-size: 12px; }
+.score-component > span:first-child { color: var(--muted); overflow-wrap: anywhere; }
+.score-bar { height: 6px; border-radius: 4px; background: var(--line); overflow: hidden; }
+.score-bar > span { display: block; height: 100%; border-radius: 4px; background: var(--accent); }
+.score-component strong { font-size: 12px; white-space: nowrap; }
+.stale-analysis { border-left: 3px solid var(--line); padding-left: 10px; }
 .ruler { position: relative; height: 5px; margin: 16px 0 12px; border-radius: 4px; background: var(--line); }
 .ruler span { position: absolute; transform: translate(-50%, -50%); top: 50%; }
 .ruler .range { height: 5px; border-radius: 4px; transform: translateY(-50%); background: var(--accent); opacity: .4; }

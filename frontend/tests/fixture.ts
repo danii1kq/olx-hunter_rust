@@ -30,22 +30,28 @@ export async function openHunter(page: Page, options: Options = {}) {
   const photo = "https://test.olxcdn.com/photo"
   for (let id = 1; id <= 55; id++) state.items.push({
     id, run_id: 41, included: true, favorite: id === 2, reason: null,
+    analysis_stale: id === 3,
     listing: { title: "ThinkPad T14 Gen " + id + ", 16 ГБ, SSD 512 ГБ, хорошее состояние", price_kzt: 139000 + id * 1000,
       city: "Алматы", url: "https://www.olx.kz/d/obyavlenie/thinkpad-ID" + id + ".html",
       published_at: "2026-12-01T08:00:00Z", image_url: photo, photos: [photo, photo + "2"] },
-    analysis: { verdict: "inspect", score: 9, summary: "Подходит по характеристикам.", pros: ["Хорошая цена"],
+    analysis: { verdict: "inspect", score: 9, requirements_score: 9, condition_score: 8, trust_score: 8, price_score: 7, risk_score: 8,
+      summary: "Подходит по характеристикам.", pros: ["Хорошая цена"],
       risks: ["Неизвестен износ батареи"], questions_to_seller: ["Сколько держит батарея?"] },
     market: id === 2 ? {
-      version: 3, status: "unreliable", stats: null, found: 5, required: 8,
+      version: 4, status: "unreliable", stats: null, found: 8, required: 8,
       model_key: "laptop:lenovo:thinkpad:t14", model_label: "Lenovo ThinkPad T14 · 16/512 ГБ",
       city: "Алматы", updated_at: "2026-12-01T08:00:00Z", source: "observations",
       samples: [], excluded_count: 2, excluded_reasons: { outlier: 2 },
-      message: "Ориентир ненадёжен: выборка распадается на разные ценовые группы. Найдено 5 из 8 необходимых аналогов.",
+      city_bucket: { scope: "model_memory_city", label: "Алматы", status: "insufficient", found: 1, required: 8, stats: null, message: null },
+      country_bucket: { scope: "model_memory_country", label: "Казахстан", status: "unreliable", found: 8, required: 8, stats: null, message: "Выборка распадается на разные ценовые группы." },
+      message: "Надёжная медиана пока недоступна. Выборка распадается на разные ценовые группы.",
     } : {
-      version: 3, status: "ok",
+      version: 4, status: "ok",
       stats: { median: 168000, count: 12, low: 147000, high: 183000, scope: "model_memory_city", comparability: "high" },
       found: 12, required: 8, model_key: "laptop:lenovo:thinkpad:t14", model_label: "Lenovo ThinkPad T14 · 16/512 ГБ",
       city: "Алматы", updated_at: "2026-12-01T08:00:00Z", source: "observations",
+      city_bucket: { scope: "model_memory_city", label: "Алматы", status: "ok", found: 12, required: 8, stats: { median: 168000, count: 12, low: 147000, high: 183000, scope: "model_memory_city", comparability: "high" } },
+      country_bucket: { scope: "model_memory_country", label: "Казахстан", status: "ok", found: 15, required: 8, stats: { median: 169000, count: 15, low: 149000, high: 184000, scope: "model_memory_country", comparability: "high" } },
       samples: [
         { url: "https://www.olx.kz/d/obyavlenie/analog-ID901.html", title: "Lenovo ThinkPad T14 Gen 2 16/512", price_kzt: 165000, city: "Алматы", published_at: "2026-11-30T08:00:00Z" },
         { url: "https://www.olx.kz/d/obyavlenie/analog-ID902.html", title: "Lenovo ThinkPad T14 Gen 2 16/512 SSD", price_kzt: 171000, city: "Алматы", published_at: "2026-11-29T08:00:00Z" },
@@ -134,15 +140,24 @@ export async function openHunter(page: Page, options: Options = {}) {
       const id = Number(path.split("/")[1])
       const item = state.items.find(entry => entry.id === id)!
       item.market = {
-        version: 3, status: "ok",
+        version: 4, status: "ok",
         stats: { median: 165000, count: 15, low: 150000, high: 180000, scope: "model_memory_city", comparability: "high" },
         found: 15, required: 8, model_key: "laptop:lenovo:thinkpad:t14", model_label: "Lenovo ThinkPad T14 · 16/512 ГБ",
         city: "Алматы", updated_at: "2026-12-01T09:00:00Z", source: "olx",
+        city_bucket: { scope: "model_memory_city", label: "Алматы", status: "ok", found: 15, required: 8, stats: { median: 165000, count: 15, low: 150000, high: 180000, scope: "model_memory_city", comparability: "high" } },
+        country_bucket: { scope: "model_memory_country", label: "Казахстан", status: "ok", found: 15, required: 8, stats: { median: 165000, count: 15, low: 150000, high: 180000, scope: "model_memory_country", comparability: "high" } },
         samples: item.market?.samples ?? [], excluded_count: 1, excluded_reasons: { outlier: 1 },
         target_price_kzt: item.listing.price_kzt, delta_kzt: (item.listing.price_kzt ?? 0) - 165000,
         delta_percent: Math.round(((item.listing.price_kzt ?? 0) - 165000) / 165000 * 1000) / 10,
       }
-      return respond(item.market)
+      return respond({ ...item })
+    }
+    if (path.endsWith("/reanalyze")) {
+      const id = Number(path.split("/")[1])
+      const item = state.items.find(entry => entry.id === id)!
+      item.analysis_stale = false
+      item.analysis = { ...item.analysis!, score: 8, price_score: 8, summary: "Обновлённая оценка." }
+      return respond({ ...item })
     }
     if (path.endsWith("/favorite")) {
       const id = Number(path.split("/")[1])
@@ -157,7 +172,10 @@ export async function openHunter(page: Page, options: Options = {}) {
     if (path === "stats") return respond({ saved: 55, runs: 1, included: 55, attempts_today: 11, saved_profiles: 1 })
     if (path === "categories") return respond({ categories: [] })
     if (path === "access/users") return respond({ users: [] })
-    if (path === "admin/stats") return respond({ outbox: {}, active_watches: [], attempts_today: 0, pending_queue: 0 })
+    if (path === "admin/stats") return respond({ outbox: {}, active_watches: [], attempts_today: 0, pending_queue: 0, stale_cards: 1,
+      market: { total_cards: 4, with_median: 3, median_share_percent: 75, statuses: { ok: 3, unreliable: 1 }, excluded_reasons: { outlier: 2 },
+        observations_fresh: 18, observations_total: 20, observations_by_source: { search: 12, olx: 8 }, cache_fresh: 2, cache_total: 2,
+        refresh_used_hour: 1, refresh_remaining_hour: 9, refresh_limit_hour: 10, olx_errors_total: 2, olx_errors_today: 1 } })
     return respond({})
   })
   await page.goto("/")

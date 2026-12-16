@@ -144,10 +144,20 @@ export function useCatalog({ request, token, scope, run, visible, cycle, refresh
     }
   }
 
+  function patchItem(id: number, patch: Partial<Listing>) {
+    const apply = (item: Listing) => item.id === id ? { ...item, ...patch } : item
+    setPages(old => Object.fromEntries(Object.entries(old).map(([key, page]) => {
+      if (!page.items.some(item => item.id === id)) return [key, page]
+      return [key, { ...page, items: page.items.map(apply) }]
+    })))
+    setStaged(old => old ? { ...old, items: old.items.map(apply) } : old)
+    setSelected(old => old && old.id === id ? { ...old, ...patch } : old)
+  }
+
   const changes = staged?.path === path ? staged : null
   const previousIds = changes && new Set(current?.items.map(item => item.id))
   const hasNew = previousIds && changes?.items.some(item => !previousIds.has(item.id))
-  return { view, update, selected, setSelected, items: current?.items ?? [], saving, toggle, loadingMore, more,
+  return { view, update, patchItem, selected, setSelected, items: current?.items ?? [], saving, toggle, loadingMore, more,
     hasMore: !!current?.more, hasPath: !!path, loading: !!path && !current && issue !== path, issue: !!path && issue === path,
     retry: () => setReload(n => n + 1), hasChanges: !!changes, hasNew,
     showChanges() {

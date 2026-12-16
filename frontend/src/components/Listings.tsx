@@ -1,6 +1,6 @@
 import * as Dialog from "@radix-ui/react-dialog"
 import { useState } from "react"
-import { ArrowUpRight, Bookmark, ChevronDown, Copy, Check, ImageOff, TrendingDown, X } from "lucide-react"
+import { ArrowUpRight, Bookmark, ChevronDown, Copy, Check, ImageOff, RefreshCw, TrendingDown, X } from "lucide-react"
 import { telegramWebApp } from "../telegram"
 import { price, isBelowMarket, assessmentStatus, date, safeImageUrl, safeOlxLink } from "../lib/listing"
 import { Pricing } from "./Pricing"
@@ -111,6 +111,26 @@ function Questions({ questions }: { questions: string[] }) {
   </Block>
 }
 
+function ComponentScores({ analysis: a }: { analysis: ListingAnalysis }) {
+  const rows: [string, number | null | undefined][] = [
+    ["Соответствие требованиям", a.requirements_score],
+    ["Техническое состояние", a.condition_score],
+    ["Достоверность объявления", a.trust_score],
+    ["Выгодность цены", a.price_score],
+    ["Риски покупки", a.risk_score],
+  ]
+  const present = rows.filter(([, value]) => value != null)
+  if (!present.length) return null
+  return <section className="score-components">
+    <h4>Детализация оценки</h4>
+    {present.map(([label, value]) => <div className="score-component" key={label}>
+      <span>{label}</span>
+      <span className="score-bar" aria-hidden="true"><span style={{ width: `${Math.max(0, Math.min(10, value ?? 0)) * 10}%` }} /></span>
+      <strong>{value}/10</strong>
+    </div>)}
+  </section>
+}
+
 function Analysis({ analysis: a }: { analysis: ListingAnalysis }) {
   const groups: [string, string[] | undefined][] = [
     ["Почему подходит", a.pros], ["Что проверить", a.risks], ["Что видно на фото", a.photo_findings],
@@ -122,6 +142,7 @@ function Analysis({ analysis: a }: { analysis: ListingAnalysis }) {
     {!!a.questions_to_seller?.length && <Questions questions={a.questions_to_seller} />}
     <Block title="Подробный разбор">
       {a.confidence != null && <p>Уверенность модели {a.confidence}/10</p>}
+      <ComponentScores analysis={a} />
       {groups.map(([label, lines]) => lines?.length ? <section key={label}>
         <h4>{label}</h4><ul>{lines.map((line, i) => <li key={i}>{line}</li>)}</ul>
       </section> : null)}
@@ -132,12 +153,29 @@ function Analysis({ analysis: a }: { analysis: ListingAnalysis }) {
 type DetailProps = {
   item: Listing; close: () => void; toggle: () => void; saving: boolean; returnFocus: () => void
   token: string; request: Request; wide: boolean; onFullscreen: (open: boolean) => void
+  onUpdated?: (item: Listing) => void
 }
-export function ListingDetail({ item, close, toggle, saving, returnFocus, token, request, wide, onFullscreen }: DetailProps) {
+export function ListingDetail({ item, close, toggle, saving, returnFocus, token, request, wide, onFullscreen, onUpdated }: DetailProps) {
   const { listing, analysis } = item
   const attributes = Object.entries(listing.attributes ?? {}).filter(([, v]) => v !== null && v !== "")
   const url = safeOlxLink(listing.url)
   const risk = analysis?.risks[0] ?? analysis?.missing_information?.[0]
+  const stale = !!item.analysis_stale && !!analysis
+  const [reanalyzing, setReanalyzing] = useState(false)
+  const [reanalyzeError, setReanalyzeError] = useState("")
+  async function reanalyze() {
+    if (!token || reanalyzing) return
+    setReanalyzing(true)
+    setReanalyzeError("")
+    try {
+      const updated = await request<Listing>("/api/listings/" + item.id + "/reanalyze?run_id=" + item.run_id, token, { method: "POST" })
+      onUpdated?.(updated)
+    } catch (err) {
+      setReanalyzeError(err instanceof Error ? err.message : "Не удалось пересчитать оценку.")
+    } finally {
+      setReanalyzing(false)
+    }
+  }
   const body = <>
     <div className="sheet-scroll detail-content">
       <Gallery listing={listing} onFullscreen={onFullscreen} />
@@ -148,13 +186,26 @@ export function ListingDetail({ item, close, toggle, saving, returnFocus, token,
         <h2>{listing.title}</h2>
         <p className="subtitle">{[listing.city, date(listing.published_at)].filter(Boolean).join(" · ")}</p>
         <section className="verdict">
-          <h3>{assessmentStatus(item)}{analysis && <Score score={analysis.score} />}</h3>
-          {item.analysis_stale && <p className="market-note">Оценка сделана старой версией алгоритма и помечена как устаревшая. Пересчитайте оценки в истории запуска.</p>}
-          {risk && <p className="risk"><strong>Риск</strong> · {risk}</p>}
-          {analysis?.summary && <p>{analysis.summary}</p>}
+          {stale ? <>
+            <h3>Оценка устарела</h3>
+            <p className="market-note">Старые выводы ИИ скрыты, потому что рыночные данные или версия алгоритма изменились.</p>
+            <button type="button" className="btn btn-outline" disabled={reanalyzing} onClick={() => void reanalyze()}>
+              <RefreshCw size={16} className={reanalyzing ? "spin" : ""} />{reanalyzing ? "Пересчитываем…" : "Пересчитать оценку"}
+            </button>
+            {reanalyzeError && <p className="market-error" role="alert">{reanalyzeError}</p>}
+          </> : <>
+            <h3>{assessmentStatus(item)}{analysis && <Score score={analysis.score} />}</h3>
+            {risk && <p className="risk"><strong>Риск</strong> · {risk}</p>}
+            {analysis?.summary && <p>{analysis.summary}</p>}
+          </>}
         </section>
-        <Pricing item={item} request={request} token={token} />
-        {analysis && <Analysis analysis={analysis} />}
+        <Pricing item={item} request={request} token={token} onUpdated={onUpdated} />
+        {analysis && (stale
+          ? <details className="detail-section stale-analysis">
+              <summary>Старая оценка ИИ (скрыта)<ChevronDown size={18} /></summary>
+              <div className="block-content"><Analysis analysis={analysis} /></div>
+            </details>
+          : <Analysis analysis={analysis} />)}
         {!!attributes.length && <Block title="Характеристики"><dl className="facts">
           {attributes.map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{typeof value === "boolean" ? value ? "Да" : "Нет" : String(value)}</dd></div>)}
         </dl></Block>}

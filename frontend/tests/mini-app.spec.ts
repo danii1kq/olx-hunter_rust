@@ -224,13 +224,30 @@ test("рыночные аналоги, причины исключения и о
   expect(state.errors).toEqual([])
 })
 
-test("недостаточно аналогов не показывает ложную медиану", async ({ page }) => {
+test("недостаточно аналогов не показывает ложную медиану и объясняет выборки", async ({ page }) => {
   await openHunter(page)
   await page.locator(".card-main").nth(1).click()
   await expect(page.locator(".market-warning")).toBeVisible()
-  await expect(page.locator(".market-warning")).toContainText("Найдено 5 из 8")
+  await expect(page.locator(".market-warning")).toContainText("Надёжная медиана пока недоступна")
+  await expect(page.locator(".market-warning")).toContainText("Алматы · 1 объявление")
+  await expect(page.locator(".market-warning")).toContainText("Казахстан · 8 объявлений")
   await expect(page.locator(".ruler")).toHaveCount(0)
   expect(await page.locator(".market-warning").innerText()).not.toContain("72 000")
+})
+
+test("устаревшая оценка скрыта и пересчитывается по кнопке", async ({ page }) => {
+  const state = await openHunter(page)
+  await page.locator(".card-main").nth(2).click()
+  await expect(page.getByText("Оценка устарела", { exact: true })).toBeVisible()
+  await expect(page.locator(".stale-analysis")).toBeVisible()
+  await expect(page.locator(".verdict")).not.toContainText("Подходит по характеристикам")
+  await page.getByRole("button", { name: "Пересчитать оценку" }).click()
+  await expect(page.getByText("Обновлённая оценка.")).toBeVisible()
+  await page.getByText("Подробный разбор", { exact: true }).click()
+  await expect(page.getByText("Детализация оценки")).toBeVisible()
+  await expect(page.getByText("Выгодность цены")).toBeVisible()
+  expect(state.commands).toContain("listings/3/reanalyze")
+  expect(state.errors).toEqual([])
 })
 
 test("обычный пользователь и завершение сессии во время просмотра", async ({ page }) => {

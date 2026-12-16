@@ -2,7 +2,7 @@ import { useEffect, useState } from "react"
 import { ChevronDown, ExternalLink, RefreshCw } from "lucide-react"
 import { comparabilityLabel, excludedReasonLabel, marketScopeLabel, price, safeOlxLink, date } from "../lib/listing"
 import type { Request } from "../hooks/useSession"
-import type { Listing, MarketAssessment, MarketStats } from "../types"
+import type { Listing, MarketAssessment, MarketBucket, MarketStats } from "../types"
 
 type PricePoint = { recorded_at: string; price_kzt: number | null }
 
@@ -39,6 +39,22 @@ function MarketRuler({ stats, value }: { stats: MarketStats; value: number | nul
     </div>
     {value != null && <div className="legend"><span>25-й процентиль - 75-й процентиль</span><span>Этот товар · {price(value)}</span></div>}
   </>
+}
+
+function bucketStatusLabel(bucket: MarketBucket) {
+  if (bucket.status === "ok") return "медиана по этой выборке"
+  if (bucket.status === "unreliable") return "цены слишком различаются"
+  return `нужно ещё ${Math.max(0, bucket.required - bucket.found)}`
+}
+
+function MarketBuckets({ market }: { market: MarketAssessment | null | undefined }) {
+  const buckets = [market?.city_bucket, market?.country_bucket].filter((bucket): bucket is MarketBucket => !!bucket)
+  if (!buckets.length) return null
+  return <div className="market-buckets">
+    {buckets.map(bucket => <p key={bucket.label} className={"market-bucket market-bucket-" + bucket.status}>
+      <strong>{bucket.label}</strong> · {bucket.found} {plural(bucket.found)} · {bucketStatusLabel(bucket)}
+    </p>)}
+  </div>
 }
 
 function MarketAnalytics({ item, market, refreshing, error, notice, refresh, setRefreshError }: {
@@ -83,12 +99,13 @@ function MarketAnalytics({ item, market, refreshing, error, notice, refresh, set
         {stats.count} {plural(stats.count)} {marketScopeLabel(stats.scope)} · сопоставимость {comparabilityLabel(stats.comparability)}
         {market.updated_at ? ` · обновлено ${new Date(market.updated_at).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}` : ""}
       </p>
+      <MarketBuckets market={market} />
       <p className="market-note">Это цены предложений на OLX; фактические цены завершённых сделок сервису неизвестны.</p>
     </> : <div className="market-warning" role="status">
-      <strong>{status === "unreliable" ? "Ориентир ненадёжен" : status === "unknown_model" ? "Модель не распознана" : status === "excluded" ? "Объявление не участвует в рыночной выборке" : "Недостаточно данных для оценки рыночной стоимости"}</strong>
+      <strong>{status === "unreliable" ? "Надёжная медиана пока недоступна" : status === "unknown_model" ? "Модель не распознана" : status === "excluded" ? "Объявление не участвует в рыночной выборке" : "Недостаточно данных для оценки рыночной стоимости"}</strong>
       <p>{market?.message ?? `Найдено ${market?.found ?? 0} из ${market?.required ?? 8} необходимых аналогов.`}</p>
-      {(market?.found != null || market?.required != null) && market?.message && <p>Найдено {market.found} из {market.required} необходимых аналогов.</p>}
       {market?.model_label && <p className="market-model">{market.model_label}{market.city ? ` · ${market.city}` : ""}</p>}
+      <MarketBuckets market={market} />
       {!market?.message && <p>Похожие по бренду или общим характеристикам товары не используются: сравнение идёт только по точной модели и конфигурации.</p>}
       <p className="market-note">Это цены предложений на OLX; фактические цены завершённых сделок сервису неизвестны.</p>
     </div>}
@@ -142,7 +159,9 @@ function PriceChart({ points }: { points: PricePoint[] }) {
   </>
 }
 
-export function Pricing({ item, request, token }: { item: Listing; request: Request; token: string }) {
+export function Pricing({ item, request, token, onUpdated }: {
+  item: Listing; request: Request; token: string; onUpdated?: (item: Listing) => void
+}) {
   const [points, setPoints] = useState<PricePoint[] | null>(null)
   const [error, setError] = useState(false)
   const [retry, setRetry] = useState(0)
@@ -150,7 +169,8 @@ export function Pricing({ item, request, token }: { item: Listing; request: Requ
   const [refreshing, setRefreshing] = useState(false)
   const [refreshError, setRefreshError] = useState("")
   const [notice, setNotice] = useState("")
-  useEffect(() => { setMarket(item.market); setRefreshError(""); setNotice("") }, [item.id, item.market])
+  useEffect(() => { setMarket(item.market) }, [item.id, item.market])
+  useEffect(() => { setRefreshError(""); setNotice("") }, [item.id])
   useEffect(() => {
     const controller = new AbortController()
     const { signal } = controller
@@ -167,8 +187,9 @@ export function Pricing({ item, request, token }: { item: Listing; request: Requ
     setRefreshError("")
     setNotice("")
     try {
-      const fresh = await request<MarketAssessment>("/api/listings/" + item.id + "/market/refresh", token, { method: "POST" })
-      setMarket(fresh)
+      const fresh = await request<Listing>("/api/listings/" + item.id + "/market/refresh?run_id=" + item.run_id, token, { method: "POST" })
+      setMarket(fresh.market)
+      onUpdated?.(fresh)
       setNotice("Рыночные данные обновлены.")
     } catch (err) {
       setRefreshError(err instanceof Error ? err.message : "Не удалось обновить рыночные данные.")
