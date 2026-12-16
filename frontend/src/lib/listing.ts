@@ -7,20 +7,40 @@ export function price(value: number | null) {
 export function marketScopeLabel(scope: string) {
   switch (scope) {
     case "model_memory_city": return "той же модели и памяти в вашем городе"
-    case "model_city":
-    case "spec_city": return "той же модели в вашем городе"
-    case "brand_city": return "того же бренда в вашем городе"
-    case "city": return "по запросу в вашем городе"
+    case "model_city": return "той же модели в вашем городе"
     case "model_memory_country": return "той же модели и памяти по Казахстану"
-    case "model_country":
-    case "spec_country": return "той же модели по Казахстану"
-    case "brand_country": return "того же бренда по Казахстану"
-    default: return "по запросу по Казахстану"
+    case "model_country": return "той же модели по Казахстану"
+    default: return "по точным аналогам"
   }
 }
 
 export function isBelowMarket(item: Listing) {
-  return !!item.market && ["high", "medium"].includes(item.market.comparability) && item.listing.price_kzt !== null && item.listing.price_kzt < item.market.median
+  const stats = item.market?.status === "ok" ? item.market.stats : null
+  return !!stats && ["high", "medium"].includes(stats.comparability) && item.listing.price_kzt !== null && item.listing.price_kzt < stats.median
+}
+
+export function excludedReasonLabel(reason: string) {
+  const labels: Record<string, string> = {
+    too_old: "старше 30 дней",
+    storage_mismatch: "другая память",
+    unknown_storage: "не указана память",
+    ambiguous_storage: "несколько объёмов памяти",
+    storage_conflict: "противоречие в памяти",
+    variant_mismatch: "другая модификация",
+    condition_mismatch: "другое состояние",
+    ram_mismatch: "другая оперативная память",
+    cpu_mismatch: "другой процессор",
+    multiple_models: "несколько моделей в объявлении",
+    accessory_or_parts: "аксессуар или запчасть",
+    damaged_or_bait: "неисправный товар или приманка",
+    installment_or_service: "рассрочка, обмен или услуга",
+    replica: "копия или реплика",
+    duplicate: "дубль публикации",
+    seller_limit: "лимит объявлений одного продавца",
+    outlier: "выброс по цене",
+    invalid_price: "некорректная цена",
+  }
+  return labels[reason] ?? reason
 }
 
 export function comparabilityLabel(value: string) {

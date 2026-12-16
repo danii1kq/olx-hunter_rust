@@ -1,35 +1,121 @@
 import { useEffect, useState } from "react"
-import { ChevronDown } from "lucide-react"
-import { comparabilityLabel, marketScopeLabel, price } from "../lib/listing"
+import { ChevronDown, ExternalLink, RefreshCw } from "lucide-react"
+import { comparabilityLabel, excludedReasonLabel, marketScopeLabel, price, safeOlxLink, date } from "../lib/listing"
 import type { Request } from "../hooks/useSession"
-import type { Listing, MarketStats } from "../types"
+import type { Listing, MarketAssessment, MarketStats } from "../types"
 
 type PricePoint = { recorded_at: string; price_kzt: number | null }
 
-function MarketRange({ market, value }: { market: MarketStats; value: number | null }) {
-  const { median, count, low, high, comparability } = market
-  if (!["medium", "high"].includes(comparability) || median <= 0) {
-    return <p className="market-warning">Надёжного ориентира нет. Данные недостаточно сопоставимы.</p>
-  }
-  const plural = new Intl.PluralRules("ru").select(count)
-  const unit = plural === "one" ? "объявление" : plural === "few" ? "объявления" : "объявлений"
-  const min = Math.min(low, median, value ?? median)
-  const max = Math.max(high, median, value ?? median)
-  const position = (n: number) => (min === max ? 50 : 4 + (n - min) / (max - min) * 92) + "%"
-  const delta = value != null ? Math.round((value - median) / median * 100) : null
-  return <section className="market">
-    <h3>Сравнение с рынком</h3>
-    <div className="market-labels"><strong>{price(median)}</strong>
-      {delta != null && <span className={delta < 0 ? "saving" : ""}>{delta === 0 ? "На уровне рынка" :
-        "На " + Math.abs(delta) + "% " + (delta < 0 ? "ниже" : "выше")}</span>}</div>
+function plural(count: number) {
+  const value = new Intl.PluralRules("ru").select(count)
+  return value === "one" ? "объявление" : value === "few" ? "объявления" : "объявлений"
+}
+
+function deltaText(assessment: MarketAssessment, median: number, value: number | null) {
+  const percent = assessment.delta_percent ?? (value != null ? (value - median) / median * 100 : null)
+  const delta = assessment.delta_kzt ?? (value != null ? value - median : null)
+  if (percent == null || delta == null) return null
+  const rounded = Math.round(Math.abs(percent) * 10) / 10
+  if (Math.abs(percent) < 0.05) return "На уровне рынка"
+  return `На ${rounded}% ${percent < 0 ? "дешевле" : "дороже"} · ${delta < 0 ? "−" : "+"}${price(Math.abs(delta))}`
+}
+
+function MarketRuler({ stats, value }: { stats: MarketStats; value: number | null }) {
+  const { low, median, high } = stats
+  const points = [low, median, high, ...(value != null ? [value] : [])]
+  const min = Math.min(...points)
+  const max = Math.max(...points)
+  const position = (n: number) => min === max ? 50 : 4 + (n - min) / (max - min) * 92
+  return <>
     {value != null && <div className="ruler" aria-hidden="true">
-      <span className="range" style={{ left: position(low), width: "calc(" + position(high) + " - " + position(low) + ")" }} />
-      <span className="tick" style={{ left: position(median) }} />
-      <span className="marker" style={{ left: position(value) }} />
+      <span className="range" style={{ left: position(low) + "%", width: "calc(" + position(high) + "% - " + position(low) + "%)" }} />
+      <span className="tick" style={{ left: position(median) + "%" }} />
+      <span className="marker" style={{ left: position(value) + "%" }} />
     </div>}
-    <div className="legend"><span>Медиана</span>{value != null && <span>Это объявление · {price(value)}</span>}</div>
-    <p>{count} {unit} {marketScopeLabel(market.scope)}. Сопоставимость {comparabilityLabel(comparability)}.</p>
-    <p>Диапазон {price(low)} - {price(high)}</p>
+    <div className="market-scale-labels">
+      <span>{price(low)}</span>
+      <strong>Медиана {price(median)}</strong>
+      <span>{price(high)}</span>
+    </div>
+    {value != null && <div className="legend"><span>25-й процентиль - 75-й процентиль</span><span>Этот товар · {price(value)}</span></div>}
+  </>
+}
+
+function MarketAnalytics({ item, market, refreshing, error, notice, refresh, setRefreshError }: {
+  item: Listing
+  market: MarketAssessment | null | undefined
+  refreshing: boolean
+  error: string
+  notice: string
+  refresh: () => void
+  setRefreshError: (value: string) => void
+}) {
+  const value = item.listing.price_kzt
+  const stats = market?.status === "ok" && market.stats && ["high", "medium"].includes(market.stats.comparability)
+    ? market.stats
+    : null
+  const samples = market?.samples ?? []
+  const excluded = Object.entries(market?.excluded_reasons ?? {}).filter(([, count]) => count > 0).sort((a, b) => b[1] - a[1])
+  const status = market?.status ?? "insufficient"
+  const delta = stats ? deltaText(market!, stats.median, value) : null
+
+  return <section className="market" aria-label="Рыночная стоимость">
+    <div className="market-head">
+      <h3>Рыночная стоимость</h3>
+      <button type="button" className="btn btn-ghost btn-small market-refresh" disabled={refreshing} onClick={refresh}>
+        <RefreshCw size={15} className={refreshing ? "spin" : ""} />{refreshing ? "Обновляем…" : "Обновить"}
+      </button>
+    </div>
+    {error && <p className="market-error" role="alert">{error} <button type="button" className="btn btn-ghost btn-small" onClick={() => setRefreshError("")}>Скрыть</button></p>}
+    {notice && <p className="market-notice" role="status">{notice}</p>}
+
+    {stats && market ? <>
+      <div className="market-labels">
+        <strong>{price(stats.median)}</strong>
+        {delta && <span className={(market.delta_percent ?? (value != null ? value - stats.median : 0)) < 0 ? "saving" : ""}>{delta}</span>}
+      </div>
+      <MarketRuler stats={stats} value={value} />
+      <p className="market-model">
+        {market.model_label ?? item.listing.title}
+        {market.city ? ` · ${market.city}` : ""}
+      </p>
+      <p className="market-meta">
+        {stats.count} {plural(stats.count)} {marketScopeLabel(stats.scope)} · сопоставимость {comparabilityLabel(stats.comparability)}
+        {market.updated_at ? ` · обновлено ${new Date(market.updated_at).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}` : ""}
+      </p>
+      <p className="market-note">Это цены предложений на OLX; фактические цены завершённых сделок сервису неизвестны.</p>
+    </> : <div className="market-warning" role="status">
+      <strong>{status === "unreliable" ? "Ориентир ненадёжен" : status === "unknown_model" ? "Модель не распознана" : status === "excluded" ? "Объявление не участвует в рыночной выборке" : "Недостаточно данных для оценки рыночной стоимости"}</strong>
+      <p>{market?.message ?? `Найдено ${market?.found ?? 0} из ${market?.required ?? 8} необходимых аналогов.`}</p>
+      {(market?.found != null || market?.required != null) && market?.message && <p>Найдено {market.found} из {market.required} необходимых аналогов.</p>}
+      {market?.model_label && <p className="market-model">{market.model_label}{market.city ? ` · ${market.city}` : ""}</p>}
+      {!market?.message && <p>Похожие по бренду или общим характеристикам товары не используются: сравнение идёт только по точной модели и конфигурации.</p>}
+      <p className="market-note">Это цены предложений на OLX; фактические цены завершённых сделок сервису неизвестны.</p>
+    </div>}
+
+    {samples.length > 0 && <details className="detail-section market-samples">
+      <summary>Посмотреть аналоги ({samples.length})<ChevronDown size={18} /></summary>
+      <div className="block-content">
+        <ul className="analogs">{samples.map((sample, index) => {
+          const url = safeOlxLink(sample.url)
+          return <li key={sample.url + index}>
+            <a href={url ?? undefined} target="_blank" rel="noopener noreferrer" onClick={event => { if (!url) event.preventDefault() }}>
+              <span>{sample.title}</span>
+              <small>{[sample.city, sample.published_at ? date(sample.published_at) : null].filter(Boolean).join(" · ")}</small>
+              <strong>{price(sample.price_kzt)} {url && <ExternalLink size={13} />}</strong>
+            </a>
+          </li>
+        })}</ul>
+        <p className="market-note">Выборка: {market?.city || "город не указан"} и Казахстан, объявления до 30 дней, без запчастей, рассрочки, копий и дублей. Влияние одного продавца ограничено.</p>
+      </div>
+    </details>}
+
+    {excluded.length > 0 && <details className="detail-section market-excluded">
+      <summary>Исключено при расчёте: {market?.excluded_count ?? excluded.reduce((sum, [, count]) => sum + count, 0)}<ChevronDown size={18} /></summary>
+      <div className="block-content"><dl className="facts">{excluded.map(([reason, count]) => <div key={reason}>
+        <dt>{excludedReasonLabel(reason)}</dt><dd>{count}</dd>
+      </div>)}</dl></div>
+    </details>}
   </section>
 }
 
@@ -60,6 +146,11 @@ export function Pricing({ item, request, token }: { item: Listing; request: Requ
   const [points, setPoints] = useState<PricePoint[] | null>(null)
   const [error, setError] = useState(false)
   const [retry, setRetry] = useState(0)
+  const [market, setMarket] = useState<MarketAssessment | null | undefined>(item.market)
+  const [refreshing, setRefreshing] = useState(false)
+  const [refreshError, setRefreshError] = useState("")
+  const [notice, setNotice] = useState("")
+  useEffect(() => { setMarket(item.market); setRefreshError(""); setNotice("") }, [item.id, item.market])
   useEffect(() => {
     const controller = new AbortController()
     const { signal } = controller
@@ -70,8 +161,24 @@ export function Pricing({ item, request, token }: { item: Listing; request: Requ
       .catch(() => { if (!signal.aborted) setError(true) })
     return () => controller.abort()
   }, [item.id, item.listing.price_kzt, request, token, retry])
+  async function refreshMarket() {
+    if (refreshing) return
+    setRefreshing(true)
+    setRefreshError("")
+    setNotice("")
+    try {
+      const fresh = await request<MarketAssessment>("/api/listings/" + item.id + "/market/refresh", token, { method: "POST" })
+      setMarket(fresh)
+      setNotice("Рыночные данные обновлены.")
+    } catch (err) {
+      setRefreshError(err instanceof Error ? err.message : "Не удалось обновить рыночные данные.")
+    } finally {
+      setRefreshing(false)
+    }
+  }
   return <>
-    {item.market && <MarketRange market={item.market} value={item.listing.price_kzt} />}
+    <MarketAnalytics item={item} market={market} refreshing={refreshing} error={refreshError} notice={notice}
+      refresh={() => void refreshMarket()} setRefreshError={setRefreshError} />
     <details className="detail-section">
       <summary>История цены<ChevronDown size={18} /></summary>
       <div className="block-content">{error ?

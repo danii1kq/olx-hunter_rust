@@ -28,6 +28,35 @@ export type MarketStats = {
   comparability: string
 }
 
+export type MarketSample = {
+  url: string
+  title: string
+  price_kzt: number
+  city?: string | null
+  published_at?: string | null
+  seller_id?: string | null
+}
+
+export type MarketAssessment = {
+  version?: number
+  status: string
+  stats?: MarketStats | null
+  found: number
+  required: number
+  model_key?: string | null
+  model_label?: string | null
+  city: string
+  updated_at: string
+  source?: string
+  samples?: MarketSample[]
+  excluded_count?: number
+  excluded_reasons?: Record<string, number>
+  message?: string | null
+  target_price_kzt?: number | null
+  delta_kzt?: number | null
+  delta_percent?: number | null
+}
+
 export type ListingAnalysis = {
   score: number
   confidence?: number | null
@@ -52,9 +81,10 @@ export type Listing = {
   favorite: boolean
   included: boolean
   reason: string | null
-  market?: MarketStats | null
+  market?: MarketAssessment | null
   price_drop_percent?: number | null
   is_new?: boolean
+  analysis_stale?: boolean
 }
 
 export type WatchState = {
@@ -94,6 +124,7 @@ export type Run = {
   included: number
   pending: number
   needs_retry: number
+  stale?: number
   collection_finished: boolean
   collection_error: string | null
   analysis_error: string | null

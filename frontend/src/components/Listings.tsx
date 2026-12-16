@@ -47,10 +47,12 @@ function Highlight({ item }: { item: Listing }) {
   const drop = item.price_drop_percent
   if (drop && drop > 0) return <span className="saving"><TrendingDown size={15} />Цена снизилась на {drop}%</span>
   if (isBelowMarket(item)) {
-    const diff = Math.round(100 * (1 - item.listing.price_kzt! / item.market!.median))
+    const median = item.market?.stats?.median ?? 0
+    const diff = median > 0 ? Math.round(100 * (1 - item.listing.price_kzt! / median)) : 0
     if (diff) return <span className="saving">На {diff}% ниже рынка</span>
   }
   if (item.is_new) return <span className="fresh">Новое</span>
+  if (item.analysis_stale) return <span className="reason">Оценка устарела</span>
   return <span className="reason">{assessmentStatus(item)}</span>
 }
 
@@ -147,6 +149,7 @@ export function ListingDetail({ item, close, toggle, saving, returnFocus, token,
         <p className="subtitle">{[listing.city, date(listing.published_at)].filter(Boolean).join(" · ")}</p>
         <section className="verdict">
           <h3>{assessmentStatus(item)}{analysis && <Score score={analysis.score} />}</h3>
+          {item.analysis_stale && <p className="market-note">Оценка сделана старой версией алгоритма и помечена как устаревшая. Пересчитайте оценки в истории запуска.</p>}
           {risk && <p className="risk"><strong>Риск</strong> · {risk}</p>}
           {analysis?.summary && <p>{analysis.summary}</p>}
         </section>

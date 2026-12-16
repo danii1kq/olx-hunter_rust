@@ -46,6 +46,7 @@ export function RunSummary({ run, telegram, exporting, send }: {
   const stats = run.stats
   return <div className="run-summary">
     <p>{phaseLabel(run.status)} · найдено {run.saved} · подходит {run.included} · оценено {run.analyzed}
+      {(run.stale ?? 0) > 0 && " · устарело оценок " + run.stale}
       {stats?.model_seconds != null && " · анализ " + stats.model_seconds.toFixed(1) + " с"}
       {stats?.collection_pages != null && " · страниц " + stats.collection_pages}
       {stats?.offers_scanned != null && " · просмотрено " + stats.offers_scanned}
@@ -58,14 +59,16 @@ export function RunSummary({ run, telegram, exporting, send }: {
 
 export function RunIssues({ run, busy, resume }: { run: Run; busy: boolean; resume: (retry: boolean) => void }) {
   const retry = run.analysis_retry_at && Date.parse(run.analysis_retry_at) > Date.now() ? run.analysis_retry_at : null
-  if (!run.collection_error && !run.analysis_error && !retry && (busy || !run.pending)) return null
+  const stale = run.stale ?? 0
+  if (!run.collection_error && !run.analysis_error && !retry && (busy || (!run.pending && !stale))) return null
   return <section className="run-issues">
     {run.collection_error && <p role="alert">{run.collection_error}</p>}
     {run.analysis_error && <p role="alert">{run.analysis_error}</p>}
     {retry && <p>Лимит запросов к модели. Повтор после {new Date(retry).toLocaleString("ru-RU")}.</p>}
-    {!busy && !!run.pending && <>
-      <p>Без оценки осталось {run.pending}</p>
-      {run.pending > run.needs_retry && <button className="btn btn-outline" disabled={!!retry} onClick={() => resume(false)}>Продолжить анализ</button>}
+    {!busy && stale > 0 && <p>Оценок по старой версии алгоритма: {stale}. Пересчёт использует текущие лимиты модели.</p>}
+    {!busy && (!!run.pending || stale > 0) && <>
+      {!!run.pending && <p>Без оценки осталось {run.pending}</p>}
+      {(run.pending > run.needs_retry || stale > 0) && <button className="btn btn-outline" disabled={!!retry} onClick={() => resume(false)}>{stale > 0 && !run.pending ? "Пересчитать оценки" : "Продолжить анализ"}</button>}
       {run.needs_retry > 0 && <button className="btn btn-outline" disabled={!!retry} onClick={() => resume(true)}>Повторить оценки</button>}
     </>}
   </section>

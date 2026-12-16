@@ -35,7 +35,25 @@ export async function openHunter(page: Page, options: Options = {}) {
       published_at: "2026-12-01T08:00:00Z", image_url: photo, photos: [photo, photo + "2"] },
     analysis: { verdict: "inspect", score: 9, summary: "Подходит по характеристикам.", pros: ["Хорошая цена"],
       risks: ["Неизвестен износ батареи"], questions_to_seller: ["Сколько держит батарея?"] },
-    market: { median: 168000, count: 12, low: 147000, high: 183000, scope: "model_city", comparability: id === 2 ? "low" : "high" },
+    market: id === 2 ? {
+      version: 3, status: "unreliable", stats: null, found: 5, required: 8,
+      model_key: "laptop:lenovo:thinkpad:t14", model_label: "Lenovo ThinkPad T14 · 16/512 ГБ",
+      city: "Алматы", updated_at: "2026-12-01T08:00:00Z", source: "observations",
+      samples: [], excluded_count: 2, excluded_reasons: { outlier: 2 },
+      message: "Ориентир ненадёжен: выборка распадается на разные ценовые группы. Найдено 5 из 8 необходимых аналогов.",
+    } : {
+      version: 3, status: "ok",
+      stats: { median: 168000, count: 12, low: 147000, high: 183000, scope: "model_memory_city", comparability: "high" },
+      found: 12, required: 8, model_key: "laptop:lenovo:thinkpad:t14", model_label: "Lenovo ThinkPad T14 · 16/512 ГБ",
+      city: "Алматы", updated_at: "2026-12-01T08:00:00Z", source: "observations",
+      samples: [
+        { url: "https://www.olx.kz/d/obyavlenie/analog-ID901.html", title: "Lenovo ThinkPad T14 Gen 2 16/512", price_kzt: 165000, city: "Алматы", published_at: "2026-11-30T08:00:00Z" },
+        { url: "https://www.olx.kz/d/obyavlenie/analog-ID902.html", title: "Lenovo ThinkPad T14 Gen 2 16/512 SSD", price_kzt: 171000, city: "Алматы", published_at: "2026-11-29T08:00:00Z" },
+      ],
+      excluded_count: 2, excluded_reasons: { seller_limit: 1, outlier: 1 },
+      target_price_kzt: 139000 + id * 1000, delta_kzt: (139000 + id * 1000) - 168000,
+      delta_percent: Math.round(((139000 + id * 1000) - 168000) / 168000 * 1000) / 10,
+    },
     price_drop_percent: id % 2 === 1 ? 8 : null,
   })
 
@@ -111,6 +129,20 @@ export async function openHunter(page: Page, options: Options = {}) {
         (!q.has("q") || item.listing.title.includes(q.get("q")!)) &&
         (!q.has("verdict") || item.analysis?.verdict === q.get("verdict"))
       ).slice(offset, offset + limit))
+    }
+    if (path.endsWith("/market/refresh")) {
+      const id = Number(path.split("/")[1])
+      const item = state.items.find(entry => entry.id === id)!
+      item.market = {
+        version: 3, status: "ok",
+        stats: { median: 165000, count: 15, low: 150000, high: 180000, scope: "model_memory_city", comparability: "high" },
+        found: 15, required: 8, model_key: "laptop:lenovo:thinkpad:t14", model_label: "Lenovo ThinkPad T14 · 16/512 ГБ",
+        city: "Алматы", updated_at: "2026-12-01T09:00:00Z", source: "olx",
+        samples: item.market?.samples ?? [], excluded_count: 1, excluded_reasons: { outlier: 1 },
+        target_price_kzt: item.listing.price_kzt, delta_kzt: (item.listing.price_kzt ?? 0) - 165000,
+        delta_percent: Math.round(((item.listing.price_kzt ?? 0) - 165000) / 165000 * 1000) / 10,
+      }
+      return respond(item.market)
     }
     if (path.endsWith("/favorite")) {
       const id = Number(path.split("/")[1])

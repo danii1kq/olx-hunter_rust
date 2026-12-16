@@ -208,6 +208,31 @@ test("фотографии листаются свайпом, вопросы м�
   await expect(page.locator("body")).toHaveAttribute("data-copied", "Сколько держит батарея?")
 })
 
+test("рыночные аналоги, причины исключения и обновление данных", async ({ page }) => {
+  const state = await openHunter(page)
+  await page.locator(".card-main").first().click()
+  await expect(page.getByText("Рыночная стоимость")).toBeVisible()
+  await expect(page.locator(".market-labels")).toContainText("168 000 ₸")
+  await page.getByText("Посмотреть аналоги (2)").click()
+  await expect(page.locator(".analogs li")).toHaveCount(2)
+  await page.getByText("Исключено при расчёте: 2").click()
+  await expect(page.getByText("выброс по цене")).toBeVisible()
+  await page.getByRole("button", { name: "Обновить", exact: true }).click()
+  await expect(page.locator(".market-notice")).toContainText("обновлены")
+  await expect(page.locator(".market-labels")).toContainText("165 000 ₸")
+  expect(state.commands).toContain("listings/1/market/refresh")
+  expect(state.errors).toEqual([])
+})
+
+test("недостаточно аналогов не показывает ложную медиану", async ({ page }) => {
+  await openHunter(page)
+  await page.locator(".card-main").nth(1).click()
+  await expect(page.locator(".market-warning")).toBeVisible()
+  await expect(page.locator(".market-warning")).toContainText("Найдено 5 из 8")
+  await expect(page.locator(".ruler")).toHaveCount(0)
+  expect(await page.locator(".market-warning").innerText()).not.toContain("72 000")
+})
+
 test("обычный пользователь и завершение сессии во время просмотра", async ({ page }) => {
   await openHunter(page)
   await page.getByLabel("Настройки поиска", { exact: true }).click()
