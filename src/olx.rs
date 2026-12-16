@@ -60,6 +60,9 @@ pub struct CollectOptions {
     /// Market refresh mode bypasses user budget/city/query filters and
     /// returns raw OLX offers for exact product recognition later.
     pub market_mode: bool,
+    /// Receives every raw OLX listing before user budget/filter checks so
+    /// normal searches also fill the independent market observations table.
+    pub observation_sink: Option<mpsc::UnboundedSender<Listing>>,
     pub stop: CancellationToken,
 }
 
@@ -420,7 +423,13 @@ async fn collect_with(
                     Ok(Some(listing)) => {
                         let identity = olx_id(&listing.url).unwrap_or_else(|| listing.url.clone());
                         let is_known = options.known.contains(&identity);
-                        if !seen.insert(identity.clone()) || (is_known && !options.check_known) {
+                        if !seen.insert(identity.clone()) {
+                            continue;
+                        }
+                        if let Some(observation_sink) = &options.observation_sink {
+                            let _ = observation_sink.send(listing.clone());
+                        }
+                        if is_known && !options.check_known {
                             continue;
                         }
                         if !options.market_mode
@@ -810,6 +819,7 @@ mod tests {
                 known,
                 check_known: false,
                 market_mode: false,
+                observation_sink: None,
                 stop: CancellationToken::new(),
             },
             sender,
@@ -912,6 +922,7 @@ mod tests {
                 known: HashSet::new(),
                 check_known: false,
                 market_mode: false,
+                observation_sink: None,
                 stop: CancellationToken::new(),
             },
             sender,
@@ -989,6 +1000,7 @@ mod tests {
                 known: HashSet::new(),
                 check_known: false,
                 market_mode: false,
+                observation_sink: None,
                 stop: CancellationToken::new(),
             },
             sender,
@@ -1023,6 +1035,7 @@ mod tests {
                 known,
                 check_known: true,
                 market_mode: false,
+                observation_sink: None,
                 stop: CancellationToken::new(),
             },
             sender,

@@ -24,7 +24,7 @@ use crate::olx::{CollectOptions, Collector};
 use crate::product::{ProductIdentity, recognize};
 use crate::storage::{self, MarketObservationRow, StorageError};
 
-pub const MARKET_VERSION: u32 = 3;
+pub const MARKET_VERSION: u32 = 4;
 pub const MIN_SAMPLES: usize = 8;
 pub const HIGH_CONFIDENCE_SAMPLES: usize = 15;
 pub const MAX_AGE_DAYS: i64 = 30;
@@ -87,6 +87,21 @@ pub struct MarketSample {
     pub seller_id: Option<String>,
 }
 
+/// Separate geography bucket (city or country) so the UI can explain both
+/// sample sizes even when one of them is insufficient or unreliable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketBucket {
+    pub scope: String,
+    pub label: String,
+    pub status: String,
+    pub found: usize,
+    pub required: usize,
+    #[serde(default)]
+    pub stats: Option<MarketStats>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
 /// Complete persisted market result for one listing. The same document is
 /// returned by the API, passed to the model and used in Telegram captions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -121,6 +136,10 @@ pub struct MarketAssessment {
     pub delta_kzt: Option<i64>,
     #[serde(default)]
     pub delta_percent: Option<f64>,
+    #[serde(default)]
+    pub city_bucket: Option<MarketBucket>,
+    #[serde(default)]
+    pub country_bucket: Option<MarketBucket>,
 }
 
 impl MarketAssessment {
@@ -392,6 +411,8 @@ impl MarketIndex {
             target_price_kzt: target_price,
             delta_kzt: None,
             delta_percent: None,
+            city_bucket: None,
+            country_bucket: None,
         };
         if let Some(exclusion) = &identity.exclusion {
             let mut assessment = base;
@@ -469,6 +490,11 @@ impl MarketIndex {
             {
                 excluded_reason = Some("cpu_mismatch");
             } else if target_identity.category == "laptop"
+                && target_identity.gpu.is_some()
+                && target_identity.gpu != candidate_identity.gpu
+            {
+                excluded_reason = Some("gpu_mismatch");
+            } else if target_identity.category == "laptop"
                 && target_identity.ram_gb.is_some()
                 && target_identity.ram_gb != candidate_identity.ram_gb
             {
@@ -532,58 +558,71 @@ impl MarketIndex {
             target_identity,
             target_price,
         );
-        // Prefer a reliable city sample, then a reliable country sample,
-        // then the most informative failure result.
-        let chosen = if city_result
+        let city_bucket = city_result
             .as_ref()
-            .is_some_and(|bucket| matches!(bucket.outcome, MarketOutcome::Ok(..)))
-        {
-            city_result.as_ref().expect("checked above")
-        } else if matches!(country_result.outcome, MarketOutcome::Ok(..)) {
-            &country_result
-        } else if let Some(city) = &city_result {
-            city
+            .map(|result| bucket_summary(city_scope, &city, result));
+        let country_bucket = bucket_summary(country_scope, "Казахстан", &country_result);
+        let bucket_rank = |status: &str| match status {
+            "ok" => 3,
+            "unreliable" => 2,
+            "insufficient" => 1,
+            _ => 0,
+        };
+        // Prefer a reliable city sample, then a reliable country sample,
+        // then the most informative failure bucket (for example city has 1
+        // analog while country has 8 but they are too dispersed).
+        let pick_city = match &city_bucket {
+            Some(city_summary) => {
+                let city_rank = bucket_rank(&city_summary.status);
+                let country_rank = bucket_rank(&country_bucket.status);
+                city_rank > country_rank
+                    || (city_rank == country_rank && city_summary.found >= country_bucket.found)
+            }
+            None => false,
+        };
+        let (chosen_bucket, chosen_result) = if pick_city {
+            (
+                city_bucket.clone().expect("city bucket exists"),
+                city_result.as_ref().expect("city result exists"),
+            )
         } else {
-            &country_result
+            (country_bucket.clone(), &country_result)
         };
         let mut assessment = base;
         assessment.model_key = identity.model_key.clone();
         assessment.model_label = Some(identity.display_label());
-        match &chosen.outcome {
-            MarketOutcome::Ok(stats, _) => {
-                let mut stats = stats.clone();
-                stats.comparability = comparability_for(&stats.scope, stats.count).to_string();
-                assessment.status = "ok".into();
-                if let Some(price) = target_price.filter(|price| *price > 0) {
+        assessment.city_bucket = city_bucket;
+        assessment.country_bucket = Some(country_bucket);
+        assessment.found = chosen_bucket.found;
+        assessment.samples = chosen_result.samples.clone();
+        assessment.stats = chosen_bucket.stats.clone();
+        assessment.status = chosen_bucket.status.clone();
+        match chosen_bucket.status.as_str() {
+            "ok" => {
+                if let Some(stats) = assessment.stats.as_ref()
+                    && let Some(price) = target_price.filter(|price| *price > 0)
+                {
                     let delta = price - stats.median;
                     assessment.delta_kzt = Some(delta);
                     assessment.delta_percent =
                         Some(((delta as f64 / stats.median as f64) * 1000.0).round() / 10.0);
                 }
-                assessment.found = stats.count;
-                assessment.samples = chosen.samples.clone();
-                assessment.stats = Some(stats);
             }
-            MarketOutcome::Insufficient { found } => {
-                assessment.status = "insufficient".into();
-                assessment.found = *found;
-                assessment.samples = chosen.samples.clone();
+            "unreliable" => {
+                let reason = chosen_bucket
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| "цены аналогов слишком сильно различаются".into());
+                assessment.message = Some(format!("Надёжная медиана пока недоступна. {reason}"));
+            }
+            _ => {
                 assessment.message = Some(format!(
                     "Недостаточно данных для оценки рыночной стоимости. Найдено {} из {} необходимых аналогов.",
-                    found, MIN_SAMPLES
-                ));
-            }
-            MarketOutcome::Unreliable { found, reason } => {
-                assessment.status = "unreliable".into();
-                assessment.found = *found;
-                assessment.samples = chosen.samples.clone();
-                assessment.message = Some(format!(
-                    "Ориентир ненадёжен: {reason} Найдено {} из {} необходимых аналогов.",
-                    found, MIN_SAMPLES
+                    chosen_bucket.found, MIN_SAMPLES
                 ));
             }
         }
-        for (reason, count) in &chosen.extra_excluded {
+        for (reason, count) in &chosen_result.extra_excluded {
             *assessment
                 .excluded_reasons
                 .entry(reason.clone())
@@ -667,6 +706,42 @@ struct BucketResult {
     outcome: MarketOutcome,
     samples: Vec<MarketSample>,
     extra_excluded: BTreeMap<String, usize>,
+}
+
+fn bucket_summary(scope: &str, label: &str, result: &BucketResult) -> MarketBucket {
+    match &result.outcome {
+        MarketOutcome::Ok(stats, _) => {
+            let mut stats = stats.clone();
+            stats.comparability = comparability_for(&stats.scope, stats.count).to_string();
+            MarketBucket {
+                scope: stats.scope.clone(),
+                label: label.to_string(),
+                status: "ok".into(),
+                found: stats.count,
+                required: MIN_SAMPLES,
+                stats: Some(stats),
+                message: None,
+            }
+        }
+        MarketOutcome::Insufficient { found } => MarketBucket {
+            scope: scope.to_string(),
+            label: label.to_string(),
+            status: "insufficient".into(),
+            found: *found,
+            required: MIN_SAMPLES,
+            stats: None,
+            message: None,
+        },
+        MarketOutcome::Unreliable { found, reason } => MarketBucket {
+            scope: scope.to_string(),
+            label: label.to_string(),
+            status: "unreliable".into(),
+            found: *found,
+            required: MIN_SAMPLES,
+            stats: None,
+            message: Some(reason.clone()),
+        },
+    }
 }
 
 fn evaluate_bucket(
@@ -783,6 +858,24 @@ fn exclusion_message(reason: &str) -> String {
 
 static REFRESH_LOCKS: Lazy<AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>> =
     Lazy::new(|| AsyncMutex::new(HashMap::new()));
+static REFRESH_EPOCH: Lazy<std::sync::Mutex<HashMap<String, u64>>> =
+    Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn refresh_epoch(key: &str) -> u64 {
+    REFRESH_EPOCH
+        .lock()
+        .expect("refresh epoch mutex")
+        .get(key)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn bump_refresh_epoch(key: &str) -> u64 {
+    let mut epochs = REFRESH_EPOCH.lock().expect("refresh epoch mutex");
+    let entry = epochs.entry(key.to_string()).or_default();
+    *entry += 1;
+    *entry
+}
 
 async fn refresh_lock(key: &str) -> Arc<AsyncMutex<()>> {
     let mut locks = REFRESH_LOCKS.lock().await;
@@ -983,6 +1076,8 @@ pub fn ensure_market_backfill(connection: &mut Connection) -> storage::StorageRe
             storage::upsert_market_observation(connection, &row)?;
         }
     }
+    let now = timestamp();
+    storage::prune_expired_market_observations(connection, &now)?;
     let updated = recompute_all_run_markets(connection, "observations")?;
     storage::clear_all_market_cache(connection)?;
     storage::set_app_setting(
@@ -993,37 +1088,86 @@ pub fn ensure_market_backfill(connection: &mut Connection) -> storage::StorageRe
     Ok(updated)
 }
 
-async fn load_market_index(db_path: &Path) -> Result<MarketIndex, MarketRefreshError> {
-    let snapshots = market_db(db_path, |connection| {
-        storage::market_observation_snapshots(connection)
+/// Stable fingerprint of the market facts that influenced an AI analysis.
+/// Timestamps, sample URLs and exclusion counters do not trigger a costly
+/// re-analysis; status, median, range and product configuration do.
+pub fn analysis_market_hash(assessment: &MarketAssessment) -> String {
+    use sha2::{Digest, Sha256};
+    let stats = assessment.stats.as_ref().map(|stats| {
+        serde_json::json!({
+            "median": stats.median,
+            "low": stats.low,
+            "high": stats.high,
+            "count": stats.count,
+            "scope": stats.scope,
+            "comparability": stats.comparability,
+        })
+    });
+    let canonical = serde_json::json!({
+        "status": assessment.status,
+        "model_key": assessment.model_key,
+        "city": assessment.city.to_lowercase(),
+        "stats": stats,
+    });
+    hex::encode(Sha256::digest(canonical.to_string().as_bytes()))
+}
+
+pub fn market_json_analysis_hash(market_json: Option<&str>) -> String {
+    market_json
+        .and_then(|text| serde_json::from_str::<MarketAssessment>(text).ok())
+        .map(|assessment| analysis_market_hash(&assessment))
+        .unwrap_or_else(|| "legacy".into())
+}
+
+async fn load_index_for_base(
+    db_path: &Path,
+    base_key: &str,
+) -> Result<MarketIndex, MarketRefreshError> {
+    let base_key = base_key.to_string();
+    let snapshots = market_db(db_path, move |connection| {
+        let now = timestamp();
+        storage::market_observation_snapshots_for_model(connection, &base_key, &now)
     })
     .await?;
     Ok(MarketIndex::from_snapshots(&snapshots))
 }
 
-async fn cached_assessment(
+async fn fresh_refresh_cache(
     db_path: &Path,
-    model_key: &str,
+    base_key: &str,
     city_key: &str,
-) -> Result<Option<MarketAssessment>, MarketRefreshError> {
-    let model_key = model_key.to_string();
+) -> Result<Option<storage::MarketRefreshCache>, MarketRefreshError> {
+    let base_key = base_key.to_string();
     let city_key = city_key.to_string();
-    let cached = market_db(db_path, move |connection| {
+    market_db(db_path, move |connection| {
         let now = timestamp();
-        storage::load_market_cache(connection, &model_key, &city_key, &now)
+        storage::market_refresh_cache(connection, &base_key, &city_key, &now)
     })
-    .await?;
-    Ok(cached.and_then(|json| {
-        serde_json::from_str::<MarketAssessment>(&json)
-            .ok()
-            .filter(|assessment| assessment.version == MARKET_VERSION)
-    }))
+    .await
+}
+
+async fn compute_assessment(
+    db_path: &Path,
+    target: &Listing,
+    base_key: &str,
+    city: &str,
+    source: &str,
+    updated_at: Option<String>,
+) -> Result<MarketAssessment, MarketRefreshError> {
+    let index = load_index_for_base(db_path, base_key).await?;
+    let mut assessment = index.assess(target, city, target.price_kzt, source);
+    if let Some(updated_at) = updated_at {
+        assessment.updated_at = updated_at;
+    }
+    Ok(assessment)
 }
 
 /// Independent market refresh: queries OLX without user budget or keyword
 /// filters (at most three pages), stores observations and recalculates all
-/// affected run items. Respects the 12-hour shared cache, single-flight per
-/// model and the server limit of 10 additional searches per hour.
+/// affected run items. The shared cache stores only freshness of the
+/// observation query; each listing gets its own assessment with its own
+/// exclusion of self, delta and percentages. Concurrent refreshes of one
+/// model are coalesced, including manual forced refreshes.
 pub async fn refresh_market_for_listing(
     db_path: PathBuf,
     collector: Arc<dyn Collector>,
@@ -1050,15 +1194,47 @@ pub async fn refresh_market_for_listing(
         .clone()
         .unwrap_or_else(|| model_key.clone());
     let city_key = city_text.to_lowercase();
+    let lock_key = format!("{}|{base_key}|{city_key}", db_path.display());
+    let start_epoch = refresh_epoch(&lock_key);
 
-    if !force && let Some(cached) = cached_assessment(&db_path, &model_key, &city_key).await? {
-        return Ok(cached);
+    if !force && let Some(cache) = fresh_refresh_cache(&db_path, &base_key, &city_key).await? {
+        return compute_assessment(
+            &db_path,
+            &target,
+            &base_key,
+            &city_text,
+            "observations",
+            Some(cache.refreshed_at),
+        )
+        .await;
     }
 
-    let lock = refresh_lock(&format!("{base_key}|{city_key}")).await;
+    let lock = refresh_lock(&lock_key).await;
     let _guard = lock.lock().await;
-    if !force && let Some(cached) = cached_assessment(&db_path, &model_key, &city_key).await? {
-        return Ok(cached);
+    if !force && let Some(cache) = fresh_refresh_cache(&db_path, &base_key, &city_key).await? {
+        return compute_assessment(
+            &db_path,
+            &target,
+            &base_key,
+            &city_text,
+            "observations",
+            Some(cache.refreshed_at),
+        )
+        .await;
+    }
+    if force && refresh_epoch(&lock_key) != start_epoch {
+        // Another manual refresh of this model completed while this request
+        // was waiting on the per-model lock; reuse its fresh observations.
+        let cache = fresh_refresh_cache(&db_path, &base_key, &city_key).await?;
+        return compute_assessment(
+            &db_path,
+            &target,
+            &base_key,
+            &city_text,
+            "olx",
+            cache.map(|entry| entry.refreshed_at),
+        )
+        .await;
     }
 
     let model_key_for_log = model_key.clone();
@@ -1078,15 +1254,15 @@ pub async fn refresh_market_for_listing(
         if force {
             return Err(MarketRefreshError::RateLimited);
         }
-        let index = load_market_index(&db_path).await?;
-        let mut assessment = index.assess(&target, &city_text, target.price_kzt, "observations");
-        if assessment.message.is_none() {
-            assessment.message = Some(format!(
-                "Дополнительный поиск по модели временно ограничен ({} в час).",
-                MAX_REFRESH_PER_HOUR
-            ));
-        }
-        return Ok(assessment);
+        return compute_assessment(
+            &db_path,
+            &target,
+            &base_key,
+            &city_text,
+            "observations",
+            None,
+        )
+        .await;
     }
 
     let config = Config::market_search(&identity.search_query(), &city_text);
@@ -1099,6 +1275,7 @@ pub async fn refresh_market_for_listing(
                 known: HashSet::new(),
                 check_known: true,
                 market_mode: true,
+                observation_sink: None,
                 stop: CancellationToken::new(),
             },
             sink_tx,
@@ -1114,8 +1291,15 @@ pub async fn refresh_market_for_listing(
         if force {
             return Err(MarketRefreshError::Collector(error));
         }
-        let index = load_market_index(&db_path).await?;
-        return Ok(index.assess(&target, &city_text, target.price_kzt, "observations"));
+        return compute_assessment(
+            &db_path,
+            &target,
+            &base_key,
+            &city_text,
+            "observations",
+            None,
+        )
+        .await;
     }
     let rows: Vec<MarketObservationRow> = listings
         .iter()
@@ -1127,14 +1311,30 @@ pub async fn refresh_market_for_listing(
     let city_key_for_db = city_key.clone();
     let model_key_for_db = model_key.clone();
     let base_key_for_db = base_key.clone();
+    let (refreshed_at, expires_at) = cache_times();
+    let refreshed_for_db = refreshed_at.clone();
+    let expires_for_db = expires_at.clone();
     let assessment = market_db(&db_path, move |connection| {
         for row in &rows {
             storage::upsert_market_observation(connection, row)?;
         }
-        storage::clear_all_market_cache(connection)?;
-        let snapshots = storage::market_observation_snapshots(connection)?;
+        let now_text = timestamp();
+        storage::prune_expired_market_observations(connection, &now_text)?;
+        storage::clear_market_cache(connection, &base_key_for_db)?;
+        storage::save_market_refresh_cache(
+            connection,
+            &base_key_for_db,
+            &city_key_for_db,
+            &refreshed_for_db,
+            &expires_for_db,
+            "olx",
+        )?;
+        let snapshots = storage::market_observation_snapshots_for_model(
+            connection,
+            &base_key_for_db,
+            &now_text,
+        )?;
         let index = MarketIndex::from_snapshots(&snapshots);
-        let (computed_at, expires_at) = cache_times();
         let mut target_assessment: Option<MarketAssessment> = None;
         for (run_id, listing_id, snapshot, profile, _) in
             storage::run_items_market_context(connection)?
@@ -1149,19 +1349,11 @@ pub async fn refresh_market_for_listing(
             let Ok(config) = Config::from_profile_json(&profile) else {
                 continue;
             };
-            let item_assessment = index.assess(&listing, &config.city, listing.price_kzt, "olx");
+            let mut item_assessment =
+                index.assess(&listing, &config.city, listing.price_kzt, "olx");
+            item_assessment.updated_at = refreshed_for_db.clone();
             let json = serde_json::to_string(&item_assessment)?;
             storage::update_run_item_market(connection, run_id, listing_id, &json)?;
-            if let Some(item_model_key) = item_identity.model_key.as_ref() {
-                storage::save_market_cache(
-                    connection,
-                    item_model_key,
-                    &config.city,
-                    &json,
-                    &computed_at,
-                    &expires_at,
-                )?;
-            }
             if item_identity.model_key.as_deref() == Some(model_key_for_db.as_str())
                 && config.city.trim().to_lowercase() == city_key_for_db
             {
@@ -1169,23 +1361,100 @@ pub async fn refresh_market_for_listing(
             }
         }
         if target_assessment.is_none() {
-            let item_assessment =
+            let mut item_assessment =
                 index.assess(&target_for_db, &city_for_db, target_for_db.price_kzt, "olx");
-            let json = serde_json::to_string(&item_assessment)?;
-            storage::save_market_cache(
-                connection,
-                &model_key_for_db,
-                &city_key_for_db,
-                &json,
-                &computed_at,
-                &expires_at,
-            )?;
+            item_assessment.updated_at = refreshed_for_db;
             target_assessment = Some(item_assessment);
         }
         Ok(target_assessment.expect("assessment is always set"))
     })
     .await?;
+    bump_refresh_epoch(&lock_key);
     Ok(assessment)
+}
+
+enum MarketQueueJob {
+    Refresh {
+        db_path: PathBuf,
+        collector: Arc<dyn Collector>,
+        listing: Box<Listing>,
+        city: String,
+    },
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+static MARKET_QUEUE: Lazy<mpsc::Sender<MarketQueueJob>> = Lazy::new(|| {
+    let (sender, mut receiver) = mpsc::channel::<MarketQueueJob>(64);
+    std::thread::Builder::new()
+        .name("olx-market-refresh".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("market refresh runtime is valid");
+            runtime.block_on(async move {
+                while let Some(job) = receiver.recv().await {
+                    match job {
+                        MarketQueueJob::Refresh {
+                            db_path,
+                            collector,
+                            listing,
+                            city,
+                        } => {
+                            if let Err(error) = refresh_market_for_listing(
+                                db_path, collector, *listing, city, false,
+                            )
+                            .await
+                            {
+                                eprintln!("Не удалось обновить рыночные данные: {error}");
+                            }
+                        }
+                        MarketQueueJob::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            });
+        })
+        .expect("market refresh worker thread starts");
+    sender
+});
+
+/// Schedules a bounded background OLX market refresh. Normal scanning never
+/// waits for these searches; duplicate model jobs are coalesced by the
+/// 12-hour cache and per-model lock inside `refresh_market_for_listing`.
+pub fn enqueue_market_refresh(
+    db_path: PathBuf,
+    collector: Arc<dyn Collector>,
+    listing: Listing,
+    city: String,
+) {
+    let identity = recognize(&listing);
+    if !identity.comparable() {
+        return;
+    }
+    if let Err(error) = MARKET_QUEUE.try_send(MarketQueueJob::Refresh {
+        db_path,
+        collector,
+        listing: Box::new(listing),
+        city,
+    }) {
+        match error {
+            mpsc::error::TrySendError::Full(_) => {
+                eprintln!("Очередь рыночных обновлений заполнена, задача отложена.");
+            }
+            mpsc::error::TrySendError::Closed(_) => {}
+        }
+    }
+}
+
+/// Waits until all previously queued background market refreshes finish.
+pub async fn wait_market_refresh_queue_idle() {
+    let (done, wait) = tokio::sync::oneshot::channel();
+    if MARKET_QUEUE.send(MarketQueueJob::Flush(done)).await.is_ok() {
+        let _ = wait.await;
+    }
 }
 
 #[cfg(test)]
@@ -1572,6 +1841,222 @@ mod tests {
         assert_eq!(left.unwrap().stats.unwrap().median, 134_000);
         assert_eq!(right.unwrap().stats.unwrap().median, 134_000);
         assert_eq!(collector.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn two_listings_of_same_model_get_isolated_assessments_and_self_exclusion() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hunter.sqlite3");
+        storage::initialize(&db_path).unwrap();
+        let mut listings: Vec<Listing> = (0..8)
+            .map(|index| s24_listing(100 + index, 135_000 + index as i64 * 1000))
+            .collect();
+        let target_a = s24_listing(900, 139_000);
+        let target_b = s24_listing(901, 131_000);
+        listings.push(target_a.clone());
+        listings.push(target_b.clone());
+        let collector = Arc::new(RefreshCollector {
+            listings,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            market_flags: std::sync::Mutex::new(Vec::new()),
+        });
+        let first = refresh_market_for_listing(
+            db_path.clone(),
+            collector.clone(),
+            target_a.clone(),
+            "Алматы".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.status, "ok");
+        let stats_a = first.stats.clone().unwrap();
+        assert_eq!(stats_a.count, 9);
+        assert_eq!(stats_a.median, 138_000);
+        assert_eq!(first.delta_kzt, Some(1_000));
+        assert!(
+            first
+                .samples
+                .iter()
+                .all(|sample| !sample.url.contains("ID900"))
+        );
+        assert!(
+            first
+                .samples
+                .iter()
+                .any(|sample| sample.url.contains("ID901"))
+        );
+
+        let second = refresh_market_for_listing(
+            db_path.clone(),
+            collector.clone(),
+            target_b.clone(),
+            "Алматы".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            collector.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "shared freshness cache must not repeat the OLX query"
+        );
+        assert_eq!(second.status, "ok");
+        assert_eq!(second.target_price_kzt, Some(131_000));
+        assert_eq!(second.delta_kzt, Some(-8_000));
+        assert_ne!(second.delta_kzt, first.delta_kzt);
+        assert!(
+            second
+                .samples
+                .iter()
+                .all(|sample| !sample.url.contains("ID901"))
+        );
+        assert!(
+            second
+                .samples
+                .iter()
+                .any(|sample| sample.url.contains("ID900"))
+        );
+        assert_eq!(second.stats.unwrap().median, 139_000);
+    }
+
+    #[test]
+    fn seven_analogs_are_insufficient_and_eight_are_enough() {
+        let mut snapshots: Vec<String> = (0..7)
+            .map(|index| {
+                snapshot(
+                    100 + index,
+                    "Samsung Galaxy S24 128GB",
+                    140_000 + index as i64 * 1000,
+                    s24_attrs(),
+                )
+            })
+            .collect();
+        let attrs = s24_attrs();
+        let target = Listing {
+            url: "https://www.olx.kz/d/obyavlenie/target-ID9999.html".into(),
+            title: "Samsung Galaxy S24 128GB".into(),
+            price_kzt: Some(138_000),
+            city: Some("Алматы".into()),
+            attributes: attrs
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            ..Default::default()
+        };
+        let seven = MarketIndex::from_snapshots(&snapshots).assess(
+            &target,
+            "Алматы",
+            Some(138_000),
+            "observations",
+        );
+        assert_eq!(seven.status, "insufficient");
+        assert_eq!(seven.found, 7);
+        assert!(seven.stats.is_none());
+        snapshots.push(snapshot(107, "Samsung Galaxy S24 128GB", 147_000, attrs));
+        let eight = MarketIndex::from_snapshots(&snapshots).assess(
+            &target,
+            "Алматы",
+            Some(138_000),
+            "observations",
+        );
+        assert_eq!(eight.status, "ok");
+        assert_eq!(eight.found, 8);
+        assert_eq!(eight.stats.unwrap().count, 8);
+    }
+
+    #[test]
+    fn reports_city_and_country_buckets_separately() {
+        let mut snapshots = vec![snapshot(
+            1,
+            "Samsung Galaxy S24 128GB",
+            140_000,
+            s24_attrs(),
+        )];
+        let mut astana = |id: usize, price: i64| {
+            let mut value: Value = serde_json::from_str(&snapshot(
+                id,
+                "Samsung Galaxy S24 128GB",
+                price,
+                s24_attrs(),
+            ))
+            .unwrap();
+            value["city"] = Value::String("Астана".into());
+            snapshots.push(value.to_string());
+        };
+        for index in 0..3 {
+            astana(10 + index, 100_000);
+        }
+        for index in 0..4 {
+            astana(20 + index, 300_000);
+        }
+        let index = MarketIndex::from_snapshots(&snapshots);
+        let attrs = s24_attrs();
+        let target = Listing {
+            url: "https://www.olx.kz/d/obyavlenie/target-ID9999.html".into(),
+            title: "Samsung Galaxy S24 128GB".into(),
+            price_kzt: Some(138_000),
+            city: Some("Алматы".into()),
+            attributes: attrs
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            ..Default::default()
+        };
+        let assessment = index.assess(&target, "Алматы", Some(138_000), "observations");
+        assert_eq!(assessment.status, "unreliable");
+        let city = assessment.city_bucket.unwrap();
+        let country = assessment.country_bucket.unwrap();
+        assert_eq!(city.status, "insufficient");
+        assert_eq!(city.found, 1);
+        assert_eq!(city.label, "Алматы");
+        assert_eq!(country.status, "unreliable");
+        assert_eq!(country.found, 8);
+        assert_eq!(country.label, "Казахстан");
+        let message = assessment.message.unwrap();
+        assert!(
+            message.contains("Надёжная медиана пока недоступна"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ten_concurrent_forced_refreshes_share_one_olx_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hunter.sqlite3");
+        storage::initialize(&db_path).unwrap();
+        let collector = Arc::new(RefreshCollector {
+            listings: (0..9)
+                .map(|index| s24_listing(300 + index, 130_000 + index as i64 * 1000))
+                .collect(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            market_flags: std::sync::Mutex::new(Vec::new()),
+        });
+        let target = s24_listing(999, 138_000);
+        let futures = (0..10).map(|_| {
+            refresh_market_for_listing(
+                db_path.clone(),
+                collector.clone(),
+                target.clone(),
+                "Алматы".into(),
+                true,
+            )
+        });
+        let results = futures::future::join_all(futures).await;
+        for result in results {
+            let assessment = result.unwrap();
+            assert_eq!(assessment.status, "ok");
+            assert_eq!(assessment.stats.unwrap().median, 134_000);
+        }
+        assert_eq!(
+            collector.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "concurrent manual refreshes must coalesce into one search"
+        );
     }
 
     #[test]

@@ -38,6 +38,12 @@ static CPU_RE: Lazy<Regex> = Lazy::new(|| {
     )
     .expect("valid regex")
 });
+static GPU_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?i)\b(rtx\s*\d{4}(?:\s*(?:ti|super))?|gtx\s*\d{3,4}(?:\s*ti)?|radeon\s*rx\s*\d{4}[a-z]*|arc\s*a\d{3})\b",
+    )
+    .expect("valid regex")
+});
 
 const NOISE_TOKENS: &[&str] = &[
     "продам",
@@ -101,6 +107,8 @@ pub struct ProductIdentity {
     pub storage_gb: Option<u32>,
     pub ram_gb: Option<u32>,
     pub cpu: Option<String>,
+    #[serde(default)]
+    pub gpu: Option<String>,
     pub condition: Option<String>,
     /// Exact comparison key. Includes storage (and laptop specs) so 128 GB
     /// and 256 GB variants never share a median.
@@ -123,10 +131,13 @@ impl ProductIdentity {
 
     pub fn display_label(&self) -> String {
         let mut parts = vec![self.display_name.clone()];
-        if self.category == "laptop"
-            && let Some(cpu) = &self.cpu
-        {
-            parts.push(cpu.to_uppercase());
+        if self.category == "laptop" {
+            if let Some(cpu) = &self.cpu {
+                parts.push(cpu.to_uppercase());
+            }
+            if let Some(gpu) = &self.gpu {
+                parts.push(gpu.to_uppercase());
+            }
         }
         if let (Some(ram), Some(storage)) = (self.ram_gb, self.storage_gb) {
             parts.push(format!("{ram}/{storage} ГБ"));
@@ -161,6 +172,7 @@ fn empty_identity() -> ProductIdentity {
         storage_gb: None,
         ram_gb: None,
         cpu: None,
+        gpu: None,
         condition: None,
         model_key: None,
         base_model_key: None,
@@ -273,13 +285,16 @@ fn condition_of(title: &str, attributes: &BTreeMap<String, Value>) -> Option<Str
 }
 
 fn parse_storage_number(number: u32, unit: &str) -> Option<u32> {
-    if number == 0 {
+    if number == 0 || number > 4096 {
         return None;
     }
     if unit.starts_with('т') || unit.eq_ignore_ascii_case("tb") {
         Some(number.saturating_mul(1024))
-    } else {
+    } else if number >= 8 {
+        // Exclude network tokens such as 4G/5G from storage parsing.
         Some(number)
+    } else {
+        None
     }
 }
 
@@ -314,21 +329,27 @@ fn parse_capacity_attribute(value: &str) -> (Option<u32>, bool) {
     (None, false)
 }
 
-fn parse_slash_memory(text: &str) -> (Option<u32>, Option<u32>) {
-    let mut found = (None, None);
+fn parse_slash_memory(text: &str) -> Vec<(Option<u32>, Option<u32>)> {
+    let mut found = Vec::new();
     for captures in SLASH_MEMORY_RE.captures_iter(text) {
         let first: u32 = captures[1].parse().ok().unwrap_or(0);
         let second: u32 = captures[2].parse().ok().unwrap_or(0);
         if (16..=2048).contains(&second) {
             if first <= 64 {
-                found = (Some(first), Some(second));
+                found.push((Some(first), Some(second)));
             } else if second <= 64 {
-                found = (Some(second), Some(first));
+                found.push((Some(second), Some(first)));
             }
-            break;
+        } else if (16..=2048).contains(&first) && second <= 64 {
+            found.push((Some(second), Some(first)));
         }
     }
     found
+}
+
+fn starage_values_without_ram(text: &str) -> Vec<u32> {
+    let without_ram = RAM_UNIT_RE.replace_all(text, " ");
+    storage_values(&without_ram)
 }
 
 fn parse_ram(text: &str, attributes: &BTreeMap<String, Value>) -> Option<u32> {
@@ -363,21 +384,35 @@ fn parse_ram(text: &str, attributes: &BTreeMap<String, Value>) -> Option<u32> {
 fn storage_and_ram(
     title: &str,
     attributes: &BTreeMap<String, Value>,
-    is_laptop: bool,
+    _is_laptop: bool,
 ) -> (Option<u32>, Option<u32>, bool, bool) {
     // Returns (storage, ram, storage_conflict, ambiguous_storage).
-    let (title_ram, title_storage) = parse_slash_memory(title);
-    let title_storage_units = {
-        let values = storage_values(title);
-        if values.len() == 1 {
-            Some(values[0])
-        } else {
-            None
+    let slash_configs = parse_slash_memory(title);
+    let mut storage_choices = std::collections::HashSet::new();
+    let mut ram_choices = std::collections::HashSet::new();
+    for (ram, storage) in &slash_configs {
+        if let Some(storage) = storage {
+            storage_choices.insert(*storage);
         }
+        if let Some(ram) = ram {
+            ram_choices.insert(*ram);
+        }
+    }
+    for value in starage_values_without_ram(title) {
+        storage_choices.insert(value);
+    }
+    let mut ambiguous = storage_choices.len() > 1 || ram_choices.len() > 1;
+    let title_storage = if storage_choices.len() == 1 {
+        storage_choices.iter().next().copied()
+    } else {
+        None
     };
-    let title_storage_value = title_storage.or(title_storage_units);
+    let title_ram = if ram_choices.len() == 1 {
+        ram_choices.iter().next().copied()
+    } else {
+        None
+    };
     let mut attr_storage = None;
-    let mut ambiguous = false;
     if let Some(capacity) = attributes
         .iter()
         .find(|(key, _)| {
@@ -401,23 +436,19 @@ fn storage_and_ram(
         };
         let (parsed, multi) = parse_capacity_attribute(&text);
         attr_storage = parsed;
-        ambiguous = multi;
+        ambiguous |= multi;
     }
     let mut conflict = false;
-    let storage = match (attr_storage, title_storage_value) {
+    let storage = match (attr_storage, title_storage) {
         (Some(attribute), Some(title_value)) if attribute != title_value => {
             conflict = true;
             Some(attribute)
         }
         (Some(attribute), _) => Some(attribute),
-        (None, Some(title_value)) => Some(title_value),
-        (None, None) => None,
+        (None, Some(title_value)) if !ambiguous => Some(title_value),
+        _ => None,
     };
     let ram = parse_ram(title, attributes).or(title_ram);
-    if is_laptop && ram.is_none() {
-        // A single capacity attribute on a laptop without a RAM attribute
-        // is storage; avoid interpreting it as RAM.
-    }
     (storage, ram, conflict, ambiguous)
 }
 
@@ -440,8 +471,16 @@ fn variant_from_tokens(tokens: &[String]) -> String {
             "edge" => parts.push("edge"),
             "gt" => parts.push("gt"),
             "xl" => parts.push("xl"),
-            "5g" | "4g" | "lte" => {}
+            "4g" | "5g" => parts.push(token),
+            "lte" => {}
             token if token.len() == 1 && token.chars().all(|c| c.is_ascii_lowercase()) => {
+                parts.push(token)
+            }
+            token
+                if token.len() >= 2
+                    && token.starts_with('g')
+                    && token[1..].chars().all(|c| c.is_ascii_digit()) =>
+            {
                 parts.push(token)
             }
             _ => {}
@@ -845,7 +884,18 @@ fn parse_xiaomi_family(text: &str, token_list: &[String]) -> Option<ProductIdent
     for token in token_list {
         if matches!(
             token.as_str(),
-            "pro" | "про" | "ultra" | "ультра" | "max" | "макс" | "gt" | "lite" | "лайт" | "prime"
+            "pro"
+                | "про"
+                | "ultra"
+                | "ультра"
+                | "max"
+                | "макс"
+                | "gt"
+                | "lite"
+                | "лайт"
+                | "prime"
+                | "4g"
+                | "5g"
         ) {
             variant_tokens.push(token.clone());
         }
@@ -1125,6 +1175,31 @@ fn parse_laptop_identity(
         identity.cpu = attribute_by_key(attributes, &["cpu", "processor", "процессор"])
             .map(|value| value.to_lowercase().replace(' ', ""));
     }
+    if let Some(captures) = GPU_RE.captures(latin) {
+        identity.gpu = Some(
+            captures[1]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join("")
+                .to_lowercase(),
+        );
+    }
+    if identity.gpu.is_none() {
+        identity.gpu = attribute_by_key(attributes, &["gpu", "видеокарт", "graphics"])
+            .map(|value| value.to_lowercase().replace(' ', ""));
+    }
+    if brand == "apple"
+        && family.starts_with("macbook")
+        && generation.is_empty()
+        && let Some(cpu) = identity.cpu.as_ref()
+    {
+        generation = cpu.clone();
+    }
+    if generation.trim().is_empty() {
+        // A vague "ThinkPad" or "Lenovo laptop" without an exact series is
+        // too ambiguous to take part in exact-model market comparison.
+        return None;
+    }
     let (storage, ram, _, _) = storage_and_ram(title, attributes, true);
     identity.storage_gb = storage;
     identity.ram_gb = ram;
@@ -1263,6 +1338,9 @@ fn finalize_identity(listing: &Listing, mut identity: ProductIdentity) -> Produc
             if let Some(cpu) = &identity.cpu {
                 parts.push(format!("cpu={cpu}"));
             }
+            if let Some(gpu) = &identity.gpu {
+                parts.push(format!("gpu={gpu}"));
+            }
             if let Some(ram) = identity.ram_gb {
                 parts.push(format!("ram={ram}"));
             }
@@ -1338,17 +1416,22 @@ fn has_multiple_models(title: &str, identity: &ProductIdentity) -> bool {
         return true;
     }
     if identity.category == "smartphone" {
-        // Same family mentioned with two different generations, e.g. S23 и S24.
-        if identity.brand.as_deref() == Some("samsung")
-            && let Ok(regex) = Regex::new(r"(?i)\b([safm])\s*(\d{1,2})\b")
-        {
-            let mut generations = std::collections::HashSet::new();
-            for captures in regex.captures_iter(&latin) {
-                if captures[1].to_lowercase() == "s" {
-                    generations.insert(captures[2].to_string());
+        // Two different Samsung series/generations, e.g. "S24 и A55".
+        if identity.brand.as_deref() == Some("samsung") {
+            let mut models = std::collections::HashSet::new();
+            if let Ok(regex) = Regex::new(r"(?i)\b(?:galaxy\s+)?([safm])\s*(\d{1,2})\b") {
+                for captures in regex.captures_iter(&latin) {
+                    let series = captures[1].to_lowercase();
+                    let generation = captures[2].to_string();
+                    models.insert(format!("{series}{generation}"));
                 }
             }
-            if generations.len() > 1 {
+            if let Ok(regex) = Regex::new(r"(?i)\bnote\s*(\d{1,2})\b")
+                && let Some(captures) = regex.captures(&latin)
+            {
+                models.insert(format!("note{}", &captures[1]));
+            }
+            if models.len() > 1 {
                 return true;
             }
         }
@@ -1375,6 +1458,7 @@ pub fn recognize(listing: &Listing) -> ProductIdentity {
     let title = listing.title.as_str();
     let (brand, category, latin) = brand_from_text_and_attrs(title, &listing.attributes);
     let token_list = tokens(title);
+    let combined = format!("{latin} {}", title.to_lowercase());
     if category == "laptop" {
         if let Some(parsed) = parse_laptop_identity(
             title,
@@ -1392,12 +1476,14 @@ pub fn recognize(listing: &Listing) -> ProductIdentity {
     } else if category == "smartphone" {
         let parsed = match brand.as_deref() {
             Some("samsung") => parse_samsung(&latin, &token_list),
-            Some("apple") => parse_apple_phone(&latin, &token_list),
+            Some("apple") => parse_apple_phone(&combined, &token_list),
             Some("xiaomi") | Some("redmi") | Some("poco") => {
-                parse_xiaomi_family(&latin, &token_list)
+                parse_xiaomi_family(&combined, &token_list)
+                    .or_else(|| parse_xiaomi_family(&latin, &token_list))
                     .or_else(|| parse_xiaomi_family(title, &token_list))
             }
-            Some("google") => parse_google_pixel(&latin, &token_list)
+            Some("google") => parse_google_pixel(&combined, &token_list)
+                .or_else(|| parse_google_pixel(&latin, &token_list))
                 .or_else(|| parse_google_pixel(title, &token_list)),
             _ => None,
         };
@@ -1557,6 +1643,81 @@ mod tests {
         assert!(laptop.cpu.as_deref().unwrap_or_default().contains("i7"));
         assert_eq!(laptop.ram_gb, Some(16));
         assert_eq!(laptop.storage_gb, Some(512));
+    }
+
+    #[test]
+    fn rejects_ambiguous_configs_and_understands_negations() {
+        let attrs = serde_json::json!({"state": "Б/у", "capacity": "128 Гб"});
+        let dual_series = recognize(&listing("Samsung S24 и A55 8/128", attrs.clone()));
+        assert_eq!(dual_series.exclusion.as_deref(), Some("multiple_models"));
+        let dual_storage = recognize(&listing("Samsung S24 8/128 12/256", attrs.clone()));
+        assert_eq!(dual_storage.exclusion.as_deref(), Some("ambiguous_storage"));
+
+        for title in [
+            "Samsung Galaxy S24 128GB без трещин",
+            "Samsung Galaxy S24 128GB без обмена",
+            "Samsung Galaxy S24 128GB без ремонта",
+        ] {
+            let identity = recognize(&listing(title, attrs.clone()));
+            assert_eq!(identity.exclusion, None, "{title}");
+        }
+        let damaged = recognize(&listing(
+            "Samsung Galaxy S24 128GB с трещиной",
+            attrs.clone(),
+        ));
+        assert_eq!(damaged.exclusion.as_deref(), Some("damaged_or_bait"));
+        let installment = recognize(&listing("Samsung Galaxy S24 128GB в рассрочку 7000", attrs));
+        assert_eq!(
+            installment.exclusion.as_deref(),
+            Some("installment_or_service")
+        );
+    }
+
+    #[test]
+    fn normalizes_cyrillic_iphone_and_distinguishes_laptop_generations_gpu_and_network() {
+        let attrs = serde_json::json!({"state": "Б/у", "capacity": "256 Гб"});
+        let latin = recognize(&listing("Apple iPhone 15 Pro Max 256GB", attrs.clone()));
+        let cyrillic = recognize(&listing("Айфон 15 Про Макс 256 ГБ", attrs));
+        assert_eq!(cyrillic.brand.as_deref(), Some("apple"));
+        assert_eq!(latin.variant, cyrillic.variant);
+        assert_eq!(latin.generation, cyrillic.generation);
+        assert_eq!(latin.model_key, cyrillic.model_key);
+
+        let laptop_attrs = serde_json::json!({"laptop_manufacturer": "Lenovo", "state": "Б/у"});
+        let gen1 = recognize(&listing(
+            "Lenovo ThinkPad T14 Gen 1 i5-1135G7 16/512",
+            laptop_attrs.clone(),
+        ));
+        let gen4 = recognize(&listing(
+            "Lenovo ThinkPad T14 Gen 4 i5-1135G7 16/512",
+            laptop_attrs.clone(),
+        ));
+        assert_eq!(gen1.family.as_deref(), Some("thinkpad"));
+        assert_eq!(gen1.generation.as_deref(), Some("t14"));
+        assert_ne!(gen1.model_key, gen4.model_key);
+
+        let vague = recognize(&listing("Lenovo ThinkPad i5 16/512", laptop_attrs.clone()));
+        assert!(!vague.comparable(), "vague ThinkPad must not enter market");
+        assert_eq!(vague.model_key, None);
+
+        let gpu1 = recognize(&listing(
+            "Lenovo Legion 5 RTX 4060 16/512",
+            laptop_attrs.clone(),
+        ));
+        let gpu2 = recognize(&listing("Lenovo Legion 5 RTX 4070 16/512", laptop_attrs));
+        assert_eq!(gpu1.gpu.as_deref(), Some("rtx4060"));
+        assert_ne!(gpu1.model_key, gpu2.model_key);
+        assert_eq!(gpu1.generation.as_deref(), Some("5"));
+
+        let redmi_attrs = serde_json::json!({"state": "Б/у", "capacity": "256 Гб"});
+        let redmi4 = recognize(&listing(
+            "Xiaomi Redmi Note 13 Pro 4G 8/256",
+            redmi_attrs.clone(),
+        ));
+        let redmi5 = recognize(&listing("Xiaomi Redmi Note 13 Pro 5G 8/256", redmi_attrs));
+        assert_ne!(redmi4.model_key, redmi5.model_key);
+        assert!(redmi4.variant.contains("4g"));
+        assert!(redmi5.variant.contains("5g"));
     }
 
     #[test]

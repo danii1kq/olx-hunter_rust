@@ -38,6 +38,8 @@ market_sample, market_comparability и market_delta_percent как готовы�
 объясни выгодность или переоценку по market_delta_percent. Если market_status не ok (insufficient, unreliable, \
 excluded, unknown_model), надёжной медианы нет: это не является недостатком товара, не занижай из-за этого \
 итоговую оценку и ставь price_score=5, а в summary/risks укажи, что рыночных данных недостаточно. \
+Если criteria.description_incomplete=true, описание объявления отсутствует или неполное: не утверждай \
+состояние товара и укажи это в missing_information. \
 inspect означает проверить объявление, а не гарантию покупки; inspect допустим при score от 7, skip при score \
 не выше 6. Если совпадение сомнительное, ключевой параметр не подтверждён или данных мало, ставь clarify. \
 Без рыночного ориентира не ограничивай оценку сверху искусственно. Если приложены фото, определи по ним \
@@ -304,35 +306,84 @@ fn build_payload(
 
 /// Builds the compact JSON sent to the model and used for cache keys.
 ///
-/// The payload is capped at [`MAX_PAYLOAD_BYTES`]: the description is trimmed
-/// first, then optional attributes are dropped.
+/// The final payload is capped at [`MAX_PAYLOAD_BYTES`]: the description is
+/// trimmed first, then optional attributes and other optional fields are
+/// dropped. Call [`fit_payload`] again after adding market criteria.
 pub fn payload_for(listing: &Listing, config: &Config) -> Value {
-    let mut attributes = capped_attributes(&listing.attributes);
-    let mut description: String = redact(&listing.description)
+    let attributes = capped_attributes(&listing.attributes);
+    let description: String = redact(&listing.description)
         .chars()
         .take(MAX_DESCRIPTION)
         .collect();
-    let mut dropped_attributes = false;
+    fit_payload(build_payload(&description, &attributes, listing, config))
+}
+
+/// Enforces the hard payload size limit on the complete JSON, including
+/// market criteria added after initial payload preparation.
+pub fn fit_payload(mut payload: Value) -> Value {
     loop {
-        let payload = build_payload(&description, &attributes, listing, config);
         let size = serde_json::to_vec(&payload)
             .map(|bytes| bytes.len())
             .unwrap_or(usize::MAX);
         if size <= MAX_PAYLOAD_BYTES {
             return payload;
         }
+        let overflow = size - MAX_PAYLOAD_BYTES;
+        let description = payload
+            .pointer("/listing/description")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         if !description.is_empty() {
-            let overflow = size - MAX_PAYLOAD_BYTES;
             let mut target = description.len().saturating_sub(overflow + 32);
+            if target >= description.len() {
+                target = description.len().saturating_sub(1);
+            }
             while target > 0 && !description.is_char_boundary(target) {
                 target -= 1;
             }
-            description.truncate(target);
+            let trimmed = description[..target].to_string();
+            if let Some(slot) = payload.pointer_mut("/listing/description") {
+                *slot = Value::String(trimmed);
+            }
             continue;
         }
-        if !attributes.is_empty() && !dropped_attributes {
-            attributes.clear();
-            dropped_attributes = true;
+        let has_attributes = payload
+            .pointer("/listing/attributes")
+            .and_then(Value::as_object)
+            .is_some_and(|attributes| !attributes.is_empty());
+        if has_attributes {
+            if let Some(slot) = payload.pointer_mut("/listing/attributes") {
+                *slot = serde_json::json!({});
+            }
+            continue;
+        }
+        let has_photos = payload
+            .pointer("/listing/photos")
+            .and_then(Value::as_array)
+            .is_some_and(|photos| !photos.is_empty());
+        if has_photos {
+            if let Some(slot) = payload.pointer_mut("/listing/photos") {
+                *slot = serde_json::json!([]);
+            }
+            continue;
+        }
+        if let Some(message) = payload.pointer_mut("/criteria/market_message")
+            && message.as_str().is_some_and(|text| !text.is_empty())
+        {
+            *message = Value::Null;
+            continue;
+        }
+        let title = payload
+            .pointer("/listing/title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if title.chars().count() > 80 {
+            let trimmed: String = title.chars().take(80).collect();
+            if let Some(slot) = payload.pointer_mut("/listing/title") {
+                *slot = Value::String(trimmed);
+            }
             continue;
         }
         return payload;
@@ -341,7 +392,7 @@ pub fn payload_for(listing: &Listing, config: &Config) -> Value {
 
 /// Bump whenever the system prompt or the answer contract changes meaning,
 /// so cached scores from an older contract are not reused.
-pub const ANALYSIS_REVISION: u32 = 7;
+pub const ANALYSIS_REVISION: u32 = 8;
 
 /// Stable SHA-256 over the canonical payload and model id.
 pub fn cache_key(payload: &Value, model: &str) -> String {
@@ -597,7 +648,7 @@ async fn ask_model(
 }
 
 /// Parses an OpenAI-style chat completion and validates the answer.
-pub fn parse_chat_response(text: &str, _payload: &Value) -> Result<Analysis, AnalysisError> {
+pub fn parse_chat_response(text: &str, payload: &Value) -> Result<Analysis, AnalysisError> {
     #[derive(Deserialize)]
     struct ChatResponse {
         choices: Vec<Choice>,
@@ -655,6 +706,15 @@ pub fn parse_chat_response(text: &str, _payload: &Value) -> Result<Analysis, Ana
     let mut analysis: Analysis = serde_json::from_str(&content)
         .map_err(|error| AnalysisError::InvalidResponse(error.to_string()))?;
     analysis.sanitize();
+    // Without a reliable market median the price component is neutral on
+    // the server regardless of what the model returned.
+    let market_ok = payload
+        .pointer("/criteria/market_status")
+        .and_then(Value::as_str)
+        == Some("ok");
+    if !market_ok {
+        analysis.price_score = Some(5);
+    }
     analysis
         .validate(None)
         .map_err(AnalysisError::InvalidResponse)?;
@@ -784,6 +844,46 @@ mod tests {
         assert!(parse_chat_response(&text, &payload).is_ok());
         assert!(parse_chat_response(&text, &json!({"criteria": {}})).is_ok());
     }
+    #[test]
+    fn payload_limit_covers_final_market_enriched_json() {
+        let long = Listing {
+            url: "https://www.olx.kz/d/obyavlenie/x-ID1.html".into(),
+            title: "Samsung Galaxy S24 128GB".into(),
+            price_kzt: Some(138_000),
+            description: "Очень подробное описание ".repeat(400),
+            attributes: (0..30)
+                .map(|index| {
+                    (
+                        format!("attr_{index}"),
+                        Value::String("значение ".repeat(20)),
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut payload = payload_for(&long, &config());
+        payload["criteria"]["market_price_kzt"] = json!(145_000);
+        payload["criteria"]["market_status"] = json!("ok");
+        payload["criteria"]["market_message"] = json!("x".repeat(500));
+        let fitted = fit_payload(payload);
+        assert!(serde_json::to_vec(&fitted).unwrap().len() <= MAX_PAYLOAD_BYTES);
+        assert_eq!(fitted["criteria"]["market_price_kzt"], 145_000);
+    }
+
+    #[test]
+    fn price_score_is_forced_neutral_without_reliable_market() {
+        let insufficient =
+            json!({"criteria": {"market_status": "insufficient", "market_price_kzt": null}});
+        let content = r#"{"score":8,"summary":"ok","pros":[],"risks":[],"verdict":"inspect","price_score":10,"requirements_score":9}"#;
+        let text = chat_response(content);
+        let parsed = parse_chat_response(&text, &insufficient).unwrap();
+        assert_eq!(parsed.price_score, Some(5));
+        assert_eq!(parsed.requirements_score, Some(9));
+        let ok = json!({"criteria": {"market_status": "ok", "market_price_kzt": 140000}});
+        let parsed = parse_chat_response(&text, &ok).unwrap();
+        assert_eq!(parsed.price_score, Some(10));
+    }
+
     #[test]
     fn parses_fenced_chat_response() {
         let payload = json!({"criteria": {"reference_price_kzt": 100}, "listing": {}});

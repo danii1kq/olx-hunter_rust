@@ -321,6 +321,10 @@ pub fn create_app_with_state(options: AppOptions) -> (Router, AppState) {
             post(refresh_listing_market),
         )
         .route(
+            "/api/listings/{listing_id}/reanalyze",
+            post(reanalyze_listing),
+        )
+        .route(
             "/api/runs/{run_id}/export",
             get(export).post(export_to_telegram),
         )
@@ -880,6 +884,83 @@ async fn admin_stats(
             [],
             |row| row.get(0),
         )?;
+        // Market analytics diagnostics for the admin panel.
+        let mut market_status = serde_json::Map::new();
+        let mut excluded_reasons = serde_json::Map::new();
+        let mut total_cards = 0i64;
+        let mut cards_with_median = 0i64;
+        {
+            let mut statement = connection.prepare("SELECT market_json FROM run_items")?;
+            let rows = statement.query_map([], |row| row.get::<_, Option<String>>(0))?;
+            for row in rows {
+                total_cards += 1;
+                let json = row?;
+                let assessment = json.as_deref().and_then(|text| {
+                    serde_json::from_str::<crate::market::MarketAssessment>(text).ok()
+                });
+                let status = assessment
+                    .as_ref()
+                    .map(|item| item.status.clone())
+                    .unwrap_or_else(|| "missing".into());
+                let entry = market_status
+                    .entry(status.clone())
+                    .or_insert_with(|| json!(0));
+                if let Some(count) = entry.as_i64() {
+                    *entry = json!(count + 1);
+                }
+                if status == "ok" {
+                    cards_with_median += 1;
+                }
+                if let Some(assessment) = assessment {
+                    for (reason, count) in assessment.excluded_reasons {
+                        let entry = excluded_reasons.entry(reason).or_insert_with(|| json!(0));
+                        if let Some(total) = entry.as_i64() {
+                            *entry = json!(total + count as i64);
+                        }
+                    }
+                }
+            }
+        }
+        let now_text = storage::timestamp();
+        let observations_fresh = storage::fresh_market_observation_count(connection, &now_text)?;
+        let observations_total = storage::market_observation_count(connection)?;
+        let mut observations_by_source = serde_json::Map::new();
+        {
+            let mut statement = connection
+                .prepare("SELECT source, count(*) FROM market_observations GROUP BY source")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (source, count) = row?;
+                observations_by_source.insert(source, json!(count));
+            }
+        }
+        let cache_fresh: i64 = connection.query_row(
+            "SELECT count(*) FROM market_cache WHERE expires_at>?",
+            [&now_text],
+            |row| row.get(0),
+        )?;
+        let cache_total: i64 =
+            connection.query_row("SELECT count(*) FROM market_cache", [], |row| row.get(0))?;
+        let refresh_used = storage::market_refreshes_last_hour(connection)?;
+        let refresh_remaining = (crate::market::MAX_REFRESH_PER_HOUR - refresh_used).max(0);
+        let olx_errors_total: i64 = connection.query_row(
+            "SELECT count(*) FROM runs WHERE collection_error IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        let olx_errors_today: i64 = connection.query_row(
+            "SELECT count(*) FROM runs WHERE collection_error IS NOT NULL AND started_at>=?",
+            [&today],
+            |row| row.get(0),
+        )?;
+        let stale_cards = storage::stale_result_count(connection)?;
+        let median_share = if total_cards > 0 {
+            (cards_with_median as f64 / total_cards as f64 * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
         let watches: Vec<Value> = storage::active_watches(connection)?
             .into_iter()
             .map(|watch| {
@@ -906,6 +987,24 @@ async fn admin_stats(
             "fallback_reasons": fallback_reasons,
             "avg_model_ms": avg_model_ms,
             "pending_queue": pending_queue,
+            "stale_cards": stale_cards,
+            "market": {
+                "total_cards": total_cards,
+                "with_median": cards_with_median,
+                "median_share_percent": median_share,
+                "statuses": market_status,
+                "excluded_reasons": excluded_reasons,
+                "observations_fresh": observations_fresh,
+                "observations_total": observations_total,
+                "observations_by_source": observations_by_source,
+                "cache_fresh": cache_fresh,
+                "cache_total": cache_total,
+                "refresh_used_hour": refresh_used,
+                "refresh_remaining_hour": refresh_remaining,
+                "refresh_limit_hour": crate::market::MAX_REFRESH_PER_HOUR,
+                "olx_errors_total": olx_errors_total,
+                "olx_errors_today": olx_errors_today,
+            },
             "active_watches": watches,
         }))
     })
@@ -1635,7 +1734,7 @@ async fn owner_stats(
              FROM (
                  SELECT r.id,
                         (SELECT count(*) FROM run_items i WHERE i.run_id=r.id) AS saved,
-                        (SELECT count(*) FROM run_items i WHERE i.run_id=r.id AND i.included=1) AS included
+                        (SELECT count(*) FROM run_items i WHERE i.run_id=r.id AND i.included=1 AND i.result_stale=0) AS included
                  FROM runs r WHERE (?1 IS NULL OR r.owner_user_id=?1)
              )",
             [owner],
@@ -1715,15 +1814,22 @@ async fn listing_prices(
     Ok(Json(history))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct MarketRefreshQuery {
+    run_id: Option<i64>,
+}
+
 async fn refresh_listing_market(
     State(state): State<AppState>,
     context: Option<axum::Extension<TelegramContext>>,
     AxumPath(listing_id): AxumPath<i64>,
-) -> Result<Json<crate::market::MarketAssessment>, ApiError> {
+    Query(query): Query<MarketRefreshQuery>,
+) -> Result<Json<storage::ListingRow>, ApiError> {
     let owner = request_owner(&state, &context);
+    let run_id = query.run_id;
     let target = service::db_call(&state.db_path, move |connection| {
         Ok(storage::listing_market_target(
-            connection, listing_id, owner,
+            connection, listing_id, run_id, owner,
         )?)
     })
     .await?
@@ -1736,7 +1842,7 @@ async fn refresh_listing_market(
             )
         })?;
     let config = Config::from_profile_json(&target.profile).map_err(ApiError::invalid)?;
-    let assessment = crate::market::refresh_market_for_listing(
+    let _assessment = crate::market::refresh_market_for_listing(
         state.db_path.clone(),
         state.collector.clone(),
         listing,
@@ -1755,7 +1861,53 @@ async fn refresh_listing_market(
             ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
         }
     })?;
-    Ok(Json(assessment))
+    let row = service::db_call(&state.db_path, move |connection| {
+        Ok(storage::listing_row_for(
+            connection,
+            target.run_id,
+            listing_id,
+        )?)
+    })
+    .await?
+    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Объявление не найдено"))?;
+    Ok(Json(row))
+}
+
+async fn reanalyze_listing(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+    AxumPath(listing_id): AxumPath<i64>,
+    Query(query): Query<MarketRefreshQuery>,
+) -> Result<Json<storage::ListingRow>, ApiError> {
+    if !key_present(&state.env_path) {
+        return Err(ApiError::bad_request("Сначала укажите ключ модели"));
+    }
+    let owner = request_owner(&state, &context);
+    let run_id = query.run_id;
+    let target = service::db_call(&state.db_path, move |connection| {
+        Ok(storage::listing_market_target(
+            connection, listing_id, run_id, owner,
+        )?)
+    })
+    .await?
+    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Объявление не найдено"))?;
+    service::reanalyze_listing(
+        state.db_path.clone(),
+        target.run_id,
+        listing_id,
+        state.analyser.clone(),
+    )
+    .await?;
+    let row = service::db_call(&state.db_path, move |connection| {
+        Ok(storage::listing_row_for(
+            connection,
+            target.run_id,
+            listing_id,
+        )?)
+    })
+    .await?
+    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Объявление не найдено"))?;
+    Ok(Json(row))
 }
 
 async fn favorite(

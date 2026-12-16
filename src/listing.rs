@@ -598,6 +598,12 @@ pub fn market_exclusion(text: &str) -> Option<&'static str> {
 }
 /// Market-only cleaning rules: listings that must not shape a median even
 /// when they remain visible in the user's catalog.
+fn contains_unnegated(lowered: &str, marker: &str) -> bool {
+    lowered
+        .match_indices(marker)
+        .any(|(index, matched)| !is_negated(lowered, index, index + matched.len()))
+}
+
 pub fn market_candidate_exclusion(title: &str, description: &str) -> Option<&'static str> {
     let title_lower = title.to_lowercase();
     let description_lower = description.to_lowercase();
@@ -628,7 +634,7 @@ pub fn market_candidate_exclusion(title: &str, description: &str) -> Option<&'st
     ];
     if INSTALLMENT_TITLE
         .iter()
-        .any(|marker| title_lower.contains(marker))
+        .any(|marker| contains_unnegated(&title_lower, marker))
         || [
             "первый взнос",
             "ежемесячн",
@@ -637,7 +643,7 @@ pub fn market_candidate_exclusion(title: &str, description: &str) -> Option<&'st
             "платёж в месяц",
         ]
         .iter()
-        .any(|marker| description_lower.contains(marker))
+        .any(|marker| contains_unnegated(&description_lower, marker))
     {
         return Some("installment_or_service");
     }
@@ -663,7 +669,7 @@ pub fn market_candidate_exclusion(title: &str, description: &str) -> Option<&'st
     ];
     if DAMAGE_TITLE
         .iter()
-        .any(|marker| title_lower.contains(marker))
+        .any(|marker| contains_unnegated(&title_lower, marker))
     {
         return Some("damaged_or_bait");
     }

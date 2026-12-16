@@ -609,6 +609,9 @@ pub async fn notify_new_items(
             let mut skipped: Vec<i64> = Vec::new();
             for recipient in &enqueue_recipients {
                 for (listing_id, key, price) in &entries {
+                    if !storage::run_item_freshly_included(connection, run_id, *listing_id)? {
+                        continue;
+                    }
                     let last = storage::last_delivered_price(connection, *recipient, *listing_id)?;
                     if !should_notify_price(last, *price) {
                         skipped.push(*listing_id);
@@ -645,6 +648,9 @@ pub async fn notify_new_items(
             .collect();
         let queued = db_call(db_path, move |connection| {
             for (listing_id, key) in &entries {
+                if !storage::run_item_freshly_included(connection, run_id, *listing_id)? {
+                    continue;
+                }
                 storage::enqueue_webhook_outbox(connection, run_id, *listing_id, key)?;
             }
             Ok(())
@@ -764,6 +770,8 @@ mod tests {
             target_price_kzt: None,
             delta_kzt: None,
             delta_percent: None,
+            city_bucket: None,
+            country_bucket: None,
         }
     }
 
