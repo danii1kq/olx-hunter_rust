@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::listing::{Listing, query_tokens};
 
 static SLASH_MEMORY_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(\d{1,2})\s*(?:/|\+|плюс)\s*(\d{2,4})\s*(?:gb|gv|гб|g|тб|tb)?\b")
+    Regex::new(r"(?i)\b(\d{1,2})\s*(?:/|\+|плюс)\s*(\d{2,4})\s*(?:gb|gv|гб|g|тб|tb)?\b")
         .expect("valid regex")
 });
 static STORAGE_UNIT_RE: Lazy<Regex> =
@@ -2372,6 +2372,24 @@ mod tests {
         ));
         assert_eq!(used.condition.as_deref(), Some("used"));
         assert_eq!(used.board_vendor.as_deref(), Some("Palit"));
+
+        let laptop_specs = recognize(&listing(
+            "Lenovo ThinkPad P1 Gen 4 | Core i7 / 16 / 512 / RTX A2000 / Экран 16\"",
+            serde_json::json!({"laptop_manufacturer": "Lenovo", "state": "Б/у"}),
+        ));
+        assert_eq!(laptop_specs.category, "laptop");
+        assert_eq!(laptop_specs.family.as_deref(), Some("thinkpad"));
+        assert_eq!(laptop_specs.generation.as_deref(), Some("p1"));
+        assert_eq!(laptop_specs.ram_gb, Some(16), "{laptop_specs:?}");
+        assert_eq!(laptop_specs.storage_gb, Some(512), "{laptop_specs:?}");
+        assert!(
+            !laptop_specs
+                .model_key
+                .as_deref()
+                .unwrap_or_default()
+                .contains("ram=7"),
+            "{laptop_specs:?}"
+        );
     }
 
     #[test]

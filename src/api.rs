@@ -541,7 +541,6 @@ async fn healthz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
                     "schema": schema,
                     "worker": "ok",
                     "watches": "ok",
-                    "market_worker": crate::market::queue_status()["state"],
                 })),
             )
         }
@@ -558,7 +557,6 @@ async fn healthz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
                     "worker": if worker_alive { "ok" } else { "stale" },
                     "watches": if watch_failed { "error" } else { "ok" },
                     "watch_error": watch_problem.as_ref().and_then(|row| row.last_error.clone()),
-                    "market_worker": crate::market::queue_status()["state"],
                 })),
             )
         }
@@ -571,7 +569,6 @@ async fn healthz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
                 "schema": null,
                 "worker": if worker_alive { "ok" } else { "stale" },
                 "watches": "unknown",
-                "market_worker": crate::market::queue_status()["state"],
             })),
         ),
     }
