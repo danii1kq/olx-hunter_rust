@@ -43,8 +43,9 @@ excluded, unknown_model), надёжной медианы нет: это не я
 inspect означает проверить объявление, а не гарантию покупки; inspect допустим при score от 7, skip при score \
 не выше 6. Если совпадение сомнительное, ключевой параметр не подтверждён или данных мало, ставь clarify. \
 Без рыночного ориентира не ограничивай оценку сверху искусственно. Если приложены фото, определи по ним \
-предмет, модель и видимые дефекты, сверь с описанием и не придумывай невидимые характеристики. Пиши кратко, \
-без повторов и воды.";
+предмет, модель и видимые дефекты, сверь с описанием и не придумывай невидимые характеристики. Упоминание \
+майнинга, фермы или использования карты для майнинга считай риском, но сам по себе майнинг не исключает \
+объявление из рынка. Пиши кратко, без повторов и воды.";
 
 /// Model verdict; the string values match the original JSON contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,17 +319,59 @@ pub fn payload_for(listing: &Listing, config: &Config) -> Value {
     fit_payload(build_payload(&description, &attributes, listing, config))
 }
 
+fn shrink_string_field(payload: &mut Value, pointer: &str, max_chars: usize) -> bool {
+    let Some(slot) = payload.pointer_mut(pointer) else {
+        return false;
+    };
+    let Some(text) = slot.as_str() else {
+        return false;
+    };
+    if text.chars().count() <= max_chars {
+        return false;
+    }
+    let trimmed: String = text.chars().take(max_chars).collect();
+    *slot = Value::String(trimmed);
+    true
+}
+
+fn shrink_string_array_field(payload: &mut Value, pointer: &str) -> bool {
+    let Some(slot) = payload.pointer_mut(pointer) else {
+        return false;
+    };
+    let Value::Array(items) = slot else {
+        return false;
+    };
+    let Some(last) = items.last_mut() else {
+        return false;
+    };
+    if let Value::String(text) = last
+        && text.chars().count() > 80
+    {
+        let trimmed: String = text.chars().take(80).collect();
+        *last = Value::String(trimmed);
+        return true;
+    }
+    items.pop();
+    true
+}
+
 /// Enforces the hard payload size limit on the complete JSON, including
-/// market criteria added after initial payload preparation.
+/// market criteria and arbitrary valid profile criteria added later.
 pub fn fit_payload(mut payload: Value) -> Value {
-    loop {
+    const OPTIONAL_ARRAYS: &[&str] = &[
+        "/criteria/desired",
+        "/criteria/red_flags",
+        "/criteria/required_keywords",
+        "/criteria/excluded_keywords",
+    ];
+    for _ in 0..10_000 {
         let size = serde_json::to_vec(&payload)
             .map(|bytes| bytes.len())
             .unwrap_or(usize::MAX);
         if size <= MAX_PAYLOAD_BYTES {
             return payload;
         }
-        let overflow = size - MAX_PAYLOAD_BYTES;
+        let overflow = size.saturating_sub(MAX_PAYLOAD_BYTES);
         let description = payload
             .pointer("/listing/description")
             .and_then(Value::as_str)
@@ -336,9 +379,6 @@ pub fn fit_payload(mut payload: Value) -> Value {
             .to_string();
         if !description.is_empty() {
             let mut target = description.len().saturating_sub(overflow + 32);
-            if target >= description.len() {
-                target = description.len().saturating_sub(1);
-            }
             while target > 0 && !description.is_char_boundary(target) {
                 target -= 1;
             }
@@ -374,25 +414,69 @@ pub fn fit_payload(mut payload: Value) -> Value {
             *message = Value::Null;
             continue;
         }
+        if shrink_string_field(&mut payload, "/listing/title", 80) {
+            continue;
+        }
+        if shrink_string_field(&mut payload, "/criteria/market_model", 80) {
+            continue;
+        }
+        if shrink_string_field(&mut payload, "/criteria/category", 80) {
+            continue;
+        }
+        let mut shrunk_array = false;
+        for pointer in OPTIONAL_ARRAYS {
+            if shrink_string_array_field(&mut payload, pointer) {
+                shrunk_array = true;
+                break;
+            }
+        }
+        if shrunk_array {
+            continue;
+        }
+        if shrink_string_field(&mut payload, "/criteria/query", 60) {
+            continue;
+        }
+        if shrink_string_field(&mut payload, "/criteria/city", 60) {
+            continue;
+        }
+        // Last-resort compact payload: the essential fields still fit.
+        let price = payload
+            .pointer("/listing/price_kzt")
+            .cloned()
+            .unwrap_or(Value::Null);
         let title = payload
             .pointer("/listing/title")
             .and_then(Value::as_str)
             .unwrap_or_default()
-            .to_string();
-        if title.chars().count() > 80 {
-            let trimmed: String = title.chars().take(80).collect();
-            if let Some(slot) = payload.pointer_mut("/listing/title") {
-                *slot = Value::String(trimmed);
+            .chars()
+            .take(80)
+            .collect::<String>();
+        return serde_json::json!({
+            "criteria": {
+                "min_price_kzt": payload.pointer("/criteria/min_price_kzt").cloned().unwrap_or(Value::Null),
+                "max_price_kzt": payload.pointer("/criteria/max_price_kzt").cloned().unwrap_or(Value::Null),
+                "reference_price_kzt": payload.pointer("/criteria/reference_price_kzt").cloned().unwrap_or(Value::Null),
+                "market_status": payload.pointer("/criteria/market_status").cloned().unwrap_or(Value::Null),
+                "market_fingerprint": payload.pointer("/criteria/market_fingerprint").cloned().unwrap_or(Value::Null),
+            },
+            "listing": {
+                "title": title,
+                "price_kzt": price,
+                "description": "",
+                "attributes": {},
+                "photos": [],
             }
-            continue;
-        }
-        return payload;
+        });
     }
+    serde_json::json!({
+        "criteria": {},
+        "listing": {"title": "", "price_kzt": null, "description": "", "attributes": {}, "photos": []}
+    })
 }
 
 /// Bump whenever the system prompt or the answer contract changes meaning,
 /// so cached scores from an older contract are not reused.
-pub const ANALYSIS_REVISION: u32 = 8;
+pub const ANALYSIS_REVISION: u32 = 9;
 
 /// Stable SHA-256 over the canonical payload and model id.
 pub fn cache_key(payload: &Value, model: &str) -> String {
@@ -464,17 +548,27 @@ fn runtime_key() -> &'static std::sync::RwLock<Option<String>> {
 #[derive(Clone)]
 pub struct HttpAnalyser {
     client: reqwest::Client,
+    endpoint: String,
 }
 
 impl HttpAnalyser {
     pub fn new() -> Self {
+        Self::with_endpoint(MODEL_ENDPOINT)
+    }
+
+    /// Points the real HTTP analyser at a local fake OpenAI-compatible
+    /// server for integration tests.
+    pub fn with_endpoint(endpoint: impl Into<String>) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
             .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("the default reqwest client configuration is valid");
-        Self { client }
+        Self {
+            client,
+            endpoint: endpoint.into(),
+        }
     }
 }
 
@@ -487,7 +581,8 @@ impl Default for HttpAnalyser {
 impl Analyser for HttpAnalyser {
     fn analyse(&self, payload: Value, model: String, with_images: bool) -> AnalyseFuture {
         let client = self.client.clone();
-        Box::pin(async move { ask_model(&client, &payload, &model, with_images).await })
+        let endpoint = self.endpoint.clone();
+        Box::pin(async move { ask_model(&client, &endpoint, &payload, &model, with_images).await })
     }
 }
 
@@ -590,6 +685,7 @@ fn request_body(payload: &Value, model: &str, with_images: bool) -> Result<Value
 
 async fn ask_model(
     client: &reqwest::Client,
+    endpoint: &str,
     payload: &Value,
     model: &str,
     with_images: bool,
@@ -597,7 +693,7 @@ async fn ask_model(
     let key = llm_api_key().ok_or(AnalysisError::MissingKey)?;
     let body = request_body(payload, model, with_images)?;
     let mut response = client
-        .post(MODEL_ENDPOINT)
+        .post(endpoint)
         .header("Authorization", format!("Bearer {key}"))
         .header("User-Agent", "olx-hunter/0.2")
         .header("x-opencode-session", uuid::Uuid::new_v4().to_string())
@@ -844,6 +940,61 @@ mod tests {
         assert!(parse_chat_response(&text, &payload).is_ok());
         assert!(parse_chat_response(&text, &json!({"criteria": {}})).is_ok());
     }
+    #[test]
+    fn payload_limit_is_guaranteed_for_maximal_valid_profile_configuration() {
+        let mut config = config();
+        config.query = "Очень длинный поисковый запрос ".repeat(5);
+        config.query = config.query.chars().take(120).collect();
+        config.city = "Очень длинное название города ".repeat(5);
+        config.city = config.city.chars().take(120).collect();
+        config.desired = (0..20)
+            .map(|index| format!("{index} {}", "желаемое свойство ".repeat(80)))
+            .collect();
+        config.red_flags = (0..20)
+            .map(|index| format!("{index} {}", "критичный недостаток ".repeat(80)))
+            .collect();
+        config.required_keywords = (0..20)
+            .map(|index| format!("обязательное условие {index} {}", "слово ".repeat(100)))
+            .collect();
+        config.excluded_keywords = (0..20)
+            .map(|index| format!("исключить {index} {}", "слово ".repeat(100)))
+            .collect();
+        config.validate().unwrap();
+        let listing = Listing {
+            url: "https://www.olx.kz/d/obyavlenie/x-ID1.html".into(),
+            title: "Очень длинное название товара ".repeat(40),
+            price_kzt: Some(138_000),
+            description: "Очень подробное описание товара ".repeat(500),
+            attributes: (0..50)
+                .map(|index| {
+                    (
+                        format!("attr_{index}"),
+                        Value::String("значение ".repeat(60)),
+                    )
+                })
+                .collect(),
+            photos: vec!["https://img.olx.kz/photo.jpg".into()],
+            ..Default::default()
+        };
+        let mut payload = payload_for(&listing, &config);
+        payload["criteria"]["market_status"] = json!("ok");
+        payload["criteria"]["market_price_kzt"] = json!(145_000);
+        payload["criteria"]["market_model"] = json!("Очень длинное название модели ".repeat(20));
+        payload["criteria"]["market_message"] = json!("x".repeat(4000));
+        payload["criteria"]["market_fingerprint"] = json!("a".repeat(64));
+        let payload = fit_payload(payload);
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        assert!(
+            bytes.len() <= MAX_PAYLOAD_BYTES,
+            "payload is {} bytes: {}",
+            bytes.len(),
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(payload["listing"]["price_kzt"], 138_000);
+        assert_eq!(payload["criteria"]["market_price_kzt"], 145_000);
+        assert!(payload["listing"]["title"].as_str().is_some());
+    }
+
     #[test]
     fn payload_limit_covers_final_market_enriched_json() {
         let long = Listing {

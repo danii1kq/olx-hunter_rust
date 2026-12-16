@@ -742,6 +742,12 @@ async fn flush_market_observations(db_path: &Path, batch: &mut Vec<Listing>) {
     if rows.is_empty() {
         return;
     }
+    let affected: Vec<String> = rows
+        .iter()
+        .filter_map(|row| row.base_model_key.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
     let db = db_path.to_path_buf();
     if let Err(error) = db_call(&db, move |connection| {
         let transaction =
@@ -750,6 +756,7 @@ async fn flush_market_observations(db_path: &Path, batch: &mut Vec<Listing>) {
             storage::upsert_market_observation(&transaction, row)?;
         }
         transaction.commit()?;
+        crate::market::recompute_models_market(connection, &affected, "search")?;
         Ok(())
     })
     .await
@@ -1238,7 +1245,9 @@ fn prepare_analysis_payload(
     let persisted = market_json
         .as_deref()
         .and_then(|text| serde_json::from_str::<crate::market::MarketAssessment>(text).ok())
-        .filter(|assessment| assessment.version == crate::market::MARKET_VERSION);
+        .filter(|assessment| {
+            assessment.version == crate::market::MARKET_VERSION && !assessment.expired(Utc::now())
+        });
     let mut derived_market = false;
     let assessment = match persisted {
         Some(assessment) => assessment,
@@ -2648,6 +2657,7 @@ mod tests {
                         published_at: Some(Utc::now()),
                         description: "Телефон в хорошем состоянии".into(),
                         attributes: attributes.clone(),
+                        seller_id: Some(format!("seller-{index}")),
                         ..Default::default()
                     };
                     storage::save_item(connection, run_id, &listing, None, None, None, false)?;
@@ -3510,6 +3520,7 @@ mod tests {
                         published_at: Some(Utc::now()),
                         description: "Телефон в хорошем состоянии".into(),
                         attributes: attributes.clone(),
+                        seller_id: Some(format!("seller-{index}")),
                         ..Default::default()
                     };
                     storage::save_item(connection, run_id, &listing, None, None, None, false)?;
@@ -4038,6 +4049,7 @@ mod tests {
             published_at: Some(Utc::now()),
             description: "Телефон в хорошем состоянии".into(),
             attributes: attributes.clone(),
+            seller_id: Some(format!("seller-{url}")),
             ..Default::default()
         };
         let collector = Arc::new(MarketModeCollector {
@@ -4161,6 +4173,7 @@ mod tests {
                             delta_percent: None,
                             city_bucket: None,
                             country_bucket: None,
+                            expires_at: Some("2099-01-01T00:00:00Z".into()),
                         };
                         connection.execute(
                             "UPDATE run_items SET market_json=? WHERE run_id=? AND listing_id=?",
@@ -4483,6 +4496,115 @@ mod tests {
             )
             .unwrap();
         assert_eq!(archived, 1);
+    }
+
+    #[tokio::test]
+    async fn normal_search_observations_recalculate_affected_models_and_mark_results_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data/hunter.sqlite3");
+        prepare_database(db_path.clone(), false).await.unwrap();
+        let scan_config = config();
+        let target = Listing {
+            url: "https://www.olx.kz/d/obyavlenie/target-ID999.html".into(),
+            title: "Samsung Galaxy S24 128GB".into(),
+            price_kzt: Some(138_000),
+            city: Some("Алматы".into()),
+            published_at: Some(Utc::now()),
+            description: "Телефон в рабочем состоянии".into(),
+            attributes: serde_json::json!({
+                "state": "Б/у",
+                "capacity": "128 Гб",
+                "mobile_phone_manufacturer": "Samsung"
+            })
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+            ..Default::default()
+        };
+        let old_result = r#"{"score":9,"summary":"old","pros":[],"risks":[],"verdict":"inspect"}"#;
+        let (run_id, listing_id) = {
+            let config = scan_config.clone();
+            let target = target.clone();
+            db_call(&db_path, move |connection| {
+                let run_id = storage::start_run(connection, &config, None)?;
+                let initial_market = crate::market::MarketIndex::default().assess(
+                    &target,
+                    &config.city,
+                    target.price_kzt,
+                    "observations",
+                );
+                let market_json = serde_json::to_string(&initial_market).unwrap();
+                let listing_id = storage::save_item_with_market(
+                    connection,
+                    run_id,
+                    &target,
+                    None,
+                    None,
+                    Some(old_result),
+                    true,
+                    Some(&market_json),
+                )?
+                .unwrap();
+                Ok((run_id, listing_id))
+            })
+            .await
+            .unwrap()
+        };
+        let mut batch: Vec<Listing> = (0..8)
+            .map(|index| {
+                let mut listing = target.clone();
+                listing.url = format!("https://www.olx.kz/d/obyavlenie/search-seed-ID{index}.html");
+                listing.price_kzt = Some(130_000 + index as i64 * 1000);
+                listing.seller_id = Some(format!("seller-{index}"));
+                listing
+            })
+            .collect();
+        flush_market_observations(&db_path, &mut batch).await;
+        let connection = storage::connect(&db_path).unwrap();
+        let market_json: String = connection
+            .query_row(
+                "SELECT market_json FROM run_items WHERE run_id=? AND listing_id=?",
+                rusqlite::params![run_id, listing_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let assessment: crate::market::MarketAssessment =
+            serde_json::from_str(&market_json).unwrap();
+        assert_eq!(assessment.status, "ok");
+        assert_eq!(assessment.stats.as_ref().unwrap().median, 133_500);
+        assert_eq!(assessment.stats.as_ref().unwrap().count, 8);
+        let (result, stale): (Option<String>, i64) = connection
+            .query_row(
+                "SELECT result, result_stale
+                     FROM run_items WHERE run_id=? AND listing_id=?",
+                rusqlite::params![run_id, listing_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(result.is_some());
+        assert_eq!(stale, 1);
+        let (base_model_key, model_key, category): (Option<String>, Option<String>, String) =
+            connection
+                .query_row(
+                    "SELECT base_model_key, model_key, category
+                     FROM run_items WHERE run_id=? AND listing_id=?",
+                    rusqlite::params![run_id, listing_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+        assert_eq!(
+            base_model_key.as_deref(),
+            Some("smartphone:samsung:galaxy_s:24")
+        );
+        assert!(
+            model_key
+                .as_deref()
+                .unwrap_or_default()
+                .contains("storage=128")
+        );
+        assert_eq!(category, "smartphone");
     }
 
     struct CycleCollector {

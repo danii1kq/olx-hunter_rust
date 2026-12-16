@@ -44,6 +44,16 @@ static GPU_RE: Lazy<Regex> = Lazy::new(|| {
     )
     .expect("valid regex")
 });
+static GPU_MODEL_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?i)\b(rtx|gtx|rx)\s*[-]?\s*(\d{3,4})\s*(ti\s*super|super\s*ti|ti|super|xtx|xt|gre)?\b",
+    )
+    .expect("valid regex")
+});
+static SAMSUNG_MODEL_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)\b(?:note\s*)?([safm])\s*(\d{1,2})\b").expect("valid regex"));
+static IPHONE_MODEL_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)\biphone\s*(\d{1,2}|xr|xs|x|se)\b").expect("valid regex"));
 
 const NOISE_TOKENS: &[&str] = &[
     "продам",
@@ -109,6 +119,13 @@ pub struct ProductIdentity {
     pub cpu: Option<String>,
     #[serde(default)]
     pub gpu: Option<String>,
+    /// GPU form factor: desktop, mobile, external or prebuilt.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Board partner (ASUS, Palit, Gigabyte...), shown but not part of the
+    /// comparison key.
+    #[serde(default)]
+    pub board_vendor: Option<String>,
     pub condition: Option<String>,
     /// Exact comparison key. Includes storage (and laptop specs) so 128 GB
     /// and 256 GB variants never share a median.
@@ -130,21 +147,40 @@ impl ProductIdentity {
     }
 
     pub fn display_label(&self) -> String {
-        let mut parts = vec![self.display_name.clone()];
-        if self.category == "laptop" {
-            if let Some(cpu) = &self.cpu {
-                parts.push(cpu.to_uppercase());
+        let mut parts = Vec::new();
+        if self.category == "gpu" {
+            if let Some(vendor) = &self.board_vendor {
+                parts.push(vendor.clone());
             }
-            if let Some(gpu) = &self.gpu {
-                parts.push(gpu.to_uppercase());
+            parts.push(self.display_name.clone());
+            if let Some(vram) = self.storage_gb {
+                parts.push(format!("{vram} ГБ"));
             }
-        }
-        if let (Some(ram), Some(storage)) = (self.ram_gb, self.storage_gb) {
-            parts.push(format!("{ram}/{storage} ГБ"));
-        } else if let Some(storage) = self.storage_gb {
-            parts.push(format!("{storage} ГБ"));
-        } else if let Some(ram) = self.ram_gb {
-            parts.push(format!("{ram} ГБ ОЗУ"));
+            if let Some(format) = &self.format {
+                match format.as_str() {
+                    "mobile" => parts.push("для ноутбука".into()),
+                    "external" => parts.push("внешняя".into()),
+                    "prebuilt" => parts.push("в сборе".into()),
+                    _ => {}
+                }
+            }
+        } else {
+            parts.push(self.display_name.clone());
+            if self.category == "laptop" {
+                if let Some(cpu) = &self.cpu {
+                    parts.push(cpu.to_uppercase());
+                }
+                if let Some(gpu) = &self.gpu {
+                    parts.push(gpu.to_uppercase());
+                }
+            }
+            if let (Some(ram), Some(storage)) = (self.ram_gb, self.storage_gb) {
+                parts.push(format!("{ram}/{storage} ГБ"));
+            } else if let Some(storage) = self.storage_gb {
+                parts.push(format!("{storage} ГБ"));
+            } else if let Some(ram) = self.ram_gb {
+                parts.push(format!("{ram} ГБ ОЗУ"));
+            }
         }
         if let Some(condition) = &self.condition {
             parts.push(match condition.as_str() {
@@ -173,6 +209,8 @@ fn empty_identity() -> ProductIdentity {
         ram_gb: None,
         cpu: None,
         gpu: None,
+        format: None,
+        board_vendor: None,
         condition: None,
         model_key: None,
         base_model_key: None,
@@ -180,6 +218,127 @@ fn empty_identity() -> ProductIdentity {
         exclusion: None,
         multiple_models: false,
     }
+}
+
+fn transliterate_cyrillic(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        let latin = match character {
+            'а' => "a",
+            'б' => "b",
+            'в' => "v",
+            'г' => "g",
+            'д' => "d",
+            'е' | 'ё' => "e",
+            'ж' => "zh",
+            'з' => "z",
+            'и' => "i",
+            'й' => "y",
+            'к' => "k",
+            'л' => "l",
+            'м' => "m",
+            'н' => "n",
+            'о' => "o",
+            'п' => "p",
+            'р' => "r",
+            'с' => "s",
+            'т' => "t",
+            'у' => "u",
+            'ф' => "f",
+            'х' => "h",
+            'ц' => "ts",
+            'ч' => "ch",
+            'ш' => "sh",
+            'щ' => "sch",
+            'ъ' | 'ь' => "",
+            'ы' => "y",
+            'э' => "e",
+            'ю' => "yu",
+            'я' => "ya",
+            'і' => "i",
+            other => {
+                out.push(other);
+                continue;
+            }
+        };
+        out.push_str(latin);
+    }
+    out
+}
+
+/// Normalizes mixed Cyrillic/Latin phone titles and splits attached model
+/// modifiers so "13про", "13Pro" and "13 pro" become identical tokens.
+fn normalize_model_text(text: &str) -> String {
+    let mut lower = text.to_lowercase().replace('ё', "е");
+    for (from, to) in [
+        ("айфон", "iphone"),
+        ("промакс", "promax"),
+        ("про", "pro"),
+        ("макс", "max"),
+        ("плюс", "plus"),
+        ("мини", "mini"),
+        ("ультра", "ultra"),
+        ("редми", "redmi"),
+        ("поко", "poco"),
+        ("сяоми", "xiaomi"),
+        ("ксяоми", "xiaomi"),
+    ] {
+        lower = lower.replace(from, to);
+    }
+    let transliterated = transliterate_cyrillic(&lower).replace("promax", "pro max");
+    let characters: Vec<char> = transliterated.chars().collect();
+    let mut out = String::with_capacity(transliterated.len() + 8);
+    for (index, character) in characters.iter().copied().enumerate() {
+        let previous = index
+            .checked_sub(1)
+            .and_then(|i| characters.get(i).copied());
+        let next = characters.get(index + 1).copied();
+        if let Some(previous) = previous
+            && previous.is_ascii_alphanumeric()
+            && character.is_ascii_alphanumeric()
+            && previous.is_ascii_digit() != character.is_ascii_digit()
+        {
+            // Keep compact network tokens such as 4G/5G intact.
+            let compact_network = previous.is_ascii_digit()
+                && character == 'g'
+                && matches!(previous, '4' | '5')
+                && !next.is_some_and(|value| value.is_ascii_alphanumeric());
+            if !compact_network {
+                out.push(' ');
+            }
+        }
+        out.push(character);
+    }
+    out
+}
+
+fn normalized_tokens(normalized: &str) -> Vec<String> {
+    normalized
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Detects a model "Plus" suffix from a plus sign without confusing it with
+/// memory configurations like "8+128GB".
+fn plus_sign_variant(text: &str) -> bool {
+    for (index, _) in text.char_indices().filter(|(_, ch)| *ch == '+') {
+        let before = &text[..index];
+        let digits = before
+            .chars()
+            .rev()
+            .take_while(|character| character.is_ascii_digit())
+            .count();
+        if digits == 0 || digits > 2 {
+            continue;
+        }
+        let next = text[index + 1..].chars().next();
+        if !next.is_some_and(|character| character.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
 }
 
 fn latinize_lookalikes(text: &str) -> String {
@@ -278,7 +437,13 @@ fn condition_of(title: &str, attributes: &BTreeMap<String, Value>) -> Option<Str
     {
         return Some("used".into());
     }
-    if lowered.contains("новый") && !lowered.contains("как новый") {
+    if (lowered.contains("новый")
+        || lowered.contains("новая")
+        || lowered.contains("новое")
+        || lowered.contains("новые"))
+        && !lowered.contains("как новый")
+        && !lowered.contains("как новая")
+    {
         return Some("new".into());
     }
     None
@@ -475,6 +640,9 @@ fn variant_from_tokens(tokens: &[String]) -> String {
             "edge" => parts.push("edge"),
             "gt" => parts.push("gt"),
             "xl" => parts.push("xl"),
+            "ti" => parts.push("ti"),
+            "super" => parts.push("super"),
+            "xt" | "xtx" | "gre" => parts.push(token),
             "4g" | "5g" => parts.push(token),
             "lte" => {}
             token if token.len() == 1 && token.chars().all(|c| c.is_ascii_lowercase()) => {
@@ -506,21 +674,11 @@ fn brand_from_text_and_attrs(
     let lowered = title.to_lowercase();
     let latin = latinize_lookalikes(title);
     let token_list = tokens(title);
-    let mut category = String::new();
-    if attributes.keys().any(|key| {
-        let key = key.to_lowercase();
-        key.contains("mobile_phone") || key.contains("laptop_manufacturer")
-    }) || lowered.contains("телефон")
-        || lowered.contains("смартфон")
-        || lowered.contains("айфон")
-        || lowered.contains("iphone")
-    {
-        category = "smartphone".into();
-    }
-    if attributes
+    let attribute_text_lower = attribute_text(attributes).to_lowercase();
+    let laptop_by_attributes = attributes
         .keys()
-        .any(|key| key.to_lowercase().contains("laptop"))
-        || lowered.contains("ноутбук")
+        .any(|key| key.to_lowercase().contains("laptop"));
+    let laptop_by_title = lowered.contains("ноутбук")
         || lowered.contains("ноут")
         || lowered.contains("ультрабук")
         || lowered.contains("ultrabook")
@@ -532,13 +690,37 @@ fn brand_from_text_and_attrs(
         || lowered.contains("aspire")
         || lowered.contains("zenbook")
         || lowered.contains("vivobook")
-        || lowered.contains("pavilion")
+        || lowered.contains("pavilion");
+    let phone_by_attributes = attributes.keys().any(|key| {
+        let key = key.to_lowercase();
+        key.contains("mobile_phone")
+    });
+    let phone_by_title = lowered.contains("телефон")
+        || lowered.contains("смартфон")
+        || lowered.contains("айфон")
+        || lowered.contains("iphone");
+    let gpu_explicit = attribute_text_lower.contains("видеокарт")
+        || lowered.contains("видеокарт")
+        || lowered.contains("graphics card")
+        || lowered.contains(" gpu");
+    let gpu_model =
+        GPU_MODEL_RE.is_match(title) || lowered.contains("geforce") || lowered.contains("radeon");
+    let mut category = if gpu_explicit
+        && (!(laptop_by_attributes || laptop_by_title) || lowered.contains("видеокарт"))
+        || (gpu_model
+            && !(laptop_by_attributes || laptop_by_title)
+            && !phone_by_attributes
+            && !phone_by_title)
     {
-        category = "laptop".into();
+        "gpu"
+    } else if laptop_by_attributes || laptop_by_title {
+        "laptop"
+    } else if phone_by_attributes || phone_by_title {
+        "smartphone"
+    } else {
+        "other"
     }
-    if category.is_empty() {
-        category = "other".into();
-    }
+    .to_string();
 
     let manufacturer = attribute_by_key(
         attributes,
@@ -712,20 +894,257 @@ fn brand_from_text_and_attrs(
     (brand.map(str::to_string), category, latin)
 }
 
+fn gpu_board_vendor(title: &str, attributes: &BTreeMap<String, Value>) -> Option<String> {
+    let lower = format!(
+        "{} {}",
+        title.to_lowercase(),
+        attribute_text(attributes).to_lowercase()
+    );
+    const VENDORS: &[(&str, &str)] = &[
+        ("aorus", "Aorus"),
+        ("asus", "ASUS"),
+        ("gigabyte", "Gigabyte"),
+        ("msi", "MSI"),
+        ("palit", "Palit"),
+        ("gainward", "Gainward"),
+        ("zotac", "Zotac"),
+        ("evga", "EVGA"),
+        ("inno3d", "Inno3D"),
+        ("colorful", "Colorful"),
+        ("sapphire", "Sapphire"),
+        ("powercolor", "PowerColor"),
+        ("xfx", "XFX"),
+        ("pny", "PNY"),
+        ("manli", "Manli"),
+        ("emtek", "Emtek"),
+        ("biostar", "Biostar"),
+        ("founders edition", "Founders Edition"),
+    ];
+    VENDORS
+        .iter()
+        .find(|(needle, _)| lower.contains(needle))
+        .map(|(_, label)| (*label).to_string())
+}
+
+fn gpu_format(title: &str) -> &'static str {
+    let lower = title.to_lowercase();
+    if lower.contains("для ноутбук")
+        || lower.contains("ноутбуч")
+        || lower.contains("laptop")
+        || lower.contains("mobile")
+        || lower.contains("мобильн")
+    {
+        "mobile"
+    } else if lower.contains("внешн") || lower.contains("egpu") || lower.contains("thunderbolt")
+    {
+        "external"
+    } else if lower.contains("системный блок")
+        || lower.contains("игровой компьютер")
+        || lower.contains("готовый компьютер")
+        || lower.contains("готовый пк")
+        || lower.contains("сборк")
+        || lower.starts_with("пк ")
+        || lower.starts_with("компьютер ")
+    {
+        "prebuilt"
+    } else {
+        "desktop"
+    }
+}
+
+fn default_gpu_vram(brand: &str, family: &str, generation: &str, variant: &str) -> Option<u32> {
+    let has = |part: &str| variant.split('_').any(|value| value == part);
+    let key = (brand, family, generation);
+    match key {
+        ("nvidia", "rtx", "5090") => Some(32),
+        ("nvidia", "rtx", "5080") => Some(16),
+        ("nvidia", "rtx", "5070") if has("ti") => Some(16),
+        ("nvidia", "rtx", "5070") => Some(12),
+        ("nvidia", "rtx", "5060") if has("ti") => None,
+        ("nvidia", "rtx", "5060") => Some(8),
+        ("nvidia", "rtx", "4090") => Some(24),
+        ("nvidia", "rtx", "4080") => Some(16),
+        ("nvidia", "rtx", "4070") if has("ti") && has("super") => Some(16),
+        ("nvidia", "rtx", "4070") if has("ti") => Some(12),
+        ("nvidia", "rtx", "4070") => Some(12),
+        ("nvidia", "rtx", "4060") if has("ti") => None,
+        ("nvidia", "rtx", "4060") => Some(8),
+        ("nvidia", "rtx", "3090") => Some(24),
+        ("nvidia", "rtx", "3080") if has("ti") => Some(12),
+        ("nvidia", "rtx", "3080") => None,
+        ("nvidia", "rtx", "3070") => Some(8),
+        ("nvidia", "rtx", "3060") if has("ti") => Some(8),
+        ("nvidia", "rtx", "3060") => None,
+        ("nvidia", "rtx", "2080") if has("ti") => Some(11),
+        ("nvidia", "rtx", "2080") => Some(8),
+        ("nvidia", "rtx", "2070") => Some(8),
+        ("nvidia", "rtx", "2060") if has("super") => Some(8),
+        ("nvidia", "rtx", "2060") => None,
+        ("nvidia", "gtx", "1660") => Some(6),
+        ("nvidia", "gtx", "1650") => Some(4),
+        ("nvidia", "gtx", "1630") => Some(4),
+        ("nvidia", "gtx", "1080") if has("ti") => Some(11),
+        ("nvidia", "gtx", "1080") => Some(8),
+        ("nvidia", "gtx", "1070") => Some(8),
+        ("nvidia", "gtx", "1060") => None,
+        ("nvidia", "gtx", "1050") if has("ti") => Some(4),
+        ("nvidia", "gtx", "1050") => Some(2),
+        ("amd", "rx", "7900") if has("xtx") => Some(24),
+        ("amd", "rx", "7900") if has("xt") => Some(20),
+        ("amd", "rx", "7900") if has("gre") => Some(16),
+        ("amd", "rx", "7800") => Some(16),
+        ("amd", "rx", "7700") => Some(12),
+        ("amd", "rx", "7600") if has("xt") => Some(16),
+        ("amd", "rx", "7600") => Some(8),
+        ("amd", "rx", "6950") => Some(16),
+        ("amd", "rx", "6900") => Some(16),
+        ("amd", "rx", "6800") => Some(16),
+        ("amd", "rx", "6750") => Some(12),
+        ("amd", "rx", "6700") if has("xt") => Some(12),
+        ("amd", "rx", "6700") => Some(10),
+        ("amd", "rx", "6650") => Some(8),
+        ("amd", "rx", "6600") => Some(8),
+        ("amd", "rx", "6500") => Some(4),
+        ("amd", "rx", "5700") => Some(8),
+        ("amd", "rx", "5600") => Some(6),
+        ("amd", "rx", "580") => Some(8),
+        ("amd", "rx", "480") => Some(8),
+        _ => None,
+    }
+}
+
+fn gpu_variant_tokens(modifier: &str) -> Vec<String> {
+    let compact: String = modifier
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<String>()
+        .to_lowercase();
+    match compact.as_str() {
+        "" => vec!["base".into()],
+        "super" => vec!["super".into()],
+        "tisuper" | "superti" => vec!["super".into(), "ti".into()],
+        "ti" => vec!["ti".into()],
+        "xtx" => vec!["xtx".into()],
+        "xt" => vec!["xt".into()],
+        "gre" => vec!["gre".into()],
+        other => vec![other.to_string()],
+    }
+}
+
+fn gpu_variant_label(variant: &str) -> String {
+    let tokens: Vec<&str> = variant.split('_').collect();
+    let mut parts = Vec::new();
+    if tokens.contains(&"ti") {
+        parts.push("Ti");
+    }
+    if tokens.contains(&"super") {
+        parts.push("SUPER");
+    }
+    if tokens.contains(&"xtx") {
+        parts.push("XTX");
+    } else if tokens.contains(&"xt") {
+        parts.push("XT");
+    }
+    if tokens.contains(&"gre") {
+        parts.push("GRE");
+    }
+    parts.join(" ")
+}
+
+fn parse_gpu_identity(
+    title: &str,
+    attributes: &BTreeMap<String, Value>,
+) -> Option<ProductIdentity> {
+    let captures = GPU_MODEL_RE.captures(title)?;
+    let family = captures[1].to_lowercase();
+    let generation = captures[2].to_string();
+    let modifier = captures
+        .get(3)
+        .map(|value| value.as_str().to_string())
+        .unwrap_or_default();
+    let brand = if family == "rx" { "amd" } else { "nvidia" };
+    let variant_tokens = gpu_variant_tokens(&modifier);
+    let variant = variant_from_tokens(&variant_tokens);
+    let mut identity = empty_identity();
+    identity.category = "gpu".into();
+    identity.brand = Some(brand.into());
+    identity.family = Some(family.clone());
+    identity.generation = Some(generation.clone());
+    identity.variant = variant.clone();
+    identity.format = Some(gpu_format(title).into());
+    identity.board_vendor = gpu_board_vendor(title, attributes);
+
+    let title_values = storage_values(title);
+    let mut values: std::collections::HashSet<u32> = title_values.iter().copied().collect();
+    let title_ambiguous = values.len() > 1;
+    let mut attr_storage = None;
+    let mut attr_ambiguous = false;
+    if let Some(capacity) = attribute_by_key(
+        attributes,
+        &[
+            "видеопамят",
+            "video_memory",
+            "gpu_memory",
+            "capacity",
+            "память",
+        ],
+    ) {
+        let (parsed, multi) = parse_capacity_attribute(&capacity);
+        attr_storage = parsed;
+        attr_ambiguous = multi;
+        if let Some(parsed) = parsed {
+            values.insert(parsed);
+        }
+    }
+    let storage = if title_ambiguous || attr_ambiguous {
+        identity.exclusion = Some("ambiguous_storage".into());
+        attr_storage
+    } else if values.len() == 1 {
+        let value = *values.iter().next().expect("one value");
+        if let (Some(attr), Some(title_value)) = (attr_storage, title_values.first().copied())
+            && attr != title_value
+        {
+            identity.exclusion = Some("storage_conflict".into());
+        }
+        Some(value)
+    } else {
+        default_gpu_vram(brand, &family, &generation, &variant)
+    };
+    identity.storage_gb = storage;
+
+    let brand_label = if brand == "amd" { "AMD" } else { "NVIDIA" };
+    let family_label = match family.as_str() {
+        "rtx" => "GeForce RTX",
+        "gtx" => "GeForce GTX",
+        "rx" => "Radeon RX",
+        _ => "GPU",
+    };
+    let modifier_label = gpu_variant_label(&variant);
+    identity.display_name = if modifier_label.is_empty() {
+        format!("{brand_label} {family_label} {generation}")
+    } else {
+        format!("{brand_label} {family_label} {generation} {modifier_label}")
+    };
+    Some(identity)
+}
+
 fn parse_samsung(text: &str, token_list: &[String]) -> Option<ProductIdentity> {
     let mut identity = empty_identity();
     identity.brand = Some("samsung".into());
     identity.category = "smartphone".into();
-    let lower = text.to_lowercase();
-    let has_plus =
-        PLUS_ATTACHED_RE.is_match(text) || token_list.iter().any(|t| t == "plus" || t == "плюс");
+    let normalized = normalize_model_text(text);
+    let tokens = normalized_tokens(&normalized);
+    let has_plus = PLUS_ATTACHED_RE.is_match(text)
+        || plus_sign_variant(text)
+        || token_list.iter().any(|t| t == "plus" || t == "плюс")
+        || tokens.iter().any(|t| t == "plus");
     let mut generation = None;
     let mut family = None;
     let mut variant_tokens: Vec<String> = Vec::new();
     // Galaxy Z Fold/Flip
     if let Some(captures) = Regex::new(r"(?i)\b(?:z\s*)?(fold|flip)\s*(\d{1,2})\b")
         .ok()
-        .and_then(|regex| regex.captures(text))
+        .and_then(|regex| regex.captures(&normalized))
     {
         family = Some(if captures[1].eq_ignore_ascii_case("fold") {
             "galaxy_z_fold".to_string()
@@ -738,7 +1157,7 @@ fn parse_samsung(text: &str, token_list: &[String]) -> Option<ProductIdentity> {
     if generation.is_none()
         && let Some(captures) = Regex::new(r"(?i)\bnote\s*(\d{1,2})\b")
             .ok()
-            .and_then(|regex| regex.captures(text))
+            .and_then(|regex| regex.captures(&normalized))
     {
         family = Some("galaxy_note".into());
         generation = Some(captures[1].to_string());
@@ -747,33 +1166,19 @@ fn parse_samsung(text: &str, token_list: &[String]) -> Option<ProductIdentity> {
     if generation.is_none()
         && let Some(captures) = Regex::new(r"(?i)\b([safm])\s*(\d{1,2})\b")
             .ok()
-            .and_then(|regex| regex.captures(text))
+            .and_then(|regex| regex.captures(&normalized))
     {
         let series = captures[1].to_lowercase();
         family = Some(format!("galaxy_{series}"));
         generation = Some(captures[2].to_string());
-    }
-    if generation.is_none() {
-        // Compact spellings such as "С24" or "A55" after token normalization.
-        let compact = Regex::new(r"^([safm])(\d{1,2})$").expect("valid regex");
-        for token in token_list {
-            if let Some(captures) = compact.captures(token) {
-                family = Some(format!("galaxy_{}", &captures[1]));
-                generation = Some(captures[2].to_string());
-                break;
-            }
-        }
     }
     let family = family?;
     let generation = generation?;
     if has_plus {
         variant_tokens.push("plus".into());
     }
-    for token in token_list {
-        if matches!(
-            token.as_str(),
-            "ultra" | "ультра" | "fe" | "lite" | "лайт" | "pro" | "про" | "edge"
-        ) {
+    for token in &tokens {
+        if matches!(token.as_str(), "ultra" | "fe" | "lite" | "pro" | "edge") {
             variant_tokens.push(token.clone());
         }
     }
@@ -787,11 +1192,16 @@ fn parse_samsung(text: &str, token_list: &[String]) -> Option<ProductIdentity> {
         "galaxy_z_flip" => format!("Samsung Galaxy Z Flip {generation}"),
         _ => format!("Samsung Galaxy {series}{generation}"),
     };
-    if has_plus {
+    if has_plus && !identity.variant.contains("plus") {
         name.push('+');
+    } else if identity.variant.contains("plus") {
+        name.push_str(" Plus");
     }
     if identity.variant.contains("ultra") {
         name.push_str(" Ultra");
+    }
+    if identity.variant.contains("pro") {
+        name.push_str(" Pro");
     }
     if identity.variant.contains("fe") {
         name.push_str(" FE");
@@ -803,7 +1213,6 @@ fn parse_samsung(text: &str, token_list: &[String]) -> Option<ProductIdentity> {
         name.push_str(" Edge");
     }
     identity.display_name = name;
-    let _ = lower;
     Some(identity)
 }
 
@@ -811,10 +1220,11 @@ fn parse_apple_phone(text: &str, token_list: &[String]) -> Option<ProductIdentit
     let mut identity = empty_identity();
     identity.brand = Some("apple".into());
     identity.category = "smartphone".into();
-    let lower = text.to_lowercase();
-    let compact = Regex::new(r"(?i)(?:iphone|айфон)\s*[-]?\s*(\d{1,2}|xr|xs|x|se)")
+    let normalized = normalize_model_text(text);
+    let tokens = normalized_tokens(&normalized);
+    let compact = Regex::new(r"(?i)\b(?:iphone)\s*[-]?\s*(\d{1,2}|xr|xs|x|se)\b")
         .ok()?
-        .captures(text)?;
+        .captures(&normalized)?;
     let raw_generation = compact[1].to_lowercase();
     let generation = match raw_generation.as_str() {
         "xr" => "xr".to_string(),
@@ -823,26 +1233,28 @@ fn parse_apple_phone(text: &str, token_list: &[String]) -> Option<ProductIdentit
         "se" => {
             let year = Regex::new(r"(?i)\bse\s*(20\d{2})\b")
                 .ok()
-                .and_then(|regex| regex.captures(text))
+                .and_then(|regex| regex.captures(&normalized))
                 .map(|c| c[1].to_string());
             year.map(|year| format!("se_{year}"))
                 .unwrap_or_else(|| "se".into())
         }
         other => other.to_string(),
     };
-    let has_plus =
-        PLUS_ATTACHED_RE.is_match(text) || token_list.iter().any(|t| t == "plus" || t == "плюс");
+    let has_plus = PLUS_ATTACHED_RE.is_match(text)
+        || plus_sign_variant(text)
+        || token_list.iter().any(|t| t == "plus" || t == "плюс")
+        || tokens.iter().any(|t| t == "plus");
     let mut variant_tokens = Vec::new();
-    if token_list.iter().any(|t| t == "pro" || t == "про") {
+    if tokens.iter().any(|t| t == "pro") {
         variant_tokens.push("pro".into());
     }
-    if token_list.iter().any(|t| t == "max" || t == "макс") {
+    if tokens.iter().any(|t| t == "max") {
         variant_tokens.push("max".into());
     }
     if has_plus {
         variant_tokens.push("plus".into());
     }
-    if token_list.iter().any(|t| t == "mini" || t == "мини") {
+    if tokens.iter().any(|t| t == "mini") {
         variant_tokens.push("mini".into());
     }
     if generation.starts_with("se") {
@@ -862,53 +1274,41 @@ fn parse_apple_phone(text: &str, token_list: &[String]) -> Option<ProductIdentit
         name = format!("Apple iPhone {} mini", generation.to_uppercase());
     }
     identity.display_name = name;
-    let _ = lower;
     Some(identity)
 }
 
 fn parse_xiaomi_family(text: &str, token_list: &[String]) -> Option<ProductIdentity> {
-    let lower = text.to_lowercase();
-    let is_redmi = lower.contains("redmi") || lower.contains("редми");
-    let is_poco = lower.contains("poco") || lower.contains("поко");
-    let is_xiaomi = lower.contains("xiaomi")
-        || lower.contains("сяоми")
-        || lower.contains("ксяоми")
-        || lower.contains("xiomi");
+    let normalized = normalize_model_text(text);
+    let tokens = normalized_tokens(&normalized);
+    let is_redmi = normalized.contains("redmi");
+    let is_poco = normalized.contains("poco");
+    let is_xiaomi = normalized.contains("xiaomi") || normalized.contains("xiomi");
     if !(is_redmi || is_poco || is_xiaomi) {
         return None;
     }
     let mut identity = empty_identity();
     identity.category = "smartphone".into();
-    let has_plus =
-        PLUS_ATTACHED_RE.is_match(text) || token_list.iter().any(|t| t == "plus" || t == "плюс");
+    let has_plus = PLUS_ATTACHED_RE.is_match(text)
+        || plus_sign_variant(text)
+        || token_list.iter().any(|t| t == "plus" || t == "плюс")
+        || tokens.iter().any(|t| t == "plus");
     let mut variant_tokens = Vec::new();
-    if has_plus {
-        variant_tokens.push("plus".into());
-    }
-    for token in token_list {
+    for token in &tokens {
         if matches!(
             token.as_str(),
-            "pro"
-                | "про"
-                | "ultra"
-                | "ультра"
-                | "max"
-                | "макс"
-                | "gt"
-                | "lite"
-                | "лайт"
-                | "prime"
-                | "4g"
-                | "5g"
+            "pro" | "ultra" | "max" | "gt" | "lite" | "prime" | "4g" | "5g" | "plus"
         ) {
             variant_tokens.push(token.clone());
         }
     }
+    if has_plus && !variant_tokens.iter().any(|token| token == "plus") {
+        variant_tokens.push("plus".into());
+    }
     if is_redmi {
         identity.brand = Some("redmi".into());
-        if let Some(captures) = Regex::new(r"(?i)\bnote\s*(\d{1,2})([a-z])?\b")
+        if let Some(captures) = Regex::new(r"(?i)\bnote\s*(\d{1,2})(?:\s*([a-z])\b)?")
             .ok()
-            .and_then(|regex| regex.captures(text))
+            .and_then(|regex| regex.captures(&normalized))
         {
             identity.family = Some("redmi_note".into());
             identity.generation = Some(captures[1].to_string());
@@ -916,29 +1316,26 @@ fn parse_xiaomi_family(text: &str, token_list: &[String]) -> Option<ProductIdent
                 variant_tokens.push(letter.as_str().to_lowercase());
             }
         } else if let Some(captures) =
-            Regex::new(r"(?i)\b(?:redmi|редми)\s*([a-z])?\s*(\d{1,2})([a-z])?\b")
+            Regex::new(r"(?i)\b(?:redmi)\s*([a-z])?\s*(\d{1,2})(?:\s*([a-z])\b)?")
                 .ok()
-                .and_then(|regex| regex.captures(text))
+                .and_then(|regex| regex.captures(&normalized))
         {
             if let Some(prefix) = captures.get(1) {
                 let prefix = prefix.as_str().to_lowercase();
                 identity.family = Some(format!("redmi_{prefix}"));
-                if let Some(suffix) = captures.get(3) {
-                    variant_tokens.push(suffix.as_str().to_lowercase());
-                }
             } else {
                 identity.family = Some("redmi".into());
-                if let Some(suffix) = captures.get(3) {
-                    variant_tokens.push(suffix.as_str().to_lowercase());
-                }
             }
             identity.generation = Some(captures[2].to_string());
+            if let Some(suffix) = captures.get(3) {
+                variant_tokens.push(suffix.as_str().to_lowercase());
+            }
         }
     } else if is_poco {
         identity.brand = Some("poco".into());
-        if let Some(captures) = Regex::new(r"(?i)\bpoco\s*([xmfc])\s*(\d{1,2})([a-z])?\b")
+        if let Some(captures) = Regex::new(r"(?i)\bpoco\s*([xmfc])\s*(\d{1,2})(?:\s*([a-z])\b)?")
             .ok()
-            .and_then(|regex| regex.captures(text))
+            .and_then(|regex| regex.captures(&normalized))
         {
             identity.family = Some(format!("poco_{}", captures[1].to_lowercase()));
             identity.generation = Some(captures[2].to_string());
@@ -948,11 +1345,11 @@ fn parse_xiaomi_family(text: &str, token_list: &[String]) -> Option<ProductIdent
         }
     } else {
         identity.brand = Some("xiaomi".into());
-        let mi = token_list.iter().any(|token| token == "mi");
+        let mi = tokens.iter().any(|token| token == "mi");
         if let Some(captures) =
-            Regex::new(r"(?i)\b(?:xiaomi|сяоми|mi)\s*([a-z])?\s*(\d{1,2})([a-z])?\b")
+            Regex::new(r"(?i)\b(?:xiaomi|mi)\s*([a-z])?\s*(\d{1,2})(?:\s*([a-z])\b)?")
                 .ok()
-                .and_then(|regex| regex.captures(text))
+                .and_then(|regex| regex.captures(&normalized))
         {
             identity.family = Some(if mi {
                 "xiaomi_mi".into()
@@ -986,8 +1383,10 @@ fn parse_xiaomi_family(text: &str, token_list: &[String]) -> Option<ProductIdent
     } else {
         format!("{brand_name} {generation}")
     };
-    if has_plus {
+    if has_plus && !identity.variant.contains("plus") {
         name.push('+');
+    } else if identity.variant.contains("plus") {
+        name.push_str(" Plus");
     }
     if identity.variant.contains("pro") {
         name.push_str(" Pro");
@@ -997,6 +1396,17 @@ fn parse_xiaomi_family(text: &str, token_list: &[String]) -> Option<ProductIdent
     }
     if identity.variant.contains("gt") {
         name.push_str(" GT");
+    }
+    if identity.variant.contains("max") {
+        name.push_str(" Max");
+    }
+    if identity.variant.contains("lite") {
+        name.push_str(" Lite");
+    }
+    if identity.variant.contains("5g") {
+        name.push_str(" 5G");
+    } else if identity.variant.contains("4g") {
+        name.push_str(" 4G");
     }
     if let Some(letter) = variant_tokens
         .iter()
@@ -1009,20 +1419,23 @@ fn parse_xiaomi_family(text: &str, token_list: &[String]) -> Option<ProductIdent
 }
 
 fn parse_google_pixel(text: &str, token_list: &[String]) -> Option<ProductIdentity> {
-    let lower = text.to_lowercase();
-    if !lower.contains("pixel") && !lower.contains("пиксель") {
+    let normalized = normalize_model_text(text);
+    if !normalized.contains("pixel") && !normalized.contains("piksel") {
         return None;
     }
-    let captures = Regex::new(r"(?i)\bpixel\s*(\d{1,2})([a-z])?\b")
+    let captures = Regex::new(r"(?i)\bpixel\s*(\d{1,2})(?:\s*([a-z])\b)?")
         .ok()?
-        .captures(text)?;
+        .captures(&normalized)?;
+    let tokens = normalized_tokens(&normalized);
     let mut identity = empty_identity();
     identity.brand = Some("google".into());
     identity.category = "smartphone".into();
     identity.family = Some("pixel".into());
     identity.generation = Some(captures[1].to_string());
-    let has_plus =
-        PLUS_ATTACHED_RE.is_match(text) || token_list.iter().any(|t| t == "plus" || t == "плюс");
+    let has_plus = PLUS_ATTACHED_RE.is_match(text)
+        || plus_sign_variant(text)
+        || token_list.iter().any(|t| t == "plus" || t == "плюс")
+        || tokens.iter().any(|t| t == "plus");
     let mut variant_tokens = Vec::new();
     if has_plus {
         variant_tokens.push("plus".into());
@@ -1030,8 +1443,8 @@ fn parse_google_pixel(text: &str, token_list: &[String]) -> Option<ProductIdenti
     if let Some(letter) = captures.get(2) {
         variant_tokens.push(letter.as_str().to_lowercase());
     }
-    for token in token_list {
-        if matches!(token.as_str(), "pro" | "про" | "xl" | "fold" | "a") {
+    for token in &tokens {
+        if matches!(token.as_str(), "pro" | "xl" | "fold" | "a") {
             variant_tokens.push(token.clone());
         }
     }
@@ -1303,8 +1716,12 @@ fn parse_generic_phone(brand: Option<&str>, token_list: &[String]) -> Option<Pro
 fn finalize_identity(listing: &Listing, mut identity: ProductIdentity) -> ProductIdentity {
     let title = listing.title.as_str();
     let is_laptop = identity.category == "laptop";
-    let (storage, ram, conflict, ambiguous) =
-        storage_and_ram(title, &listing.attributes, is_laptop);
+    let is_gpu = identity.category == "gpu";
+    let (storage, ram, conflict, ambiguous) = if is_gpu {
+        (identity.storage_gb, None, false, false)
+    } else {
+        storage_and_ram(title, &listing.attributes, is_laptop)
+    };
     identity.storage_gb = storage;
     identity.ram_gb = ram;
     identity.condition = condition_of(title, &listing.attributes);
@@ -1322,6 +1739,9 @@ fn finalize_identity(listing: &Listing, mut identity: ProductIdentity) -> Produc
     if identity.category == "laptop" && identity.storage_gb.is_none() {
         identity.exclusion = Some("unknown_storage".into());
     }
+    if is_gpu && identity.storage_gb.is_none() && identity.exclusion.is_none() {
+        identity.exclusion = Some("unknown_storage".into());
+    }
     let base = identity
         .brand
         .as_ref()
@@ -1335,7 +1755,8 @@ fn finalize_identity(listing: &Listing, mut identity: ProductIdentity) -> Produc
                 identity.generation.clone().unwrap_or_default()
             )
         });
-    // Laptops additionally scope by CPU/RAM/storage in the exact key.
+    // Laptops additionally scope by CPU/RAM/storage in the exact key;
+    // GPUs by form factor, VRAM and modification.
     let model = base.as_ref().map(|base| {
         let mut parts = vec![base.clone()];
         if is_laptop {
@@ -1348,6 +1769,14 @@ fn finalize_identity(listing: &Listing, mut identity: ProductIdentity) -> Produc
             if let Some(ram) = identity.ram_gb {
                 parts.push(format!("ram={ram}"));
             }
+            if let Some(storage) = identity.storage_gb {
+                parts.push(format!("storage={storage}"));
+            }
+        } else if is_gpu {
+            parts.push(format!(
+                "format={}",
+                identity.format.as_deref().unwrap_or("desktop")
+            ));
             if let Some(storage) = identity.storage_gb {
                 parts.push(format!("storage={storage}"));
             }
@@ -1366,6 +1795,9 @@ fn finalize_identity(listing: &Listing, mut identity: ProductIdentity) -> Produc
         identity.multiple_models = true;
         identity.exclusion = Some("multiple_models".into());
     }
+    if listing.market_eligible == Some(false) && identity.exclusion.is_none() {
+        identity.exclusion = Some("legacy_ineligible".into());
+    }
     if let Some(reason) = crate::listing::market_candidate_exclusion(title, &listing.description)
         && identity.exclusion.is_none()
     {
@@ -1380,6 +1812,26 @@ fn finalize_identity(listing: &Listing, mut identity: ProductIdentity) -> Produc
 fn has_multiple_models(title: &str, identity: &ProductIdentity) -> bool {
     let latin = latinize_lookalikes(title);
     let lower = title.to_lowercase();
+    if identity.category == "gpu" {
+        let mut models = std::collections::HashSet::new();
+        for captures in GPU_MODEL_RE.captures_iter(title) {
+            let family = captures[1].to_lowercase();
+            let generation = captures[2].to_string();
+            let modifier = captures
+                .get(3)
+                .map(|value| value.as_str().to_lowercase().replace(' ', ""))
+                .unwrap_or_default();
+            models.insert(format!("{family}{generation}{modifier}"));
+        }
+        if models.len() > 1 {
+            return true;
+        }
+        let has_nvidia =
+            matches!(identity.brand.as_deref(), Some("nvidia")) && lower.contains("amd");
+        if has_nvidia {
+            return true;
+        }
+    }
     let mut brands: Vec<&str> = Vec::new();
     if lower.contains("samsung") || lower.contains("самсунг") || latin.contains("galaxy") {
         brands.push("samsung");
@@ -1420,6 +1872,63 @@ fn has_multiple_models(title: &str, identity: &ProductIdentity) -> bool {
         return true;
     }
     if identity.category == "smartphone" {
+        // The same model repeated in one title with different modifiers is
+        // ambiguous: "S24 и S24 Ultra" must not be treated as an Ultra.
+        let segments: Vec<String> = Regex::new(r"(?i)\s+(?:и|или)\s+|/|,|;|\|")
+            .expect("valid regex")
+            .split(&lower)
+            .map(normalize_model_text)
+            .collect();
+        if identity.brand.as_deref() == Some("samsung") {
+            let mut signatures = std::collections::HashSet::new();
+            for segment in &segments {
+                if let Some(captures) = SAMSUNG_MODEL_RE.captures(segment) {
+                    let series = captures[1].to_lowercase();
+                    let generation = captures[2].to_string();
+                    let tokens = normalized_tokens(segment);
+                    let mut variants: Vec<&str> = Vec::new();
+                    for token in &tokens {
+                        if matches!(
+                            token.as_str(),
+                            "ultra" | "fe" | "lite" | "pro" | "edge" | "plus"
+                        ) {
+                            variants.push(token.as_str());
+                        }
+                    }
+                    if plus_sign_variant(segment) && !variants.contains(&"plus") {
+                        variants.push("plus");
+                    }
+                    variants.sort_unstable();
+                    signatures.insert(format!("{series}{generation}|{}", variants.join("_")));
+                }
+            }
+            if signatures.len() > 1 {
+                return true;
+            }
+        }
+        if identity.brand.as_deref() == Some("apple") {
+            let mut signatures = std::collections::HashSet::new();
+            for segment in &segments {
+                if let Some(captures) = IPHONE_MODEL_RE.captures(segment) {
+                    let generation = captures[1].to_lowercase();
+                    let tokens = normalized_tokens(segment);
+                    let mut variants: Vec<&str> = Vec::new();
+                    for token in &tokens {
+                        if matches!(token.as_str(), "pro" | "max" | "plus" | "mini") {
+                            variants.push(token.as_str());
+                        }
+                    }
+                    if plus_sign_variant(segment) && !variants.contains(&"plus") {
+                        variants.push("plus");
+                    }
+                    variants.sort_unstable();
+                    signatures.insert(format!("{generation}|{}", variants.join("_")));
+                }
+            }
+            if signatures.len() > 1 {
+                return true;
+            }
+        }
         // Two different Samsung series/generations, e.g. "S24 и A55".
         if identity.brand.as_deref() == Some("samsung") {
             let mut models = std::collections::HashSet::new();
@@ -1462,7 +1971,6 @@ pub fn recognize(listing: &Listing) -> ProductIdentity {
     let title = listing.title.as_str();
     let (brand, category, latin) = brand_from_text_and_attrs(title, &listing.attributes);
     let token_list = tokens(title);
-    let combined = format!("{latin} {}", title.to_lowercase());
     if category == "laptop" {
         if let Some(parsed) = parse_laptop_identity(
             title,
@@ -1477,18 +1985,22 @@ pub fn recognize(listing: &Listing) -> ProductIdentity {
             identity.category = "laptop".into();
             identity.display_name = title.trim().to_string();
         }
+    } else if category == "gpu" {
+        if let Some(parsed) = parse_gpu_identity(title, &listing.attributes) {
+            identity = parsed;
+        } else {
+            identity.brand = brand;
+            identity.category = "gpu".into();
+            identity.display_name = title.trim().to_string();
+        }
     } else if category == "smartphone" {
         let parsed = match brand.as_deref() {
-            Some("samsung") => parse_samsung(&latin, &token_list),
-            Some("apple") => parse_apple_phone(&combined, &token_list),
+            Some("samsung") => parse_samsung(title, &token_list),
+            Some("apple") => parse_apple_phone(title, &token_list),
             Some("xiaomi") | Some("redmi") | Some("poco") => {
-                parse_xiaomi_family(&combined, &token_list)
-                    .or_else(|| parse_xiaomi_family(&latin, &token_list))
-                    .or_else(|| parse_xiaomi_family(title, &token_list))
+                parse_xiaomi_family(title, &token_list)
             }
-            Some("google") => parse_google_pixel(&combined, &token_list)
-                .or_else(|| parse_google_pixel(&latin, &token_list))
-                .or_else(|| parse_google_pixel(title, &token_list)),
+            Some("google") => parse_google_pixel(title, &token_list),
             _ => None,
         };
         if let Some(mut parsed) = parsed {
@@ -1740,6 +2252,326 @@ mod tests {
                 .unwrap_or_default()
                 .contains("2026")
         );
+    }
+
+    #[test]
+    fn recognizes_gpu_models_vendors_vram_formats_and_spellings() {
+        let attrs = serde_json::json!({"state": "Б/у", "subcategory": "Видеокарты"});
+        let rtx3060 = recognize(&listing("ASUS RTX 3060 8GB", attrs.clone()));
+        let rtx3070 = recognize(&listing("ASUS RTX 3070 8GB", attrs.clone()));
+        let rtx4060 = recognize(&listing("ASUS RTX 4060 8GB", attrs.clone()));
+        assert_eq!(rtx3060.category, "gpu");
+        assert_eq!(rtx3060.brand.as_deref(), Some("nvidia"));
+        assert_eq!(rtx3060.family.as_deref(), Some("rtx"));
+        assert_eq!(rtx3060.generation.as_deref(), Some("3060"));
+        assert_eq!(rtx3060.storage_gb, Some(8));
+        assert_eq!(rtx3060.board_vendor.as_deref(), Some("ASUS"));
+        assert_ne!(rtx3060.model_key, rtx3070.model_key);
+        assert_ne!(rtx3070.model_key, rtx4060.model_key);
+        assert_ne!(rtx3060.model_key, rtx4060.model_key);
+        assert_eq!(rtx3060.base_model_key, Some("gpu:nvidia:rtx:3060".into()));
+        assert!(
+            !rtx3060
+                .model_key
+                .as_deref()
+                .unwrap_or_default()
+                .contains("asus"),
+            "board vendor must not split comparable cards"
+        );
+        let palit3060 = recognize(&listing("Palit RTX 3060 8GB", attrs.clone()));
+        assert_eq!(rtx3060.model_key, palit3060.model_key);
+        assert!(rtx3060.display_label().contains("ASUS"));
+        assert!(rtx3060.display_label().contains("RTX 3060"));
+        assert!(rtx3060.display_label().contains("8 ГБ"));
+
+        for title in [
+            "RTX3080 10GB",
+            "ASUS RTX 3080 OC 10 Gb",
+            "Palit RTX 3080 GamingPro 10GB",
+        ] {
+            let identity = recognize(&listing(title, attrs.clone()));
+            assert_eq!(identity.generation.as_deref(), Some("3080"), "{title}");
+            assert_eq!(identity.storage_gb, Some(10), "{title}");
+        }
+        for title in ["RTX 3080 12GB", "Rtx3080 12 гб"] {
+            let identity = recognize(&listing(title, attrs.clone()));
+            assert_eq!(identity.storage_gb, Some(12), "{title}");
+            assert!(identity.comparable(), "{title}: {:?}", identity.exclusion);
+        }
+        let bare3080 = recognize(&listing("Видеокарта Rtx3080", attrs.clone()));
+        assert_eq!(bare3080.storage_gb, None);
+        assert_eq!(bare3080.exclusion.as_deref(), Some("unknown_storage"));
+        assert!(!bare3080.comparable());
+
+        let rx6800xt = recognize(&listing(
+            "Новая Видеокарта AMD Radeon RX 6800XT 16GB",
+            serde_json::json!({"state": "Новый", "subcategory": "Видеокарты"}),
+        ));
+        assert_eq!(rx6800xt.brand.as_deref(), Some("amd"));
+        assert_eq!(rx6800xt.family.as_deref(), Some("rx"));
+        assert_eq!(rx6800xt.generation.as_deref(), Some("6800"));
+        assert_eq!(rx6800xt.variant, "xt");
+        assert_eq!(rx6800xt.storage_gb, Some(16));
+        assert_eq!(rx6800xt.condition.as_deref(), Some("new"));
+        assert_eq!(rx6800xt.format.as_deref(), Some("desktop"));
+        assert!(rx6800xt.display_label().contains("RX 6800 XT"));
+
+        let rx6700xt = recognize(&listing(
+            "Gigabyte rx 6700 xt gaming oc 12gb видеокарта",
+            attrs.clone(),
+        ));
+        assert_eq!(rx6700xt.generation.as_deref(), Some("6700"));
+        assert_eq!(rx6700xt.variant, "xt");
+        assert_eq!(rx6700xt.storage_gb, Some(12));
+        assert_eq!(rx6700xt.board_vendor.as_deref(), Some("Gigabyte"));
+        let rx7700xt = recognize(&listing("ASUS RX 7700 XT 12GB", attrs.clone()));
+        assert_ne!(rx6700xt.model_key, rx7700xt.model_key);
+
+        let rtx4060ti = recognize(&listing(
+            "Новая Игровая Видеокарта RTX 4060TI Gigabyte",
+            serde_json::json!({"state": "Новый", "subcategory": "Видеокарты"}),
+        ));
+        assert_eq!(rtx4060ti.variant, "ti");
+        assert_eq!(rtx4060ti.generation.as_deref(), Some("4060"));
+        assert_eq!(rtx4060ti.exclusion.as_deref(), Some("unknown_storage"));
+        assert!(rtx4060ti.display_label().contains("RTX 4060 Ti"));
+        let rtx4060ti_8 = recognize(&listing("RTX 4060 Ti 8GB", attrs.clone()));
+        let rtx4060ti_16 = recognize(&listing("RTX 4060 Ti 16GB", attrs.clone()));
+        assert_ne!(rtx4060ti_8.model_key, rtx4060ti_16.model_key);
+        assert!(rtx4060ti_8.comparable());
+        assert!(rtx4060ti_16.comparable());
+
+        let super_ti = recognize(&listing("RTX 4070 Ti SUPER 16GB", attrs.clone()));
+        assert!(super_ti.variant.contains("ti") && super_ti.variant.contains("super"));
+        assert_ne!(
+            super_ti.model_key,
+            recognize(&listing("RTX 4070 Ti 12GB", attrs.clone())).model_key
+        );
+
+        let desktop = recognize(&listing("Gigabyte RTX 4060 8GB", attrs.clone()));
+        let mobile = recognize(&listing(
+            "Видеокарта для ноутбука RTX 4060 8GB",
+            attrs.clone(),
+        ));
+        let external = recognize(&listing(
+            "Внешняя видеокарта egpu RTX 4060 8GB",
+            attrs.clone(),
+        ));
+        let prebuilt = recognize(&listing("Игровой компьютер RTX 4060 8GB", attrs.clone()));
+        assert_eq!(desktop.format.as_deref(), Some("desktop"));
+        assert_eq!(mobile.format.as_deref(), Some("mobile"));
+        assert_eq!(external.format.as_deref(), Some("external"));
+        assert_eq!(prebuilt.format.as_deref(), Some("prebuilt"));
+        assert_ne!(desktop.model_key, mobile.model_key);
+        assert_ne!(desktop.model_key, external.model_key);
+        assert_ne!(desktop.model_key, prebuilt.model_key);
+
+        let used = recognize(&listing(
+            "Видеокарта Palit RTX 3080 GamingPro OC 12GB",
+            attrs.clone(),
+        ));
+        assert_eq!(used.condition.as_deref(), Some("used"));
+        assert_eq!(used.board_vendor.as_deref(), Some("Palit"));
+    }
+
+    #[test]
+    fn recognizes_attached_phone_variants_and_excludes_mixed_versions() {
+        let apple_attrs = serde_json::json!({
+            "state": "Б/у",
+            "capacity": "128 Гб",
+            "mobile_phone_manufacturer": "Apple"
+        });
+        let plain = recognize(&listing("Apple iPhone 13 128GB", apple_attrs.clone()));
+        for (title, expected) in [
+            ("Айфон 13про 128г ёмкость 100%", "pro"),
+            ("iPhone 13Pro 128GB", "pro"),
+            ("iPhone 13 promax", "max_pro"),
+            ("iPhone 13 Pro Max 128GB", "max_pro"),
+        ] {
+            let identity = recognize(&listing(title, apple_attrs.clone()));
+            assert_eq!(identity.brand.as_deref(), Some("apple"), "{title}");
+            assert_eq!(identity.generation.as_deref(), Some("13"), "{title}");
+            assert_eq!(identity.variant, expected, "{title}");
+            assert_ne!(identity.model_key, plain.model_key, "{title}");
+            assert!(identity.comparable(), "{title}: {:?}", identity.exclusion);
+        }
+        let samsung_attrs = serde_json::json!({
+            "state": "Б/у",
+            "capacity": "128 Гб",
+            "mobile_phone_manufacturer": "Samsung"
+        });
+        let s24 = recognize(&listing("Samsung Galaxy S24 128GB", samsung_attrs.clone()));
+        let ultra = recognize(&listing(
+            "Samsung Galaxy S24 Ultra 128GB",
+            samsung_attrs.clone(),
+        ));
+        assert_eq!(ultra.variant, "ultra");
+        assert_ne!(s24.model_key, ultra.model_key);
+        let mixed = recognize(&listing(
+            "Samsung Galaxy S24 и S24 Ultra 128GB",
+            samsung_attrs.clone(),
+        ));
+        assert!(
+            mixed.multiple_models,
+            "mixed same-model versions must be excluded"
+        );
+        assert_eq!(mixed.exclusion.as_deref(), Some("multiple_models"));
+        let plus = recognize(&listing("Samsung S24+ 8/128", samsung_attrs.clone()));
+        assert_eq!(plus.variant, "plus");
+        let memory_plus = recognize(&listing(
+            "Samsung Galaxy S24 8+128GB",
+            samsung_attrs.clone(),
+        ));
+        assert_eq!(memory_plus.variant, "base");
+        let mixed_apple = recognize(&listing("iPhone 13 Pro и iPhone 13 128GB", apple_attrs));
+        assert!(mixed_apple.multiple_models);
+        assert_eq!(mixed_apple.exclusion.as_deref(), Some("multiple_models"));
+    }
+
+    #[test]
+    fn recognizes_all_recent_production_video_card_titles() {
+        type GpuCase<'a> = (
+            &'a str,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<u32>,
+            Option<&'a str>,
+        );
+        let cases: &[GpuCase<'_>] = &[
+            (
+                "Видеокарта NVIDIA GeForce RTX 2080 Ti PG150",
+                Some("nvidia"),
+                Some("rtx"),
+                Some("2080"),
+                Some(11),
+                None,
+            ),
+            (
+                "Видеокарта Palit GameRock GeForce RTX 3080 OC 10GB",
+                Some("nvidia"),
+                Some("rtx"),
+                Some("3080"),
+                Some(10),
+                None,
+            ),
+            (
+                "Видеокарта Palit RTX 3080 GamingPro OC 12GB, пломбы на месте",
+                Some("nvidia"),
+                Some("rtx"),
+                Some("3080"),
+                Some(12),
+                None,
+            ),
+            (
+                "Видеокарта GIGABYTE Radeon RX 7600 GAMING OC",
+                Some("amd"),
+                Some("rx"),
+                Some("7600"),
+                Some(8),
+                None,
+            ),
+            (
+                "Видеокарта Palit RTX 3070 Ti GameRock 8GB, пломбы на месте",
+                Some("nvidia"),
+                Some("rtx"),
+                Some("3070"),
+                Some(8),
+                None,
+            ),
+            (
+                "Новая Видеокарта AMD Radeon RX 6800XT 16GB",
+                Some("amd"),
+                Some("rx"),
+                Some("6800"),
+                Some(16),
+                None,
+            ),
+            (
+                "Новая Игровая Видеокарта RTX 5060 Palit",
+                Some("nvidia"),
+                Some("rtx"),
+                Some("5060"),
+                Some(8),
+                None,
+            ),
+            (
+                "Видеокарта Rtx3080",
+                Some("nvidia"),
+                Some("rtx"),
+                Some("3080"),
+                None,
+                Some("unknown_storage"),
+            ),
+            (
+                "Новая Игровая Видеокарта RTX 4060TI Gigabyte",
+                Some("nvidia"),
+                Some("rtx"),
+                Some("4060"),
+                None,
+                Some("unknown_storage"),
+            ),
+            (
+                "Gigabyte rx 6700 xt gaming oc 12gb  видеокарта",
+                Some("amd"),
+                Some("rx"),
+                Some("6700"),
+                Some(12),
+                None,
+            ),
+        ];
+        for (title, brand, family, generation, vram, exclusion) in cases {
+            let identity = recognize(&listing(
+                title,
+                serde_json::json!({"state": "Новый", "subcategory": "Видеокарты"}),
+            ));
+            assert_eq!(identity.category, "gpu", "{title}");
+            assert_eq!(identity.brand.as_deref(), *brand, "{title}");
+            assert_eq!(identity.family.as_deref(), *family, "{title}");
+            assert_eq!(identity.generation.as_deref(), *generation, "{title}");
+            assert_eq!(identity.storage_gb, *vram, "{title}");
+            assert_eq!(identity.exclusion.as_deref(), *exclusion, "{title}");
+            assert!(
+                identity
+                    .model_key
+                    .as_deref()
+                    .unwrap_or_default()
+                    .starts_with("gpu:"),
+                "{title}: {:?}",
+                identity.model_key
+            );
+            assert!(!identity.display_name.is_empty(), "{title}");
+        }
+    }
+
+    #[test]
+    fn excludes_gpu_parts_faults_rentals_and_multi_device_offers_but_not_mining_mentions() {
+        let attrs = serde_json::json!({"state": "Б/у"});
+        for title in [
+            "Видеокарта RTX 3070 8GB не работает",
+            "RTX 3080 10GB плата без чипа",
+            "Система охлаждения для RTX 3080 10GB",
+            "Кулер для RTX 3080 10GB",
+            "RTX 3080 10GB после ремонта",
+            "RTX 3080 10GB перепаян",
+        ] {
+            let identity = recognize(&listing(title, attrs.clone()));
+            assert!(
+                identity.exclusion.is_some(),
+                "{title} must be excluded: {:?}",
+                identity.exclusion
+            );
+        }
+        let rental = recognize(&listing("RTX 3080 10GB аренда", attrs.clone()));
+        assert_eq!(rental.exclusion.as_deref(), Some("installment_or_service"));
+        let multiple = recognize(&listing("RTX 3080 10GB 2 шт", attrs.clone()));
+        assert_eq!(multiple.exclusion.as_deref(), Some("multiple_items"));
+        let mining = recognize(&listing("RTX 3080 10GB после майнинга", attrs.clone()));
+        assert_eq!(
+            mining.exclusion, None,
+            "mining mention is a risk, not exclusion"
+        );
+        assert!(mining.comparable());
     }
 
     #[test]

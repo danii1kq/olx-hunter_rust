@@ -24,7 +24,7 @@ use crate::olx::{CollectOptions, Collector};
 use crate::product::{ProductIdentity, recognize};
 use crate::storage::{self, MarketObservationRow, StorageError};
 
-pub const MARKET_VERSION: u32 = 4;
+pub const MARKET_VERSION: u32 = 5;
 pub const MIN_SAMPLES: usize = 8;
 pub const HIGH_CONFIDENCE_SAMPLES: usize = 15;
 pub const MAX_AGE_DAYS: i64 = 30;
@@ -140,6 +140,9 @@ pub struct MarketAssessment {
     pub city_bucket: Option<MarketBucket>,
     #[serde(default)]
     pub country_bucket: Option<MarketBucket>,
+    /// End of the validity window of a saved median.
+    #[serde(default)]
+    pub expires_at: Option<String>,
 }
 
 impl MarketAssessment {
@@ -150,6 +153,46 @@ impl MarketAssessment {
     pub fn stats(&self) -> Option<&MarketStats> {
         self.stats.as_ref()
     }
+
+    pub fn expired(&self, now: chrono::DateTime<Utc>) -> bool {
+        self.expires_at
+            .as_deref()
+            .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+            .is_some_and(|expires| expires.with_timezone(&Utc) <= now)
+    }
+
+    /// Converts an expired saved median into an explicit unavailable answer
+    /// so it cannot reach recommendations, AI prompts or notifications.
+    pub fn mark_expired_if_needed(&mut self, now: chrono::DateTime<Utc>) -> bool {
+        if !self.expired(now) {
+            return false;
+        }
+        self.status = "insufficient".into();
+        self.stats = None;
+        self.samples.clear();
+        self.delta_kzt = None;
+        self.delta_percent = None;
+        self.message =
+            Some("Срок актуальности сохранённой медианы истёк. Обновите рыночные данные.".into());
+        if let Some(city) = self.city_bucket.as_mut() {
+            city.status = "insufficient".into();
+            city.stats = None;
+        }
+        if let Some(country) = self.country_bucket.as_mut() {
+            country.status = "insufficient".into();
+            country.stats = None;
+        }
+        true
+    }
+}
+
+fn expiry_after(updated_at: &str) -> Option<String> {
+    chrono::DateTime::parse_from_rfc3339(updated_at)
+        .ok()
+        .map(|parsed| {
+            (parsed.with_timezone(&Utc) + chrono::Duration::hours(CACHE_TTL_HOURS))
+                .to_rfc3339_opts(SecondsFormat::Micros, false)
+        })
 }
 
 fn timestamp() -> String {
@@ -302,7 +345,7 @@ pub fn market_stats_min(prices: &[i64], scope: &str, min_count: usize) -> Option
 struct BookEntry {
     listing: Listing,
     identity: ProductIdentity,
-    published_ts: i64,
+    published_ts: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -360,18 +403,12 @@ impl MarketIndex {
             }) {
                 existing.listing = listing.clone();
                 existing.identity = recognize(listing);
-                existing.published_ts = listing
-                    .published_at
-                    .map(|date| date.timestamp())
-                    .unwrap_or_else(|| Utc::now().timestamp());
+                existing.published_ts = listing.published_at.map(|date| date.timestamp());
             }
             return;
         }
         let identity = recognize(listing);
-        let published_ts = listing
-            .published_at
-            .map(|date| date.timestamp())
-            .unwrap_or_else(|| Utc::now().timestamp());
+        let published_ts = listing.published_at.map(|date| date.timestamp());
         self.entries.push(BookEntry {
             listing: listing.clone(),
             identity,
@@ -402,7 +439,7 @@ impl MarketIndex {
             model_key: identity.model_key.clone(),
             model_label,
             city: city.clone(),
-            updated_at,
+            updated_at: updated_at.clone(),
             source: source.to_string(),
             samples: Vec::new(),
             excluded_count: 0,
@@ -413,6 +450,7 @@ impl MarketIndex {
             delta_percent: None,
             city_bucket: None,
             country_bucket: None,
+            expires_at: expiry_after(&updated_at),
         };
         if let Some(exclusion) = &identity.exclusion {
             let mut assessment = base;
@@ -455,8 +493,19 @@ impl MarketIndex {
                 continue;
             }
             let mut excluded_reason: Option<&'static str> = None;
-            if entry.published_ts < freshness_cutoff {
+            if entry.published_ts.is_none() {
+                excluded_reason = Some("unknown_date");
+            } else if entry.published_ts.is_some_and(|ts| ts < freshness_cutoff) {
                 excluded_reason = Some("too_old");
+            } else if entry
+                .listing
+                .seller_id
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .is_empty()
+            {
+                excluded_reason = Some("unknown_seller");
             } else if let Some(reason) = candidate_identity.exclusion.as_deref() {
                 excluded_reason = Some(match reason {
                     "unknown_storage" => "unknown_storage",
@@ -467,6 +516,8 @@ impl MarketIndex {
                     "damaged_or_bait" => "damaged_or_bait",
                     "installment_or_service" => "installment_or_service",
                     "replica" => "replica",
+                    "multiple_items" => "multiple_items",
+                    "legacy_ineligible" => "legacy_ineligible",
                     other => {
                         let _ = other;
                         "excluded"
@@ -474,6 +525,8 @@ impl MarketIndex {
                 });
             } else if candidate_identity.variant != target_identity.variant {
                 excluded_reason = Some("variant_mismatch");
+            } else if target_identity.format != candidate_identity.format {
+                excluded_reason = Some("format_mismatch");
             } else if candidate_identity.storage_gb != target_identity.storage_gb {
                 excluded_reason = Some("storage_mismatch");
             } else if target_identity.condition != candidate_identity.condition {
@@ -485,17 +538,14 @@ impl MarketIndex {
             {
                 excluded_reason = Some("ram_mismatch");
             } else if target_identity.category == "laptop"
-                && target_identity.cpu.is_some()
                 && target_identity.cpu != candidate_identity.cpu
             {
                 excluded_reason = Some("cpu_mismatch");
             } else if target_identity.category == "laptop"
-                && target_identity.gpu.is_some()
                 && target_identity.gpu != candidate_identity.gpu
             {
                 excluded_reason = Some("gpu_mismatch");
             } else if target_identity.category == "laptop"
-                && target_identity.ram_gb.is_some()
                 && target_identity.ram_gb != candidate_identity.ram_gb
             {
                 excluded_reason = Some("ram_mismatch");
@@ -522,7 +572,7 @@ impl MarketIndex {
                 sample,
                 price_kzt: price,
                 city_lower: listing.city.as_deref().unwrap_or_default().to_lowercase(),
-                published_ts: entry.published_ts,
+                published_ts: entry.published_ts.expect("checked above"),
                 seller_id: listing.seller_id.clone(),
             };
             if !city_lower.is_empty() && candidate.city_lower == city_lower {
@@ -568,10 +618,13 @@ impl MarketIndex {
             "insufficient" => 1,
             _ => 0,
         };
-        // Prefer a reliable city sample, then a reliable country sample,
-        // then the most informative failure bucket (for example city has 1
-        // analog while country has 8 but they are too dispersed).
+        // Reliable city median always wins over a larger country sample.
+        // Otherwise use a reliable country median, then the most informative
+        // failure bucket (for example city has 1 analog while country has 8
+        // but their prices are too dispersed).
         let pick_city = match &city_bucket {
+            Some(city_summary) if city_summary.status == "ok" => true,
+            Some(_) if country_bucket.status == "ok" => false,
             Some(city_summary) => {
                 let city_rank = bucket_rank(&city_summary.status);
                 let country_rank = bucket_rank(&country_bucket.status);
@@ -932,9 +985,16 @@ pub fn observation_row_from_listing(
         .unwrap_or_else(|| base_model_key.clone());
     let now = Utc::now();
     let mut stored = listing.clone();
-    if stored.published_at.is_none() {
-        stored.published_at = Some(now);
-    }
+    // Never invent a publication date: listings without a known date stay
+    // in observations for diagnostics but are excluded from market samples.
+    stored.market_eligible = Some(
+        listing.market_eligible != Some(false)
+            && crate::listing::market_exclusion(&format!(
+                "{} {}",
+                listing.title, listing.description
+            ))
+            .is_none(),
+    );
     let published_at = stored
         .published_at
         .map(|date| date.to_rfc3339_opts(SecondsFormat::Secs, true));
@@ -1049,6 +1109,15 @@ pub fn recompute_all_run_markets(
         let Ok(listing) = serde_json::from_str::<Listing>(&snapshot) else {
             continue;
         };
+        let identity = recognize(&listing);
+        storage::update_run_item_identity_columns(
+            connection,
+            run_id,
+            listing_id,
+            identity.base_model_key.as_deref(),
+            identity.model_key.as_deref(),
+            &identity.category,
+        )?;
         let Ok(config) = Config::from_profile_json(&profile) else {
             continue;
         };
@@ -1060,8 +1129,81 @@ pub fn recompute_all_run_markets(
     Ok(updated)
 }
 
-/// One-time migration helper: seeds independent observations from existing
-/// snapshots and recalculates stored market medians with the new algorithm.
+/// Recomputes only the cards belonging to the affected base models, using
+/// the indexed run_items.base_model_key column. Used after normal search
+/// observations arrive.
+pub fn recompute_models_market(
+    connection: &mut Connection,
+    base_model_keys: &[String],
+    source: &str,
+) -> storage::StorageResult<usize> {
+    if base_model_keys.is_empty() {
+        return Ok(0);
+    }
+    let now = timestamp();
+    let mut updated = 0usize;
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    for base_key in base_model_keys {
+        let snapshots =
+            storage::market_observation_snapshots_for_model(&transaction, base_key, &now)?;
+        let index = MarketIndex::from_snapshots(&snapshots);
+        for (run_id, listing_id, snapshot, profile, _) in
+            storage::run_items_market_context_for_model(&transaction, base_key)?
+        {
+            let Ok(listing) = serde_json::from_str::<Listing>(&snapshot) else {
+                continue;
+            };
+            let Ok(config) = Config::from_profile_json(&profile) else {
+                continue;
+            };
+            let assessment = index.assess(&listing, &config.city, listing.price_kzt, source);
+            let json = serde_json::to_string(&assessment)?;
+            storage::update_run_item_market(&transaction, run_id, listing_id, &json)?;
+            updated += 1;
+        }
+    }
+    transaction.commit()?;
+    Ok(updated)
+}
+
+fn reindex_stored_observations(connection: &Connection) -> storage::StorageResult<()> {
+    for mut row in storage::all_market_observations(connection)? {
+        let Ok(mut listing) = serde_json::from_str::<Listing>(&row.snapshot) else {
+            continue;
+        };
+        listing.market_eligible = Some(
+            listing.market_eligible != Some(false)
+                && crate::listing::market_exclusion(&format!(
+                    "{} {}",
+                    listing.title, listing.description
+                ))
+                .is_none(),
+        );
+        let identity = recognize(&listing);
+        let Some(base_model_key) = identity.base_model_key.clone() else {
+            continue;
+        };
+        row.model_key = identity
+            .model_key
+            .clone()
+            .unwrap_or_else(|| base_model_key.clone());
+        row.base_model_key = Some(base_model_key);
+        row.city = listing.city.clone();
+        row.price_kzt = listing.price_kzt.unwrap_or(row.price_kzt);
+        row.published_at = listing
+            .published_at
+            .map(|date| date.to_rfc3339_opts(SecondsFormat::Secs, true));
+        row.seller_id = listing.seller_id.clone();
+        row.snapshot = serde_json::to_string(&listing)?;
+        storage::update_market_observation_identity(connection, &row)?;
+    }
+    Ok(())
+}
+
+/// One-time migration helper: re-recognizes stored observations, seeds
+/// independent observations from existing snapshots and recalculates stored
+/// market medians with the new algorithm. Does not start any paid AI calls.
 pub fn ensure_market_backfill(connection: &mut Connection) -> storage::StorageResult<usize> {
     let version = storage::get_app_setting(connection, "market_backfill_version")?
         .and_then(|value| value.parse::<u32>().ok())
@@ -1069,11 +1211,19 @@ pub fn ensure_market_backfill(connection: &mut Connection) -> storage::StorageRe
     if version >= MARKET_VERSION {
         return Ok(0);
     }
+    reindex_stored_observations(connection)?;
+    let existing_urls: HashSet<String> = storage::all_market_observations(connection)?
+        .into_iter()
+        .map(|row| row.url)
+        .collect();
     let snapshots = storage::market_snapshots(connection)?;
     for text in snapshots {
         let Ok(listing) = serde_json::from_str::<Listing>(&text) else {
             continue;
         };
+        if existing_urls.contains(&listing.url) {
+            continue;
+        }
         if let Some(row) = observation_row_from_listing(&listing, "legacy") {
             storage::upsert_market_observation(connection, &row)?;
         }
@@ -1159,6 +1309,7 @@ async fn compute_assessment(
     let index = load_index_for_base(db_path, base_key).await?;
     let mut assessment = index.assess(target, city, target.price_kzt, source);
     if let Some(updated_at) = updated_at {
+        assessment.expires_at = expiry_after(&updated_at);
         assessment.updated_at = updated_at;
     }
     Ok(assessment)
@@ -1337,20 +1488,17 @@ pub async fn refresh_market_for_listing(
         )?;
         let index = MarketIndex::from_snapshots(&snapshots);
         for (run_id, listing_id, snapshot, profile, _) in
-            storage::run_items_market_context(connection)?
+            storage::run_items_market_context_for_model(connection, &base_key_for_db)?
         {
             let Ok(listing) = serde_json::from_str::<Listing>(&snapshot) else {
                 continue;
             };
-            let item_identity = recognize(&listing);
-            if item_identity.base_model_key.as_deref() != Some(base_key_for_db.as_str()) {
-                continue;
-            }
             let Ok(config) = Config::from_profile_json(&profile) else {
                 continue;
             };
             let mut item_assessment =
                 index.assess(&listing, &config.city, listing.price_kzt, "olx");
+            item_assessment.expires_at = expiry_after(&refreshed_for_db);
             item_assessment.updated_at = refreshed_for_db.clone();
             let json = serde_json::to_string(&item_assessment)?;
             storage::update_run_item_market(connection, run_id, listing_id, &json)?;
@@ -1360,6 +1508,7 @@ pub async fn refresh_market_for_listing(
         // persisted run-item loop above.
         let mut target_assessment =
             index.assess(&target_for_db, &city_for_db, target_for_db.price_kzt, "olx");
+        target_assessment.expires_at = expiry_after(&refreshed_for_db);
         target_assessment.updated_at = refreshed_for_db.clone();
         Ok(target_assessment)
     })
@@ -1604,6 +1753,7 @@ mod tests {
             "price_kzt": price,
             "city": "Алматы",
             "published_at": Utc::now().to_rfc3339(),
+            "seller_id": format!("seller-{id}"),
             "attributes": attrs,
         })
         .to_string()
@@ -1868,6 +2018,7 @@ mod tests {
             published_at: Some(Utc::now()),
             description: "Телефон в хорошем состоянии".into(),
             attributes: attrs.into_iter().collect(),
+            seller_id: Some(format!("seller-{id}")),
             ..Default::default()
         }
     }
@@ -2185,6 +2336,324 @@ mod tests {
         assert_eq!(eight.status, "ok");
         assert_eq!(eight.found, 8);
         assert_eq!(eight.stats.unwrap().count, 8);
+    }
+
+    #[test]
+    fn gpu_market_buckets_keep_model_vram_variant_condition_and_format_separate() {
+        let used = serde_json::json!({"state": "Б/у", "subcategory": "Видеокарты"});
+        let new = serde_json::json!({"state": "Новый", "subcategory": "Видеокарты"});
+        let mut snapshots = Vec::new();
+        let mut id = 1000usize;
+        let mut push = |title: &str, price: i64, attrs: &Value| {
+            snapshots.push(snapshot(id, title, price, attrs.clone()));
+            id += 1;
+        };
+        for index in 0..8 {
+            let title = if index % 2 == 0 {
+                "ASUS RTX 4060 8GB"
+            } else {
+                "Palit RTX 4060 8GB"
+            };
+            push(title, 180_000 + index as i64 * 1000, &used);
+            push("ASUS RTX 3060 8GB", 100_000 + index as i64 * 1000, &used);
+            push("ASUS RTX 3070 8GB", 150_000 + index as i64 * 1000, &used);
+            push("ASUS RTX 4060 8GB", 220_000 + index as i64 * 1000, &new);
+            push("ASUS RTX 4060 Ti 8GB", 210_000 + index as i64 * 1000, &used);
+            push(
+                "Видеокарта для ноутбука RTX 4060 8GB",
+                200_000 + index as i64 * 1000,
+                &used,
+            );
+            push("RTX 3080 10GB", 250_000 + index as i64 * 1000, &used);
+            push("RTX 3080 12GB", 300_000 + index as i64 * 1000, &used);
+            push("RX 6700 XT 12GB", 200_000 + index as i64 * 1000, &used);
+            push("RX 7700 XT 12GB", 260_000 + index as i64 * 1000, &used);
+        }
+        let index = MarketIndex::from_snapshots(&snapshots);
+        let attrs = used
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let target = |title: &str, price: i64, attrs: &serde_json::Map<String, Value>| Listing {
+            url: "https://www.olx.kz/d/obyavlenie/target-ID9999.html".into(),
+            title: title.into(),
+            price_kzt: Some(price),
+            city: Some("Алматы".into()),
+            published_at: Some(Utc::now()),
+            attributes: attrs.clone().into_iter().collect(),
+            ..Default::default()
+        };
+        let rtx4060 = index.assess(
+            &target("Gigabyte RTX 4060 8GB", 182_000, &attrs),
+            "Алматы",
+            Some(182_000),
+            "observations",
+        );
+        assert_eq!(rtx4060.status, "ok");
+        let stats = rtx4060.stats.unwrap();
+        assert_eq!(stats.count, 8, "3060/3070/new/mobile cards must not mix");
+        assert_eq!(stats.median, 183_500);
+        assert!(rtx4060.excluded_reasons.contains_key("variant_mismatch"));
+        assert!(rtx4060.excluded_reasons.contains_key("condition_mismatch"));
+        assert!(rtx4060.excluded_reasons.contains_key("format_mismatch"));
+
+        let gb10 = index.assess(
+            &target("Gigabyte RTX 3080 10GB", 255_000, &attrs),
+            "Алматы",
+            Some(255_000),
+            "observations",
+        );
+        assert_eq!(gb10.status, "ok");
+        assert_eq!(gb10.stats.unwrap().median, 253_500);
+        assert!(gb10.excluded_reasons.contains_key("storage_mismatch"));
+        let gb12 = index.assess(
+            &target("Gigabyte RTX 3080 12GB", 305_000, &attrs),
+            "Алматы",
+            Some(305_000),
+            "observations",
+        );
+        assert_eq!(gb12.status, "ok");
+        assert_eq!(gb12.stats.unwrap().median, 303_500);
+
+        let rx7700 = index.assess(
+            &target("ASUS RX 7700 XT 12GB", 263_000, &attrs),
+            "Алматы",
+            Some(263_000),
+            "observations",
+        );
+        assert_eq!(rx7700.status, "ok");
+        assert_eq!(rx7700.stats.unwrap().median, 263_500);
+        let rx6700 = index.assess(
+            &target("ASUS RX 6700 XT 12GB", 203_000, &attrs),
+            "Алматы",
+            Some(203_000),
+            "observations",
+        );
+        assert_eq!(rx6700.status, "ok");
+        assert_eq!(rx6700.stats.unwrap().median, 203_500);
+    }
+
+    #[test]
+    fn laptop_without_video_card_does_not_use_rtx_samples() {
+        let attrs = serde_json::json!({"state": "Б/у"});
+        let mut snapshots = Vec::new();
+        for index in 0..8 {
+            snapshots.push(snapshot(
+                300 + index,
+                "Lenovo Legion 5 RTX 4060 i5-1135G7 16/512",
+                170_000 + index as i64 * 1000,
+                attrs.clone(),
+            ));
+        }
+        let index = MarketIndex::from_snapshots(&snapshots);
+        let target = Listing {
+            url: "https://www.olx.kz/d/obyavlenie/target-ID9999.html".into(),
+            title: "Lenovo Legion 5 i5-1135G7 16/512".into(),
+            price_kzt: Some(170_000),
+            city: Some("Алматы".into()),
+            published_at: Some(Utc::now()),
+            attributes: attrs
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            ..Default::default()
+        };
+        let no_gpu = index.assess(&target, "Алматы", Some(170_000), "observations");
+        assert_eq!(no_gpu.status, "insufficient");
+        assert_eq!(no_gpu.found, 0);
+        assert!(no_gpu.excluded_reasons.contains_key("gpu_mismatch"));
+
+        let with_gpu = Listing {
+            title: "Lenovo Legion 5 RTX 4060 i5-1135G7 16/512".into(),
+            ..target
+        };
+        let matched = index.assess(&with_gpu, "Алматы", Some(170_000), "observations");
+        assert_eq!(matched.status, "ok");
+        assert_eq!(matched.stats.unwrap().count, 8);
+    }
+
+    #[test]
+    fn reliable_city_median_wins_over_larger_country_sample() {
+        let attrs = s24_attrs();
+        let mut snapshots = Vec::new();
+        for index in 0..8 {
+            snapshots.push(snapshot(
+                200 + index,
+                "Samsung Galaxy S24 128GB",
+                135_000 + index as i64 * 1000,
+                attrs.clone(),
+            ));
+        }
+        for index in 0..10 {
+            let mut value: Value = serde_json::from_str(&snapshot(
+                300 + index,
+                "Samsung Galaxy S24 128GB",
+                150_000 + index as i64 * 1000,
+                attrs.clone(),
+            ))
+            .unwrap();
+            value["city"] = Value::String("Астана".into());
+            snapshots.push(value.to_string());
+        }
+        let index = MarketIndex::from_snapshots(&snapshots);
+        let target = Listing {
+            url: "https://www.olx.kz/d/obyavlenie/target-ID9999.html".into(),
+            title: "Samsung Galaxy S24 128GB".into(),
+            price_kzt: Some(138_000),
+            city: Some("Алматы".into()),
+            published_at: Some(Utc::now()),
+            attributes: attrs
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+            ..Default::default()
+        };
+        let assessment = index.assess(&target, "Алматы", Some(138_000), "observations");
+        assert_eq!(assessment.status, "ok");
+        let stats = assessment.stats.as_ref().unwrap();
+        assert_eq!(stats.scope, "model_memory_city");
+        assert_eq!(stats.count, 8);
+        assert_eq!(stats.median, 138_500);
+        assert_eq!(assessment.city_bucket.as_ref().unwrap().status, "ok");
+        assert_eq!(assessment.country_bucket.as_ref().unwrap().status, "ok");
+    }
+
+    #[test]
+    fn unknown_seller_unknown_date_and_legacy_ineligible_cards_are_excluded() {
+        let attrs = s24_attrs();
+        let target = Listing {
+            url: "https://www.olx.kz/d/obyavlenie/target-ID9999.html".into(),
+            title: "Samsung Galaxy S24 128GB".into(),
+            price_kzt: Some(138_000),
+            city: Some("Алматы".into()),
+            published_at: Some(Utc::now()),
+            attributes: attrs
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+            ..Default::default()
+        };
+        let base_snapshot = |id: usize| -> Value {
+            serde_json::from_str(&snapshot(
+                100 + id,
+                "Samsung Galaxy S24 128GB",
+                135_000 + id as i64 * 1000,
+                attrs.clone(),
+            ))
+            .unwrap()
+        };
+        let without_seller: Vec<String> = (0..8)
+            .map(|index| {
+                let mut value = base_snapshot(index);
+                value.as_object_mut().unwrap().remove("seller_id");
+                value.to_string()
+            })
+            .collect();
+        let assessment = MarketIndex::from_snapshots(&without_seller).assess(
+            &target,
+            "Алматы",
+            Some(138_000),
+            "observations",
+        );
+        assert_eq!(assessment.status, "insufficient");
+        assert!(!assessment.ok());
+        assert_eq!(assessment.excluded_reasons.get("unknown_seller"), Some(&8));
+
+        let without_date: Vec<String> = (0..8)
+            .map(|index| {
+                let mut value = base_snapshot(index);
+                value["published_at"] = Value::Null;
+                value.to_string()
+            })
+            .collect();
+        let assessment = MarketIndex::from_snapshots(&without_date).assess(
+            &target,
+            "Алматы",
+            Some(138_000),
+            "observations",
+        );
+        assert_eq!(assessment.status, "insufficient");
+        assert_eq!(assessment.excluded_reasons.get("unknown_date"), Some(&8));
+
+        let legacy_flagged: Vec<String> = (0..8)
+            .map(|index| {
+                let mut value = base_snapshot(index);
+                value["market_eligible"] = Value::Bool(false);
+                value.to_string()
+            })
+            .collect();
+        let assessment = MarketIndex::from_snapshots(&legacy_flagged).assess(
+            &target,
+            "Алматы",
+            Some(138_000),
+            "observations",
+        );
+        assert_eq!(assessment.status, "insufficient");
+        assert_eq!(
+            assessment.excluded_reasons.get("legacy_ineligible"),
+            Some(&8)
+        );
+
+        let valid: Vec<String> = (0..8)
+            .map(|index| base_snapshot(index).to_string())
+            .collect();
+        let assessment = MarketIndex::from_snapshots(&valid).assess(
+            &target,
+            "Алматы",
+            Some(138_000),
+            "observations",
+        );
+        assert_eq!(assessment.status, "ok");
+        assert_eq!(assessment.stats.unwrap().count, 8);
+        assert!(assessment.expires_at.is_some());
+    }
+
+    #[test]
+    fn observation_does_not_invent_date_and_preserves_legacy_ineligibility() {
+        let attrs: std::collections::BTreeMap<String, Value> = s24_attrs()
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let listing = Listing {
+            url: "https://www.olx.kz/d/obyavlenie/no-date-ID1.html".into(),
+            title: "Samsung Galaxy S24 128GB".into(),
+            price_kzt: Some(130_000),
+            city: Some("Алматы".into()),
+            published_at: None,
+            seller_id: Some("shop-1".into()),
+            attributes: attrs.clone(),
+            ..Default::default()
+        };
+        let row = observation_row_from_listing(&listing, "search").unwrap();
+        assert_eq!(row.published_at, None);
+        let snapshot: Value = serde_json::from_str(&row.snapshot).unwrap();
+        assert!(snapshot["published_at"].is_null());
+        assert_eq!(snapshot["market_eligible"], Value::Bool(true));
+
+        let flagged = Listing {
+            market_eligible: Some(false),
+            published_at: Some(Utc::now()),
+            description: String::new(),
+            ..listing
+        };
+        let row = observation_row_from_listing(&flagged, "legacy").unwrap();
+        let snapshot: Value = serde_json::from_str(&row.snapshot).unwrap();
+        assert_eq!(snapshot["market_eligible"], Value::Bool(false));
+        let stored: Listing = serde_json::from_str(&row.snapshot).unwrap();
+        assert_eq!(
+            recognize(&stored).exclusion.as_deref(),
+            Some("legacy_ineligible")
+        );
     }
 
     #[test]

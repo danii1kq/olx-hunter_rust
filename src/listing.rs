@@ -14,6 +14,14 @@ use crate::config::Config;
 
 static ID_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"-ID([A-Za-z0-9]+)\.html$").expect("valid regex"));
+static GPU_MODEL_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)\b(?:rtx|gtx|rx)\s*[-]?\s*\d{3,4}\b").expect("valid regex"));
+static GPU_MULTI_ITEMS_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?i)(?:^|\s)(?:2|3|4|5|6)\s*(?:шт\.?|штук[аи]?|видеокарт[аы]?|карт[аы]?)\b|цена\s+за\s+(?:две|три|несколько)|оптом|\bлот\b",
+    )
+    .expect("valid regex")
+});
 static PRICE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)([\d\s\u{a0}\u{202f}]+)\s*(?:тг\.?|₸)").expect("valid regex"));
 static WORD_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[^\W_]+").expect("valid regex"));
@@ -76,6 +84,10 @@ pub struct Listing {
     /// influence of a single seller on the market sample.
     #[serde(default)]
     pub seller_id: Option<String>,
+    /// Stored market-cleaning decision from older snapshots. `Some(false)`
+    /// must stay ineligible even when the original description is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_eligible: Option<bool>,
 }
 
 impl Listing {
@@ -196,6 +208,7 @@ impl Listing {
                         })
                 })
             });
+        let market_eligible = object.get("market_eligible").and_then(Value::as_bool);
         Ok(Self {
             url,
             title: title.to_string(),
@@ -208,6 +221,7 @@ impl Listing {
             photos,
             category_id,
             seller_id,
+            market_eligible,
         })
     }
 }
@@ -672,6 +686,62 @@ pub fn market_candidate_exclusion(title: &str, description: &str) -> Option<&'st
         .any(|marker| contains_unnegated(&title_lower, marker))
     {
         return Some("damaged_or_bait");
+    }
+    let gpu_candidate = title_lower.contains("видеокарт")
+        || title_lower.contains("geforce")
+        || title_lower.contains("radeon")
+        || GPU_MODEL_RE.is_match(&title_lower);
+    if gpu_candidate {
+        const GPU_PARTS: &[&str] = &[
+            "кулер для",
+            "вентилятор для",
+            "радиатор",
+            "система охлаждения",
+            "охлаждение для",
+            "бэкплейт",
+            "кожух",
+            "без чипа",
+            "только плата",
+            "плата от",
+            "запчаст",
+            "донор",
+            "трафарет",
+        ];
+        if GPU_PARTS
+            .iter()
+            .any(|marker| contains_unnegated(&title_lower, marker))
+        {
+            return Some("accessory_or_parts");
+        }
+        const GPU_REPAIR: &[&str] = &[
+            "ремонт",
+            "паян",
+            "перепаян",
+            "реболл",
+            "прогрев",
+            "отвал",
+            "артефакт",
+            "не запускается",
+            "перегрев",
+            "греется",
+            "не держит частот",
+        ];
+        if GPU_REPAIR
+            .iter()
+            .any(|marker| contains_unnegated(&title_lower, marker))
+        {
+            return Some("damaged_or_bait");
+        }
+        const GPU_RENTAL: &[&str] = &["аренд", "прокат", "напрокат", "в аренду"];
+        if GPU_RENTAL
+            .iter()
+            .any(|marker| contains_unnegated(&title_lower, marker))
+        {
+            return Some("installment_or_service");
+        }
+        if GPU_MULTI_ITEMS_RE.is_match(&title_lower) {
+            return Some("multiple_items");
+        }
     }
     None
 }

@@ -16,7 +16,23 @@ use crate::config::Config;
 use crate::listing::{Listing, olx_id};
 use sha2::{Digest, Sha256};
 
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
+
+fn identity_columns(listing: &Listing) -> (Option<String>, Option<String>, String) {
+    let identity = crate::product::recognize(listing);
+    (
+        identity.base_model_key,
+        identity.model_key,
+        identity.category,
+    )
+}
+
+fn snapshot_identity_columns(snapshot: &str) -> (Option<String>, Option<String>, String) {
+    match serde_json::from_str::<Listing>(snapshot) {
+        Ok(listing) => identity_columns(&listing),
+        Err(_) => (None, None, "other".into()),
+    }
+}
 
 const BASE_SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS listings (
@@ -293,6 +309,9 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
             ("result_revision", "INTEGER NOT NULL DEFAULT 0"),
             ("result_stale", "INTEGER NOT NULL DEFAULT 0"),
             ("analysis_market_hash", "TEXT"),
+            ("base_model_key", "TEXT"),
+            ("model_key", "TEXT"),
+            ("category", "TEXT NOT NULL DEFAULT 'other'"),
         ] {
             if !column_exists(&transaction, "run_items", column)? {
                 transaction.execute(
@@ -300,6 +319,13 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
                     [],
                 )?;
             }
+        }
+        if version < 15 {
+            transaction.execute(
+                "UPDATE run_items SET result_stale=1
+                 WHERE result IS NOT NULL AND result_revision<?",
+                [i64::from(crate::analysis::ANALYSIS_REVISION)],
+            )?;
         }
         if version < 14 {
             // The old cache stored a complete assessment of one listing
@@ -385,6 +411,10 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
         )?;
         transaction.execute(
             "CREATE INDEX IF NOT EXISTS run_items_listing_run ON run_items(listing_id, run_id DESC)",
+            [],
+        )?;
+        transaction.execute(
+            "CREATE INDEX IF NOT EXISTS run_items_base_model ON run_items(base_model_key)",
             [],
         )?;
         transaction.execute(
@@ -600,6 +630,9 @@ pub fn snapshot_matches_listing(snapshot: &str, listing: &Listing) -> bool {
 }
 
 fn snapshot_json(listing: &Listing) -> String {
+    let market_eligible = listing.market_eligible != Some(false)
+        && crate::listing::market_exclusion(&format!("{} {}", listing.title, listing.description))
+            .is_none();
     serde_json::json!({
         "url": listing.url,
         "title": listing.title,
@@ -613,9 +646,7 @@ fn snapshot_json(listing: &Listing) -> String {
         "attributes": listing.attributes,
         "seller_id": listing.seller_id,
         "content_hash": listing_content_hash(listing),
-        "market_eligible": crate::listing::market_exclusion(
-            &format!("{} {}", listing.title, listing.description)
-        ).is_none(),
+        "market_eligible": market_eligible,
     })
     .to_string()
 }
@@ -653,6 +684,7 @@ pub fn save_item_with_market(
     let now = timestamp();
     let snapshot = snapshot_json(listing);
     let identity = olx_id(&listing.url);
+    let (base_model_key, model_key, category) = identity_columns(listing);
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut existing: Option<i64> = None;
@@ -693,8 +725,8 @@ pub fn save_item_with_market(
     let analysis_market_hash =
         result.map(|_| crate::market::market_json_analysis_hash(market_json));
     transaction.execute(
-        "INSERT INTO run_items(run_id,listing_id,snapshot,reason,result,included,analysis_input,market_json,market_version,result_revision,result_stale,analysis_market_hash)
-         VALUES (?,?,?,?,?,?,?,?,?,?,0,?) ON CONFLICT(run_id,listing_id) DO NOTHING",
+        "INSERT INTO run_items(run_id,listing_id,snapshot,reason,result,included,analysis_input,market_json,market_version,result_revision,result_stale,analysis_market_hash,base_model_key,model_key,category)
+         VALUES (?,?,?,?,?,?,?,?,?,?,0,?,?,?,?) ON CONFLICT(run_id,listing_id) DO NOTHING",
         params![
             run_id,
             listing_id,
@@ -710,7 +742,10 @@ pub fn save_item_with_market(
             } else {
                 0
             },
-            analysis_market_hash
+            analysis_market_hash,
+            base_model_key,
+            model_key,
+            category
         ],
     )?;
     let inserted = transaction.changes() > 0;
@@ -829,12 +864,14 @@ pub fn replace_run_item_snapshot_with_market(
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let analysis_market_hash =
         result.map(|_| crate::market::market_json_analysis_hash(market_json));
+    let (base_model_key, model_key, category) = snapshot_identity_columns(snapshot);
     transaction.execute(
         "UPDATE run_items SET snapshot=?, reason=?, result=?, included=?, analysis_input=?,
             market_json=?, market_version=?, notified=0,
             result_revision=CASE WHEN ? IS NOT NULL THEN ? ELSE 0 END,
             result_stale=0,
-            analysis_market_hash=?
+            analysis_market_hash=?,
+            base_model_key=?, model_key=?, category=?
          WHERE run_id=? AND listing_id=?",
         params![
             snapshot,
@@ -847,6 +884,9 @@ pub fn replace_run_item_snapshot_with_market(
             result,
             i64::from(crate::analysis::ANALYSIS_REVISION),
             analysis_market_hash,
+            base_model_key,
+            model_key,
+            category,
             run_id,
             listing_id
         ],
@@ -2091,11 +2131,15 @@ pub fn listing_rows(
         _ => 0,
     };
     let min_score = i64::from(query.min_score.unwrap_or(0));
+    let now_text = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false);
     let sql = format!(
         "SELECT i.listing_id, i.run_id, i.snapshot, i.result, i.reason, i.included, i.favorite, i.market_json,
                 i.result_revision, i.result_stale, i.analysis_market_hash
          FROM ({source}) i
-         WHERE (?3=0 OR (i.included=1 AND i.result_stale=0))
+         WHERE (?3=0 OR (i.included=1 AND i.result_stale=0
+                  AND (i.market_json IS NULL
+                       OR json_extract(i.market_json, '$.expires_at') IS NULL
+                       OR json_extract(i.market_json, '$.expires_at') > ?12)))
            AND (?4 IS NULL OR instr(lower_title(json_extract(i.snapshot, '$.title')), ?4)>0)
            AND (?5 IS NULL OR json_extract(i.snapshot, '$.price_kzt')>=?5)
            AND (?6 IS NULL OR json_extract(i.snapshot, '$.price_kzt')<=?6)
@@ -2111,7 +2155,11 @@ pub fn listing_rows(
                  OR contains_ci(COALESCE(json_extract(i.snapshot, '$.attributes.state'), ''), 'подерж')
                  OR lower_title(COALESCE(json_extract(i.snapshot, '$.attributes.state'), '')) = 'бу'
                )))
-           AND (?11=0 OR (i.result_stale=0 AND COALESCE(json_extract(i.result, '$.score'), 0)>=?11))
+           AND (?11=0 OR (i.result_stale=0
+                  AND (i.market_json IS NULL
+                       OR json_extract(i.market_json, '$.expires_at') IS NULL
+                       OR json_extract(i.market_json, '$.expires_at') > ?12)
+                  AND COALESCE(json_extract(i.result, '$.score'), 0)>=?11))
          ORDER BY {order_by} LIMIT ?8 OFFSET ?9"
     );
     let mut statement = connection.prepare(&sql)?;
@@ -2126,7 +2174,8 @@ pub fn listing_rows(
         if by_badge { -1 } else { limit },
         if by_badge { 0 } else { offset },
         condition_mode,
-        min_score
+        min_score,
+        now_text
     ])?;
     let mut result = Vec::new();
     if !by_badge {
@@ -2177,14 +2226,21 @@ fn listing_row_from(row: &Row<'_>) -> rusqlite::Result<ListingRow> {
     let result_stale: i64 = row.get(9)?;
     let stored_market_hash: Option<String> = row.get(10)?;
     let current_market_hash = crate::market::market_json_analysis_hash(market_json.as_deref());
+    let now = Utc::now();
+    let mut market_expired = false;
     let market = market_json.and_then(|text| {
         serde_json::from_str::<crate::market::MarketAssessment>(&text)
             .ok()
             .filter(|assessment| assessment.version == crate::market::MARKET_VERSION)
+            .map(|mut assessment| {
+                market_expired = assessment.mark_expired_if_needed(now);
+                assessment
+            })
     });
     let analysis_stale = analysis.is_some()
         && (result_stale != 0
             || result_revision < i64::from(crate::analysis::ANALYSIS_REVISION)
+            || market_expired
             || stored_market_hash.as_deref() != Some(current_market_hash.as_str()));
     let included = row.get::<_, i64>(5)? != 0 && !analysis_stale;
     Ok(ListingRow {
@@ -2404,6 +2460,16 @@ pub fn set_favorite(
 
 /// Snapshot and result of every included item of a run, for CSV export.
 pub fn export_rows(connection: &Connection, run_id: i64) -> StorageResult<Vec<(String, String)>> {
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false);
+    connection.execute(
+        "UPDATE run_items SET result_stale=1, included=0,
+            reason=CASE WHEN reason IS NULL THEN 'analysis_pending' ELSE reason END
+         WHERE run_id=? AND result IS NOT NULL AND result_stale=0
+           AND market_json IS NOT NULL
+           AND json_extract(market_json, '$.expires_at') IS NOT NULL
+           AND json_extract(market_json, '$.expires_at') <= ?",
+        params![run_id, now],
+    )?;
     let mut statement = connection.prepare(
         "SELECT snapshot, result FROM run_items
          WHERE run_id=? AND included=1 AND result_stale=0 AND result IS NOT NULL",
@@ -2431,7 +2497,9 @@ fn notify_item_from_parts(
     let result: Value = serde_json::from_str(result).ok()?;
     let market = market_json
         .and_then(|text| serde_json::from_str::<crate::market::MarketAssessment>(text).ok())
-        .filter(|assessment| assessment.version == crate::market::MARKET_VERSION);
+        .filter(|assessment| {
+            assessment.version == crate::market::MARKET_VERSION && !assessment.expired(Utc::now())
+        });
     Some(crate::notify::NotifyItem {
         id: listing_id,
         title: snapshot
@@ -2498,7 +2566,20 @@ fn notify_item_from_parts(
     })
 }
 
-fn stored_market_hash_matches(stored: Option<&str>, market_json: Option<&str>) -> bool {
+pub fn market_json_is_expired(market_json: Option<&str>, now: chrono::DateTime<Utc>) -> bool {
+    market_json
+        .and_then(|text| serde_json::from_str::<crate::market::MarketAssessment>(text).ok())
+        .is_some_and(|assessment| assessment.expired(now))
+}
+
+fn stored_market_hash_matches(
+    stored: Option<&str>,
+    market_json: Option<&str>,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    if market_json_is_expired(market_json, now) {
+        return false;
+    }
     let current = crate::market::market_json_analysis_hash(market_json);
     stored == Some(current.as_str())
 }
@@ -2525,7 +2606,7 @@ pub fn unnotified_items(
     let mut items = Vec::new();
     for row in rows {
         let (id, snapshot, result, market_json, stored_hash) = row?;
-        if !stored_market_hash_matches(stored_hash.as_deref(), market_json.as_deref()) {
+        if !stored_market_hash_matches(stored_hash.as_deref(), market_json.as_deref(), Utc::now()) {
             connection.execute(
                 "UPDATE run_items SET result_stale=1, included=0, reason='analysis_pending'
                  WHERE run_id=? AND listing_id=?",
@@ -2571,7 +2652,7 @@ pub fn run_item_freshly_included(
     if !included || !has_result || !not_stale || !revision_ok {
         return Ok(false);
     }
-    if !stored_market_hash_matches(stored_hash.as_deref(), market_json.as_deref()) {
+    if !stored_market_hash_matches(stored_hash.as_deref(), market_json.as_deref(), Utc::now()) {
         connection.execute(
             "UPDATE run_items SET result_stale=1, included=0, reason='analysis_pending'
              WHERE run_id=? AND listing_id=?",
@@ -2611,7 +2692,7 @@ pub fn notify_item(
     let Some((snapshot, result, market_json, stored_hash)) = row else {
         return Ok(None);
     };
-    if !stored_market_hash_matches(stored_hash.as_deref(), market_json.as_deref()) {
+    if !stored_market_hash_matches(stored_hash.as_deref(), market_json.as_deref(), Utc::now()) {
         connection.execute(
             "UPDATE run_items SET result_stale=1, included=0, reason='analysis_pending'
              WHERE run_id=? AND listing_id=?",
@@ -2671,6 +2752,59 @@ pub struct MarketObservationRow {
     pub observed_at: String,
     pub last_seen_at: String,
     pub expires_at: String,
+}
+
+pub fn all_market_observations(
+    connection: &Connection,
+) -> StorageResult<Vec<MarketObservationRow>> {
+    let mut statement = connection.prepare(
+        "SELECT url, olx_id, model_key, base_model_key, city, price_kzt, published_at,
+                seller_id, snapshot, source, observed_at, last_seen_at, expires_at
+         FROM market_observations ORDER BY id",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(MarketObservationRow {
+                url: row.get(0)?,
+                olx_id: row.get(1)?,
+                model_key: row.get(2)?,
+                base_model_key: row.get(3)?,
+                city: row.get(4)?,
+                price_kzt: row.get(5)?,
+                published_at: row.get(6)?,
+                seller_id: row.get(7)?,
+                snapshot: row.get(8)?,
+                source: row.get(9)?,
+                observed_at: row.get(10)?,
+                last_seen_at: row.get(11)?,
+                expires_at: row.get(12)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn update_market_observation_identity(
+    connection: &Connection,
+    row: &MarketObservationRow,
+) -> StorageResult<()> {
+    connection.execute(
+        "UPDATE market_observations SET model_key=?, base_model_key=?, olx_id=?,
+            city=?, price_kzt=?, published_at=?, seller_id=?, snapshot=?
+         WHERE url=?",
+        params![
+            row.model_key,
+            row.base_model_key,
+            row.olx_id,
+            row.city,
+            row.price_kzt,
+            row.published_at,
+            row.seller_id,
+            row.snapshot,
+            row.url
+        ],
+    )?;
+    Ok(())
 }
 
 pub fn upsert_market_observation(
@@ -3020,6 +3154,48 @@ pub fn run_items_market_context(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+/// Indexed market context for one recognized base model, avoiding a full
+/// scan of all saved cards when a single model changes.
+pub fn run_items_market_context_for_model(
+    connection: &Connection,
+    base_model_key: &str,
+) -> StorageResult<Vec<RunItemMarketContext>> {
+    let mut statement = connection.prepare(
+        "SELECT i.run_id, i.listing_id, i.snapshot, r.profile, i.market_json
+         FROM run_items i JOIN runs r ON r.id=i.run_id
+         WHERE i.base_model_key=?
+         ORDER BY i.run_id DESC, i.listing_id DESC",
+    )?;
+    let rows = statement
+        .query_map([base_model_key], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn update_run_item_identity_columns(
+    connection: &Connection,
+    run_id: i64,
+    listing_id: i64,
+    base_model_key: Option<&str>,
+    model_key: Option<&str>,
+    category: &str,
+) -> StorageResult<()> {
+    connection.execute(
+        "UPDATE run_items SET base_model_key=?, model_key=?, category=?
+         WHERE run_id=? AND listing_id=?",
+        params![base_model_key, model_key, category, run_id, listing_id],
+    )?;
+    Ok(())
 }
 
 /// Stored analysis results produced by an older prompt/product revision.
@@ -3833,6 +4009,7 @@ mod tests {
             let mut item = listing(100 + index);
             item.title = format!("iPhone 12 Pro Max 128GB {index}");
             item.price_kzt = Some(110_000 + index * 2_000);
+            item.seller_id = Some(format!("seller-{index}"));
             save_item(&mut connection, run_id, &item, None, None, None, false).unwrap();
         }
         for index in 0..15 {
@@ -3893,6 +4070,7 @@ mod tests {
             delta_percent: Some(0.0),
             city_bucket: None,
             country_bucket: None,
+            expires_at: None,
         };
         let market_json = serde_json::to_string(&market).unwrap();
         save_item_with_market(
@@ -4030,6 +4208,233 @@ mod tests {
     }
 
     #[test]
+    fn expired_market_assessment_is_stale_and_excluded_from_rows_and_notifications() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let mut connection = connect(&path).unwrap();
+        let config = Config::from_toml("query = \"iPhone 15\"\ncity = \"Алматы\"\n").unwrap();
+        let run_id = start_run(&mut connection, &config, None).unwrap();
+        let item = listing(1);
+        let market_json = serde_json::json!({
+            "version": crate::market::MARKET_VERSION,
+            "status": "ok",
+            "stats": {
+                "median": 300000, "low": 280000, "high": 320000, "count": 12,
+                "scope": "model_memory_city", "comparability": "medium"
+            },
+            "found": 12,
+            "required": 8,
+            "model_key": "smartphone:apple:iphone:15|storage=128",
+            "model_label": "Apple iPhone 15 · 128 ГБ",
+            "city": "Алматы",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            "source": "observations",
+            "samples": [],
+            "expires_at": "2000-01-01T00:00:00.000000+00:00"
+        })
+        .to_string();
+        let result = r#"{"score":9,"summary":"old","pros":[],"risks":[],"verdict":"inspect"}"#;
+        save_item_with_market(
+            &mut connection,
+            run_id,
+            &item,
+            None,
+            None,
+            Some(result),
+            true,
+            Some(&market_json),
+        )
+        .unwrap();
+        let all = listing_feed(
+            &connection,
+            &ListingQuery {
+                run_id: Some(run_id),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(all.len(), 1);
+        assert!(all[0].analysis_stale);
+        assert!(!all[0].included);
+        let market = all[0].market.as_ref().unwrap();
+        assert_eq!(market.status, "insufficient");
+        assert!(market.stats.is_none());
+        assert!(
+            market
+                .message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("истёк")
+        );
+        let included = listing_feed(
+            &connection,
+            &ListingQuery {
+                run_id: Some(run_id),
+                included_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            included.is_empty(),
+            "expired median result must not enter shortlist"
+        );
+        assert!(unnotified_items(&connection, run_id).unwrap().is_empty());
+        assert!(
+            notify_item(&connection, run_id, all[0].id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!run_item_freshly_included(&connection, run_id, all[0].id).unwrap());
+        let exported = export_rows(&connection, run_id).unwrap();
+        assert!(exported.is_empty());
+    }
+
+    #[test]
+    fn watches_interrupted_by_sqlite_lock_are_selected_for_restore() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let connection = connect(&path).unwrap();
+        save_watch(&connection, 42, Some(1), "{}", 120, true).unwrap();
+        set_watch_inactive(&connection, 42, "error", Some("database is locked")).unwrap();
+        let rows = watches_to_restore(&connection).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].owner_user_id, 42);
+        let problem = watch_problem(&connection).unwrap().unwrap();
+        assert_eq!(problem.last_status, "error");
+        set_watch_inactive(&connection, 42, "stopped", None).unwrap();
+        assert!(watches_to_restore(&connection).unwrap().is_empty());
+        assert!(watch_problem(&connection).unwrap().is_none());
+    }
+
+    #[test]
+    fn migration_v15_reindexes_observations_and_preserves_all_user_data() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let snapshot = serde_json::json!({
+            "url": "https://www.olx.kz/d/obyavlenie/legacy-thinkpad-ID1.html",
+            "title": "Новый Сенсорный ThinkPad T14/ Ultra 7 / 2026г/ 32:GB:Озу",
+            "price_kzt": 725000,
+            "city": "Алматы",
+            "published_at": "2026-12-10T10:00:00Z",
+            "description": "",
+            "attributes": {"laptop_manufacturer": "Lenovo", "state": "Б/у"},
+            "market_eligible": true
+        })
+        .to_string();
+        let old_result = r#"{"score":9,"summary":"old","pros":[],"risks":[],"verdict":"inspect"}"#;
+        {
+            let connection = connect(&path).unwrap();
+            connection
+                .execute_batch(&format!(
+                    "INSERT INTO runs(id,started_at,status,profile)
+                     VALUES (1,'2026-01-01T00:00:00Z','completed',
+                             '{{\"query\":\"ThinkPad T14\",\"city\":\"Алматы\"}}');
+                     INSERT INTO listings(id,url,first_seen,last_seen,favorite,olx_id)
+                     VALUES (1,'https://www.olx.kz/d/obyavlenie/legacy-thinkpad-ID1.html',
+                             '2026-01-01','2026-01-01',1,'1');
+                     INSERT INTO listing_history(listing_id,run_id,recorded_at,price_kzt,snapshot,result,included,reason)
+                     VALUES (1,1,'2026-01-01T00:00:00Z',725000,'{snapshot}','{old_result}',1,NULL);
+                     INSERT INTO delivered_listings(recipient_user_id,listing_id,price_kzt,delivered_at)
+                     VALUES (42,1,700000,'2026-01-02T00:00:00Z');
+                     INSERT INTO saved_profiles(id,owner_user_id,name,profile,created_at,updated_at)
+                     VALUES (1,42,'Мой профиль','{{}}','2026-01-01','2026-01-01');
+                     INSERT INTO user_configs(telegram_user_id,profile,setup_completed,updated_at)
+                     VALUES (42,'{{}}',1,'2026-01-01');
+                     INSERT INTO watches(owner_user_id,run_id,profile,interval_seconds,active,last_status,created_at,updated_at)
+                     VALUES (42,1,'{{}}',120,1,'running','2026-01-01','2026-01-01');
+                     INSERT INTO app_settings(key,value) VALUES ('market_backfill_version','4');
+                     INSERT INTO run_items(run_id,listing_id,snapshot,result,included,market_version,
+                         result_revision,result_stale,notified,base_model_key,model_key,category)
+                     VALUES (1,1,'{snapshot}','{old_result}',1,4,8,0,1,NULL,NULL,'other');
+                     INSERT INTO market_observations(model_key,base_model_key,url,olx_id,city,price_kzt,
+                         published_at,seller_id,snapshot,source,observed_at,last_seen_at,expires_at)
+                     VALUES ('laptop:lenovo:thinkpad:|ram=7|storage=2026',
+                             'laptop:lenovo:thinkpad:', 'https://www.olx.kz/d/obyavlenie/legacy-thinkpad-ID1.html',
+                             '1','Алматы',725000,'2026-12-10T10:00:00Z',NULL,
+                             '{snapshot}','legacy','2026-12-10T10:00:00Z','2026-12-10T10:00:00Z','2099-01-01T00:00:00Z');
+                     PRAGMA user_version=14;"
+                ))
+                .unwrap();
+        }
+        initialize(&path).unwrap();
+        let mut connection = connect(&path).unwrap();
+        assert_eq!(schema_version(&connection).unwrap(), 15);
+        crate::market::ensure_market_backfill(&mut connection).unwrap();
+        let counts = |table: &str| -> i64 {
+            connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(counts("listing_history"), 1);
+        assert_eq!(counts("delivered_listings"), 1);
+        assert_eq!(counts("saved_profiles"), 1);
+        assert_eq!(counts("user_configs"), 1);
+        assert_eq!(counts("watches"), 1);
+        assert_eq!(
+            connection
+                .query_row("SELECT favorite FROM listings WHERE id=1", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        let (model_key, base_model_key, snapshot): (String, Option<String>, String) = connection
+            .query_row(
+                "SELECT model_key, base_model_key, snapshot FROM market_observations LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert!(!model_key.contains("2026"), "{model_key}");
+        assert!(!model_key.contains("ram=7"), "{model_key}");
+        assert_eq!(
+            base_model_key.as_deref(),
+            Some("laptop:lenovo:thinkpad:t14")
+        );
+        assert!(!snapshot.contains("\"storage=2026\""));
+        let (base, model, category): (Option<String>, Option<String>, String) = connection
+            .query_row(
+                "SELECT base_model_key, model_key, category FROM run_items WHERE run_id=1 AND listing_id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(base.as_deref(), Some("laptop:lenovo:thinkpad:t14"));
+        assert!(!model.as_deref().unwrap_or_default().contains("2026"));
+        assert_eq!(category, "laptop");
+        let (result, stale, market_version, market_json): (String, i64, i64, String) = connection
+            .query_row(
+                "SELECT result, result_stale, market_version, market_json
+                 FROM run_items WHERE run_id=1 AND listing_id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert!(result.contains("old"));
+        assert_eq!(
+            stale, 1,
+            "old AI results must become stale without paid reanalysis"
+        );
+        assert_eq!(market_version, i64::from(crate::market::MARKET_VERSION));
+        let assessment: crate::market::MarketAssessment =
+            serde_json::from_str(&market_json).unwrap();
+        assert_eq!(assessment.version, crate::market::MARKET_VERSION);
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT notified FROM run_items WHERE run_id=1 AND listing_id=1",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1,
+            "migration must not reset delivered notification state"
+        );
+    }
+
+    #[test]
     fn migration_v14_marks_old_results_stale_and_rebuilds_cache() {
         let (_dir, path) = temp_db();
         initialize(&path).unwrap();
@@ -4058,7 +4463,7 @@ mod tests {
         }
         initialize(&path).unwrap();
         let connection = connect(&path).unwrap();
-        assert_eq!(schema_version(&connection).unwrap(), 14);
+        assert_eq!(schema_version(&connection).unwrap(), 15);
         let stale: i64 = connection
             .query_row("SELECT result_stale FROM run_items", [], |row| row.get(0))
             .unwrap();
