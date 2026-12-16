@@ -985,6 +985,58 @@ async fn admin_stats(
         } else {
             0.0
         };
+        let mut recognition_categories = serde_json::Map::new();
+        let mut recognized_total = 0i64;
+        let mut recognition_total = 0i64;
+        {
+            let mut statement = connection.prepare(
+                "SELECT COALESCE(NULLIF(category, ''), 'other') AS cat,
+                        count(*),
+                        COALESCE(sum(CASE WHEN model_key IS NOT NULL
+                            AND base_model_key IS NOT NULL THEN 1 ELSE 0 END), 0),
+                        COALESCE(sum(CASE WHEN market_json IS NOT NULL
+                            AND json_extract(market_json, '$.status')='ok'
+                            AND (json_extract(market_json, '$.expires_at') IS NULL
+                                 OR json_extract(market_json, '$.expires_at') > ?)
+                            THEN 1 ELSE 0 END), 0)
+                 FROM run_items GROUP BY cat ORDER BY count(*) DESC",
+            )?;
+            let rows = statement.query_map([&now_text], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (category, total, recognized, with_median) = row?;
+                recognition_total += total;
+                recognized_total += recognized;
+                let percent = |part: i64| {
+                    if total > 0 {
+                        (part as f64 / total as f64 * 1000.0).round() / 10.0
+                    } else {
+                        0.0
+                    }
+                };
+                recognition_categories.insert(
+                    category,
+                    json!({
+                        "total": total,
+                        "recognized": recognized,
+                        "recognized_share_percent": percent(recognized),
+                        "with_median": with_median,
+                        "median_share_percent": percent(with_median),
+                    }),
+                );
+            }
+        }
+        let recognized_share = if recognition_total > 0 {
+            (recognized_total as f64 / recognition_total as f64 * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
         let watches: Vec<Value> = storage::active_watches(connection)?
             .into_iter()
             .map(|watch| {
@@ -1046,6 +1098,12 @@ async fn admin_stats(
             },
             "market_worker": crate::market::queue_status(),
             "sqlite": sqlite_diagnostics,
+            "recognition": {
+                "total_cards": recognition_total,
+                "recognized_cards": recognized_total,
+                "recognized_share_percent": recognized_share,
+                "categories": recognition_categories,
+            },
             "market": {
                 "total_cards": total_cards,
                 "with_median": cards_with_median,
@@ -1576,6 +1634,7 @@ async fn watch_state(
             "last_status": row.last_status,
             "last_error": row.last_error.or(job.and_then(|job| job.error)),
             "profile": serde_json::from_str::<Value>(&row.profile).unwrap_or(Value::Null),
+            "market_worker": crate::market::queue_status(),
         }),
         None => json!({
             "active": false,
@@ -1589,6 +1648,7 @@ async fn watch_state(
             "last_status": null,
             "last_error": job.and_then(|job| job.error),
             "profile": null,
+            "market_worker": crate::market::queue_status(),
         }),
     }))
 }
@@ -2337,6 +2397,49 @@ mod tests {
     async fn body_json(response: Response) -> Value {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    }
+
+    #[tokio::test]
+    async fn healthz_reports_stopped_watch_as_unhealthy() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        let db_path = dir.path().join("data").join("hunter.sqlite3");
+        storage::initialize(&db_path).unwrap();
+        let (app, state) = create_app_with_state(AppOptions {
+            root: dir.path().to_path_buf(),
+            host: "127.0.0.1:8765".into(),
+            collector: Arc::new(crate::olx::OlxCollector::new()),
+            analyser: Arc::new(HttpAnalyser::new()),
+            mode: RuntimeMode::Local,
+            telegram: None,
+        });
+        *state.worker_heartbeat.lock().unwrap() = Some(std::time::Instant::now());
+        let request = || {
+            Request::builder()
+                .uri("/healthz")
+                .header("Host", "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let healthy = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(healthy.status(), StatusCode::OK);
+        let body = body_json(healthy).await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["watches"], "ok");
+
+        service::db_call(&db_path, |connection| {
+            storage::save_watch(connection, 7, Some(1), "{}", 120, true)?;
+            storage::set_watch_inactive(connection, 7, "error", Some("database is locked"))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let unhealthy = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(unhealthy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_json(unhealthy).await;
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["watches"], "error");
+        assert_eq!(body["watch_error"], "database is locked");
     }
 
     #[tokio::test]

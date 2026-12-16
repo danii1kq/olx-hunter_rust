@@ -415,6 +415,17 @@ pub async fn deliver_outbox(
         return Ok(0);
     };
     let client = BotClient::new(&token)?;
+    deliver_outbox_with_client(db_path, run_id_filter, worker_id, client).await
+}
+
+/// Same delivery pipeline with an injected Bot API client (fake server in
+/// integration tests).
+pub async fn deliver_outbox_with_client(
+    db_path: &Path,
+    run_id_filter: Option<i64>,
+    worker_id: &str,
+    client: BotClient,
+) -> Result<usize, String> {
     let worker = worker_id.to_string();
     let prepared: Vec<PreparedDelivery> = {
         let db = db_path.to_path_buf();
@@ -772,6 +783,7 @@ mod tests {
             delta_percent: None,
             city_bucket: None,
             country_bucket: None,
+            expires_at: None,
         }
     }
 

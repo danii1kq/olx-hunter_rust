@@ -11,6 +11,8 @@ const statusLabels: Record<string, string> = {
   ok: "Надёжная медиана", insufficient: "Мало аналогов", unreliable: "Ненадёжная выборка",
   excluded: "Исключено", unknown_model: "Модель не распознана", missing: "Нет расчёта",
   legacy: "Старая база", search: "Обычный поиск", olx: "Доп. поиск", backfill: "Миграция",
+  idle: "Ожидает", queued: "В очереди", retrying: "Повтор после ошибки", rate_limited: "Лимит модели",
+  smartphone: "Смартфоны", laptop: "Ноутбуки", gpu: "Видеокарты", other: "Другое",
 }
 
 function Breakdown({ title, values, labels }: { title: string; values?: Record<string, number>; labels?: Record<string, string> }) {
@@ -78,6 +80,51 @@ export function AdminStatsPanel({ onLoadStats }: { onLoadStats: () => Promise<Ad
         <div><dt>Активные наблюдения</dt><dd>{stats.active_watches.length}</dd></div>
         {stats.stale_cards != null && <div><dt>Устаревшие оценки ИИ</dt><dd>{stats.stale_cards}</dd></div>}
       </dl>
+      {stats.watches_health && <section className={"admin-health" + (stats.watches_health.ok ? "" : " has-error")}>
+        <h4 className="form-section">Наблюдения</h4>
+        {stats.watches_health.ok
+          ? <p className="form-hint" role="status">Активных наблюдений: {stats.watches_health.active_count}, ошибок нет.</p>
+          : <p className="form-error" role="alert">Наблюдение остановлено: {stats.watches_health.problem_status ?? "error"} · запуск {stats.watches_health.problem_run_id ?? "?"} · {stats.watches_health.problem_error ?? "нет подробностей"}</p>}
+        <Breakdown title="Все наблюдения" values={Object.fromEntries(stats.watches_health.rows.map(w =>
+          ["ID " + w.owner_user_id + (w.active ? " активен" : " " + (w.last_status ?? "выключен")), w.interval_seconds]))} />
+      </section>}
+      {stats.delivery && <section className="admin-health">
+        <h4 className="form-section">Доставка</h4>
+        <p className={"form-hint" + (stats.delivery.worker_alive ? "" : " form-error")} role="status">
+          Воркер доставки: {stats.delivery.worker_alive ? "активен" : "не отвечает"}
+          {stats.delivery.heartbeat_age_seconds != null ? ` · сигнал ${stats.delivery.heartbeat_age_seconds} с назад` : ""}
+        </p>
+      </section>}
+      {stats.market_worker && <section className="admin-health">
+        <h4 className="form-section">Фоновое обновление рынка</h4>
+        <dl className="facts">
+          <div><dt>Состояние</dt><dd>{statusLabels[stats.market_worker.state] ?? stats.market_worker.state}</dd></div>
+          <div><dt>В очереди / выполнено</dt><dd>{stats.market_worker.pending} / {stats.market_worker.processed}</dd></div>
+          <div><dt>Объединено / отброшено</dt><dd>{stats.market_worker.coalesced} / {stats.market_worker.dropped}</dd></div>
+          <div><dt>Повторов / последняя попытка</dt><dd>{stats.market_worker.retries} · {stats.market_worker.last_finished_at ? new Date(stats.market_worker.last_finished_at).toLocaleString("ru-RU") : "нет"}</dd></div>
+          {stats.market_worker.next_retry_at && <div><dt>Следующая попытка</dt><dd>{new Date(stats.market_worker.next_retry_at).toLocaleString("ru-RU")}</dd></div>}
+        </dl>
+        {stats.market_worker.last_error && <p className="form-error" role="alert">{stats.market_worker.last_error}</p>}
+      </section>}
+      {stats.sqlite && <section className="admin-health">
+        <h4 className="form-section">SQLite</h4>
+        <dl className="facts">
+          <div><dt>Ошибки SQLite</dt><dd>{stats.sqlite.errors}</dd></div>
+          <div><dt>Повторные попытки</dt><dd>{stats.sqlite.retries}</dd></div>
+          <div><dt>Максимальная операция</dt><dd>{stats.sqlite.max_ms} мс</dd></div>
+        </dl>
+        {stats.sqlite.last_error && <p className="form-error" role="alert">{stats.sqlite.last_error}</p>}
+      </section>}
+      {stats.recognition && <section className="admin-health">
+        <h4 className="form-section">Распознавание и медианы</h4>
+        <p className="form-hint">Распознано моделей: {stats.recognition.recognized_cards} из {stats.recognition.total_cards} ({stats.recognition.recognized_share_percent}%)</p>
+        <dl className="facts">
+          {Object.entries(stats.recognition.categories).map(([category, row]) => <div key={category}>
+            <dt>{statusLabels[category] ?? category}</dt>
+            <dd>{row.recognized} / {row.total} моделей ({row.recognized_share_percent}%), медиан {row.with_median} ({row.median_share_percent}%)</dd>
+          </div>)}
+        </dl>
+      </section>}
       {stats.market && <>
         <dl className="facts market-admin-facts">
           <div><dt>Карточки с медианой</dt><dd>{stats.market.with_median} из {stats.market.total_cards} ({stats.market.median_share_percent}%)</dd></div>

@@ -224,6 +224,19 @@ test("рыночные аналоги, причины исключения и о
   expect(state.errors).toEqual([])
 })
 
+test("устаревшая оценка не показывает числовой балл в списке и предупреждает об остановленном наблюдении", async ({ page }) => {
+  const state = await openHunter(page, { watchFailed: true, active: false })
+  await expect(page.locator(".card").nth(0).locator(".score")).toBeVisible()
+  await expect(page.locator(".card").nth(2).locator(".score")).toHaveCount(0)
+  await expect(page.locator(".watch-bar")).toContainText("Наблюдение остановлено из-за ошибки")
+  await expect(page.locator(".watch-bar")).toContainText("database is locked")
+  await page.locator(".watch-bar").click()
+  await expect(page.getByText("Фоновое обновление рынка")).toBeVisible()
+  await expect(page.getByText("Повтор после ошибки", { exact: false })).toBeVisible()
+  await expect(page.getByText("Следующая попытка рынка")).toBeVisible()
+  expect(state.errors).toEqual([])
+})
+
 test("недостаточно аналогов не показывает ложную медиану и объясняет выборки", async ({ page }) => {
   await openHunter(page)
   await page.locator(".card-main").nth(1).click()

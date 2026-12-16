@@ -104,6 +104,21 @@ export type Listing = {
   analysis_stale?: boolean
 }
 
+export type MarketWorkerStatus = {
+  state: string
+  pending: number
+  running: string | null
+  processed: number
+  coalesced: number
+  dropped: number
+  retries: number
+  last_error: string | null
+  last_started_at: string | null
+  last_finished_at: string | null
+  next_retry_at: string | null
+  capacity: number
+}
+
 export type WatchState = {
   profile?: Config | null
   active: boolean
@@ -116,6 +131,7 @@ export type WatchState = {
   next_cycle_at: string | null
   last_status?: string | null
   last_error: string | null
+  market_worker?: MarketWorkerStatus
 }
 
 export type AdminStats = {
@@ -129,6 +145,23 @@ export type AdminStats = {
   avg_model_ms?: number | null
   pending_queue: number
   stale_cards?: number
+  watches_health?: {
+    ok: boolean
+    active_count: number
+    problem_run_id: number | null
+    problem_status: string | null
+    problem_error: string | null
+    rows: { owner_user_id: number; run_id: number | null; interval_seconds: number; active: boolean; use_ai?: boolean; last_cycle_at: string | null; last_success_at?: string | null; next_cycle_at: string | null; last_status?: string; last_error: string | null }[]
+  }
+  delivery?: { worker_alive: boolean; heartbeat_age_seconds: number | null; outbox: Record<string, number>; webhook_outbox: Record<string, number> }
+  market_worker?: MarketWorkerStatus
+  sqlite?: { errors: number; retries: number; max_ms: number; last_error: string | null }
+  recognition?: {
+    total_cards: number
+    recognized_cards: number
+    recognized_share_percent: number
+    categories: Record<string, { total: number; recognized: number; recognized_share_percent: number; with_median: number; median_share_percent: number }>
+  }
   market?: {
     total_cards: number
     with_median: number

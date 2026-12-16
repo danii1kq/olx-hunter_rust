@@ -80,7 +80,7 @@ export function ListingCards({ items, select, toggle, saving, current }: {
         <Highlight item={item} />
         <span className="card-meta">{[item.listing.city, date(item.listing.published_at)].filter(Boolean).join(" · ")}</span>
       </span>
-      {item.analysis && <Score score={item.analysis.score} />}
+      {item.analysis && !item.analysis_stale && <Score score={item.analysis.score} />}
     </button>
     <Favorite item={item} saving={saving.has(item.id)} toggle={() => toggle(item)} />
   </article>)}</div>

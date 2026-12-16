@@ -10,7 +10,7 @@ export function priceRange(min: number | null, max: number | null) {
 }
 
 export function phaseLabel(phase: string) {
-  return ({ queued: "В очереди", starting: "Запускаем поиск…", searching: "Собираем объявления…", analyzing: "Оцениваем объявления…", watching: "Следим", stopped: "Остановлено", error: "Ошибка", cancelled: "Отменено", completed: "Готово", partial: "Готово частично", failed: "Ошибка", interrupted: "Прервано", running: "Идёт поиск", idle: "Готов к поиску" } as Record<string, string>)[phase] ?? "Готов к поиску"
+  return ({ queued: "В очереди", starting: "Запускаем поиск…", searching: "Собираем объявления…", analyzing: "Оцениваем объявления…", watching: "Следим", stopped: "Остановлено", error: "Ошибка", cancelled: "Отменено", completed: "Готово", partial: "Готово частично", failed: "Ошибка", interrupted: "Прервано", running: "Идёт поиск", idle: "Готов к поиску", retrying: "Повтор после ошибки БД", rate_limited: "Пауза из-за лимита модели", access_revoked: "Доступ отозван" } as Record<string, string>)[phase] ?? "Готов к поиску"
 }
 
 const skipReasonLabels: Record<string, string> = {

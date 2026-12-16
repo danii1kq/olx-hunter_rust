@@ -11,6 +11,7 @@ type Options = {
   pricesFail?: boolean
   admin?: boolean
   local?: boolean
+  watchFailed?: boolean
 }
 
 export async function openHunter(page: Page, options: Options = {}) {
@@ -105,10 +106,24 @@ export async function openHunter(page: Page, options: Options = {}) {
       if (state.pendingStop && --state.pendingStop === 0) state.active = false
       return respond({ run, phase: state.active ? "watching" : "completed", run_id: run.id, watch: state.active, error: null })
     }
-    if (path === "watch" && method === "GET") return respond({
-      active: state.active, running: state.active, profile: state.profile, run_id: run.id, interval_seconds: 120,
-      next_cycle_at: "2026-12-01T08:02:00Z", last_success_at: "2026-12-01T08:00:00Z", last_status: "completed",
-    })
+    if (path === "watch" && method === "GET") {
+      const market_worker = options.watchFailed ? {
+        state: "retrying", pending: 2, running: null, processed: 5, coalesced: 3, dropped: 0, retries: 1,
+        last_error: "Не удалось обновить рыночные данные", last_started_at: "2026-12-01T09:00:00Z",
+        last_finished_at: "2026-12-01T09:00:01Z", next_retry_at: "2026-12-01T09:05:00Z", capacity: 64,
+      } : {
+        state: "idle", pending: 0, running: null, processed: 0, coalesced: 0, dropped: 0, retries: 0,
+        last_error: null, last_started_at: null, last_finished_at: null, next_retry_at: null, capacity: 64,
+      }
+      return respond(options.watchFailed ? {
+        active: false, running: false, profile: state.profile, run_id: run.id, interval_seconds: 120,
+        next_cycle_at: null, last_success_at: "2026-12-01T08:00:00Z", last_status: "error",
+        last_error: "database is locked", market_worker,
+      } : {
+        active: state.active, running: state.active, profile: state.profile, run_id: run.id, interval_seconds: 120,
+        next_cycle_at: "2026-12-01T08:02:00Z", last_success_at: "2026-12-01T08:00:00Z", last_status: "completed", market_worker,
+      })
+    }
     if (path === "watch/stop") {
       if (options.stopFails) return respond({ detail: "Остановка не подтверждена" }, 503)
       state.pendingStop = 2
@@ -175,6 +190,12 @@ export async function openHunter(page: Page, options: Options = {}) {
     if (path === "categories") return respond({ categories: [] })
     if (path === "access/users") return respond({ users: [] })
     if (path === "admin/stats") return respond({ outbox: {}, active_watches: [], attempts_today: 0, pending_queue: 0, stale_cards: 1,
+      watches_health: { ok: true, active_count: 1, problem_run_id: null, problem_status: null, problem_error: null,
+        rows: [{ owner_user_id: 7, run_id: 41, interval_seconds: 120, active: true, last_cycle_at: "2026-12-01T08:00:00Z", last_success_at: "2026-12-01T08:00:00Z", next_cycle_at: "2026-12-01T08:02:00Z", last_status: "completed", last_error: null }] },
+      delivery: { worker_alive: true, heartbeat_age_seconds: 3, outbox: {}, webhook_outbox: {} },
+      market_worker: { state: "idle", pending: 0, running: null, processed: 4, coalesced: 2, dropped: 0, retries: 0, last_error: null, last_started_at: "2026-12-01T08:00:00Z", last_finished_at: "2026-12-01T08:00:01Z", next_retry_at: null, capacity: 64 },
+      sqlite: { errors: 0, retries: 0, max_ms: 12, last_error: null },
+      recognition: { total_cards: 4, recognized_cards: 3, recognized_share_percent: 75, categories: { smartphone: { total: 3, recognized: 2, recognized_share_percent: 66.7, with_median: 2, median_share_percent: 66.7 }, laptop: { total: 1, recognized: 1, recognized_share_percent: 100, with_median: 1, median_share_percent: 100 } } },
       market: { total_cards: 4, with_median: 3, median_share_percent: 75, statuses: { ok: 3, unreliable: 1 }, excluded_reasons: { outlier: 2 },
         observations_fresh: 18, observations_total: 20, observations_by_source: { search: 12, olx: 8 }, cache_fresh: 2, cache_total: 2,
         refresh_used_hour: 1, refresh_remaining_hour: 9, refresh_limit_hour: 10, olx_errors_total: 2, olx_errors_today: 1 } })

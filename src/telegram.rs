@@ -335,10 +335,17 @@ impl TelegramError {
 pub struct BotClient {
     client: reqwest::Client,
     token: String,
+    base_url: String,
 }
 
 impl BotClient {
     pub fn new(token: &str) -> Result<Self, String> {
+        Self::with_base_url("https://api.telegram.org", token)
+    }
+
+    /// Allows integration tests to route Bot API calls to a local fake
+    /// Telegram server while keeping the real request handling.
+    pub fn with_base_url(base_url: &str, token: &str) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(5))
@@ -348,11 +355,12 @@ impl BotClient {
         Ok(Self {
             client,
             token: token.to_string(),
+            base_url: base_url.trim_end_matches('/').to_string(),
         })
     }
 
     async fn call(&self, method: &str, body: Value) -> Result<Value, TelegramError> {
-        let url = format!("https://api.telegram.org/bot{}/{method}", self.token);
+        let url = format!("{}/bot{}/{method}", self.base_url, self.token);
         Self::send(self.client.post(&url).json(&body)).await
     }
 
@@ -443,7 +451,7 @@ impl BotClient {
         name: String,
         csv: String,
     ) -> Result<(), TelegramError> {
-        let url = format!("https://api.telegram.org/bot{}/sendDocument", self.token);
+        let url = format!("{}/bot{}/sendDocument", self.base_url, self.token);
         let document = reqwest::multipart::Part::bytes(csv.into_bytes())
             .file_name(name)
             .mime_str("text/csv; charset=utf-8")

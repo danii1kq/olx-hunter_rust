@@ -80,17 +80,27 @@ pub trait Collector: Send + Sync {
 #[derive(Clone)]
 pub struct OlxCollector {
     client: reqwest::Client,
+    api_root: String,
 }
 
 impl OlxCollector {
     pub fn new() -> Self {
+        Self::with_api_root(API_ROOT)
+    }
+
+    /// Allows integration tests to point the HTTP collector at a local fake
+    /// OLX API server while keeping the real client/timeout behaviour.
+    pub fn with_api_root(api_root: impl Into<String>) -> Self {
         let client = reqwest::Client::builder()
             .user_agent(BROWSER_USER_AGENT)
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("the default reqwest client configuration is valid");
-        Self { client }
+        Self {
+            client,
+            api_root: api_root.into(),
+        }
     }
 }
 
@@ -108,11 +118,16 @@ impl Collector for OlxCollector {
         sink: mpsc::UnboundedSender<Collected>,
     ) -> Pin<Box<dyn Future<Output = SearchResult> + Send>> {
         let client = self.client.clone();
+        let api_root = self.api_root.clone();
         Box::pin(async move {
             let pacer = Pacer::new(Duration::from_secs_f64(
                 config.request_delay_seconds.max(0.05),
             ));
-            let fetcher = HttpPageFetcher { client, pacer };
+            let fetcher = HttpPageFetcher {
+                client,
+                pacer,
+                api_root,
+            };
             collect_with(&fetcher, config, options, sink).await
         })
     }
@@ -170,6 +185,7 @@ trait PageFetcher: Send + Sync {
 struct HttpPageFetcher {
     client: reqwest::Client,
     pacer: Pacer,
+    api_root: String,
 }
 
 impl PageFetcher for HttpPageFetcher {
@@ -179,9 +195,17 @@ impl PageFetcher for HttpPageFetcher {
         category_id: Option<i64>,
         offset: usize,
     ) -> Pin<Box<dyn Future<Output = PageOutcome> + Send + 'a>> {
-        Box::pin(
-            async move { fetch_page(&self.client, &self.pacer, query, category_id, offset).await },
-        )
+        Box::pin(async move {
+            fetch_page(
+                &self.client,
+                &self.pacer,
+                &self.api_root,
+                query,
+                category_id,
+                offset,
+            )
+            .await
+        })
     }
 }
 
@@ -209,6 +233,7 @@ fn retry_after_seconds(headers: &reqwest::header::HeaderMap) -> Option<u64> {
 async fn fetch_page(
     client: &reqwest::Client,
     pacer: &Pacer,
+    api_root: &str,
     query: Option<&str>,
     category_id: Option<i64>,
     offset: usize,
@@ -227,7 +252,7 @@ async fn fetch_page(
     for attempt in 0..3u32 {
         pacer.wait().await;
         let response = client
-            .get(API_ROOT)
+            .get(api_root)
             .query(&params)
             .header("Accept", "application/json")
             .send()

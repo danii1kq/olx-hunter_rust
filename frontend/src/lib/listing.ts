@@ -39,6 +39,12 @@ export function excludedReasonLabel(reason: string) {
     seller_limit: "лимит объявлений одного продавца",
     outlier: "выброс по цене",
     invalid_price: "некорректная цена",
+    unknown_seller: "неизвестный продавец",
+    unknown_date: "неизвестная дата публикации",
+    format_mismatch: "другой форм-фактор",
+    multiple_items: "несколько устройств в объявлении",
+    legacy_ineligible: "исключено старым фильтром",
+    gpu_mismatch: "другая видеокарта",
   }
   return labels[reason] ?? reason
 }
@@ -75,6 +81,12 @@ export function assessmentStatus(item: Listing) {
     accessory_or_parts: "Аксессуар или запчасть",
     bait_or_broken: "Брак или приманка",
     not_analyzed: "Без оценки",
+    multiple_items: "Несколько устройств в объявлении",
+    installment_or_service: "Рассрочка, обмен или услуга",
+    retrying: "Повтор после ошибки БД",
+    rate_limited: "Пауза из-за лимита модели",
+    access_revoked: "Доступ отозван",
+    stopped: "Остановлено",
   }
   return item.reason ? labels[item.reason] || "Без оценки" : "Без оценки"
 }

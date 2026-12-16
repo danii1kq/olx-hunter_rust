@@ -102,7 +102,7 @@ function MarketAnalytics({ item, market, refreshing, error, notice, refresh, set
       <MarketBuckets market={market} />
       <p className="market-note">Это цены предложений на OLX; фактические цены завершённых сделок сервису неизвестны.</p>
     </> : <div className="market-warning" role="status">
-      <strong>{status === "unreliable" ? "Надёжная медиана пока недоступна" : status === "unknown_model" ? "Модель не распознана" : status === "excluded" ? "Объявление не участвует в рыночной выборке" : "Недостаточно данных для оценки рыночной стоимости"}</strong>
+      <strong>{status === "unreliable" ? "Надёжная медиана пока недоступна: цены слишком различаются" : status === "unknown_model" ? "Модель не распознана" : status === "excluded" ? "Объявление не участвует в рыночной выборке" : "Недостаточно аналогов для медианы"}</strong>
       <p>{market?.message ?? `Найдено ${market?.found ?? 0} из ${market?.required ?? 8} необходимых аналогов.`}</p>
       {market?.model_label && <p className="market-model">{market.model_label}{market.city ? ` · ${market.city}` : ""}</p>}
       <MarketBuckets market={market} />
