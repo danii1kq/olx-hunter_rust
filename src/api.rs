@@ -317,6 +317,10 @@ pub fn create_app_with_state(options: AppOptions) -> (Router, AppState) {
         .route("/api/listings/{listing_id}/favorite", put(favorite))
         .route("/api/listings/{listing_id}/prices", get(listing_prices))
         .route(
+            "/api/listings/{listing_id}/market/refresh",
+            post(refresh_listing_market),
+        )
+        .route(
             "/api/runs/{run_id}/export",
             get(export).post(export_to_telegram),
         )
@@ -1711,6 +1715,49 @@ async fn listing_prices(
     Ok(Json(history))
 }
 
+async fn refresh_listing_market(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+    AxumPath(listing_id): AxumPath<i64>,
+) -> Result<Json<crate::market::MarketAssessment>, ApiError> {
+    let owner = request_owner(&state, &context);
+    let target = service::db_call(&state.db_path, move |connection| {
+        Ok(storage::listing_market_target(
+            connection, listing_id, owner,
+        )?)
+    })
+    .await?
+    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Объявление не найдено"))?;
+    let listing: crate::listing::Listing =
+        serde_json::from_str(&target.snapshot).map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Снимок объявления повреждён",
+            )
+        })?;
+    let config = Config::from_profile_json(&target.profile).map_err(ApiError::invalid)?;
+    let assessment = crate::market::refresh_market_for_listing(
+        state.db_path.clone(),
+        state.collector.clone(),
+        listing,
+        config.city,
+        true,
+    )
+    .await
+    .map_err(|error| match error {
+        crate::market::MarketRefreshError::RateLimited => {
+            ApiError::new(StatusCode::TOO_MANY_REQUESTS, error.to_string())
+        }
+        crate::market::MarketRefreshError::Collector(_) => {
+            ApiError::new(StatusCode::BAD_GATEWAY, error.to_string())
+        }
+        crate::market::MarketRefreshError::Storage(_) => {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+        }
+    })?;
+    Ok(Json(assessment))
+}
+
 async fn favorite(
     State(state): State<AppState>,
     context: Option<axum::Extension<TelegramContext>>,
@@ -1750,10 +1797,11 @@ async fn resume_analysis(
     let Some(run) = rows.into_iter().next() else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "Запуск не найден"));
     };
-    if run.pending == 0 {
+    if run.pending == 0 && run.stale == 0 {
         return Err(ApiError::conflict("В очереди этого запуска нет объявлений"));
     }
-    if run.pending == run.needs_retry && !options.retry_failed {
+    if run.pending > 0 && run.pending == run.needs_retry && !options.retry_failed && run.stale == 0
+    {
         return Err(ApiError::conflict(
             "Оставшиеся карточки требуют явного повтора",
         ));

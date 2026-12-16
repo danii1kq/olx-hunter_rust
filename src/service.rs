@@ -2808,4 +2808,252 @@ mod tests {
         assert!(!row.active);
         assert_eq!(row.last_status, "stopped");
     }
+
+    #[tokio::test]
+    async fn backfill_recomputes_market_and_stale_results_reanalyze_without_renotify() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data/hunter.sqlite3");
+        storage::initialize(&db_path).unwrap();
+        let scan_config = Config::from_toml(
+            "query = \"Samsung Galaxy S24\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\nmin_score = 8\n[ai]\nworkers = 1\n",
+        )
+        .unwrap();
+        let attrs = serde_json::json!({
+            "state": "Б/у",
+            "capacity": "128 Гб",
+            "mobile_phone_manufacturer": "Samsung"
+        });
+        let attributes: std::collections::BTreeMap<String, Value> = attrs
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let old_result = r#"{"score":8,"summary":"old","pros":[],"risks":[],"verdict":"inspect"}"#;
+        let (run_id, target_id) = {
+            let config = scan_config.clone();
+            let attributes = attributes.clone();
+            db_call(&db_path, move |connection| {
+                let run_id = storage::start_run(connection, &config, None)?;
+                for index in 0..9 {
+                    let listing = Listing {
+                        url: format!(
+                            "https://www.olx.kz/d/obyavlenie/s24-backfill-ID{index}.html"
+                        ),
+                        title: "Samsung Galaxy S24 128GB".into(),
+                        price_kzt: Some(130_000 + index * 1000),
+                        city: Some("Алматы".into()),
+                        published_at: Some(Utc::now()),
+                        description: "Телефон в хорошем состоянии".into(),
+                        attributes: attributes.clone(),
+                        ..Default::default()
+                    };
+                    storage::save_item(connection, run_id, &listing, None, None, None, false)?;
+                }
+                let target = Listing {
+                    url: "https://www.olx.kz/d/obyavlenie/target-ID999.html".into(),
+                    title: "Samsung Galaxy S24 128GB".into(),
+                    price_kzt: Some(138_000),
+                    city: Some("Алматы".into()),
+                    published_at: Some(Utc::now()),
+                    description: "Телефон в хорошем состоянии".into(),
+                    attributes,
+                    ..Default::default()
+                };
+                let target_id = storage::save_item(
+                    connection,
+                    run_id,
+                    &target,
+                    None,
+                    None,
+                    Some(old_result),
+                    true,
+                )?
+                .unwrap();
+                connection.execute(
+                    "UPDATE run_items SET result_revision=0, notified=1, market_json='{\"legacy\":true}'
+                     WHERE run_id=? AND listing_id=?",
+                    rusqlite::params![run_id, target_id],
+                )?;
+                storage::set_app_setting(connection, "market_backfill_version", "0")?;
+                Ok((run_id, target_id))
+            })
+            .await
+            .unwrap()
+        };
+        let backfill_path = db_path.clone();
+        db_call(&db_path, move |_| {
+            let mut connection = storage::connect(&backfill_path)?;
+            crate::market::ensure_market_backfill(&mut connection)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        {
+            let connection = storage::connect(&db_path).unwrap();
+            let market_json: String = connection
+                .query_row(
+                    "SELECT market_json FROM run_items WHERE run_id=? AND listing_id=?",
+                    rusqlite::params![run_id, target_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let assessment: crate::market::MarketAssessment =
+                serde_json::from_str(&market_json).unwrap();
+            assert_eq!(assessment.status, "ok");
+            assert_eq!(assessment.stats.as_ref().unwrap().median, 134_000);
+            assert_eq!(assessment.stats.as_ref().unwrap().count, 9);
+            assert!(
+                storage::stale_result_listing_ids(&connection, run_id)
+                    .unwrap()
+                    .contains(&target_id)
+            );
+            let feed = storage::listing_feed(
+                &connection,
+                &storage::ListingQuery {
+                    run_id: Some(run_id),
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let row = feed.iter().find(|row| row.id == target_id).unwrap();
+            assert!(row.analysis_stale);
+            assert_eq!(row.market.as_ref().unwrap().status, "ok");
+            // Recalculating the market must not make an old item new again.
+            assert!(
+                storage::unnotified_items(&connection, run_id)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let analyzer = analyser();
+        let (partial, _) = resume_analysis(db_path.clone(), run_id, false, analyzer.clone(), None)
+            .await
+            .unwrap();
+        assert!(!partial);
+        assert_eq!(analyzer.calls.load(Ordering::SeqCst), 1);
+        let payload = analyzer.last_payload.lock().unwrap().clone().unwrap();
+        assert_eq!(payload["criteria"]["market_status"], "ok");
+        assert_eq!(payload["criteria"]["market_price_kzt"], 134_000);
+        assert_eq!(payload["criteria"]["market_sample"], 9);
+        let connection = storage::connect(&db_path).unwrap();
+        let (revision, notified): (i64, i64) = connection
+            .query_row(
+                "SELECT result_revision, notified FROM run_items WHERE run_id=? AND listing_id=?",
+                rusqlite::params![run_id, target_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(revision, i64::from(crate::analysis::ANALYSIS_REVISION));
+        assert_eq!(
+            notified, 1,
+            "reanalysis must not trigger a repeat notification"
+        );
+        assert!(
+            storage::stale_result_listing_ids(&connection, run_id)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            storage::unnotified_items(&connection, run_id)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    struct MarketModeCollector {
+        normal: Listing,
+        market: Vec<Listing>,
+        market_calls: AtomicUsize,
+    }
+
+    impl Collector for MarketModeCollector {
+        fn collect(
+            &self,
+            config: Config,
+            options: CollectOptions,
+            sink: mpsc::UnboundedSender<Collected>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SearchResult> + Send>> {
+            if options.market_mode {
+                self.market_calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(config.max_pages, crate::market::MAX_REFRESH_PAGES);
+                assert_eq!(config.max_price_kzt, None);
+                assert_eq!(config.min_price_kzt, None);
+                for listing in &self.market {
+                    let _ = sink.send(Collected {
+                        listing: listing.clone(),
+                        reason: None,
+                    });
+                }
+            } else {
+                let _ = sink.send(Collected {
+                    listing: self.normal.clone(),
+                    reason: None,
+                });
+            }
+            Box::pin(async { SearchResult::default() })
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_auto_refreshes_market_when_exact_analogs_are_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data/hunter.sqlite3");
+        prepare_database(db_path.clone(), false).await.unwrap();
+        let attrs = serde_json::json!({
+            "state": "Б/у",
+            "capacity": "128 Гб",
+            "mobile_phone_manufacturer": "Samsung"
+        });
+        let attributes: std::collections::BTreeMap<String, Value> = attrs
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let make = |url: &str, price: i64| Listing {
+            url: url.into(),
+            title: "Samsung Galaxy S24 128GB".into(),
+            price_kzt: Some(price),
+            city: Some("Алматы".into()),
+            published_at: Some(Utc::now()),
+            description: "Телефон в хорошем состоянии".into(),
+            attributes: attributes.clone(),
+            ..Default::default()
+        };
+        let collector = Arc::new(MarketModeCollector {
+            normal: make("https://www.olx.kz/d/obyavlenie/target-ID999.html", 138_000),
+            market: (0..9)
+                .map(|index| {
+                    make(
+                        &format!("https://www.olx.kz/d/obyavlenie/market-ID{index}.html"),
+                        130_000 + index as i64 * 1000,
+                    )
+                })
+                .collect(),
+            market_calls: AtomicUsize::new(0),
+        });
+        let scan_config = Config::from_toml(
+            "query = \"Samsung Galaxy S24\"\ncity = \"Алматы\"\nmin_price_kzt = 100000\nmax_price_kzt = 160000\n[ai]\nworkers = 1\n",
+        )
+        .unwrap();
+        let analyser = analyser();
+        let mut request = ScanRequest::new(scan_config, db_path.clone());
+        request.use_ai = true;
+        request.auto_market_refresh = true;
+        run_scan(request, collector.clone(), analyser.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(collector.market_calls.load(Ordering::SeqCst), 1);
+        let payload = analyser.last_payload.lock().unwrap().clone().unwrap();
+        assert_eq!(payload["criteria"]["market_status"], "ok");
+        assert_eq!(payload["criteria"]["market_price_kzt"], 134_000);
+        assert_eq!(payload["criteria"]["market_sample"], 9);
+        assert_eq!(payload["criteria"]["market_scope"], "model_memory_city");
+        // Budget fields stay separate from the market value.
+        assert_eq!(payload["criteria"]["max_price_kzt"], 160_000);
+        let connection = storage::connect(&db_path).unwrap();
+        assert_eq!(storage::market_observation_count(&connection).unwrap(), 9);
+    }
 }

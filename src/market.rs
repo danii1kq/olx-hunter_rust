@@ -1415,6 +1415,165 @@ mod tests {
         );
     }
 
+    struct RefreshCollector {
+        listings: Vec<Listing>,
+        calls: std::sync::atomic::AtomicUsize,
+        market_flags: std::sync::Mutex<Vec<bool>>,
+    }
+
+    impl Collector for RefreshCollector {
+        fn collect(
+            &self,
+            config: Config,
+            options: CollectOptions,
+            sink: mpsc::UnboundedSender<crate::olx::Collected>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::olx::SearchResult> + Send>>
+        {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.market_flags.lock().unwrap().push(options.market_mode);
+            assert_eq!(config.max_pages, MAX_REFRESH_PAGES);
+            assert_eq!(config.max_price_kzt, None);
+            assert_eq!(config.min_price_kzt, None);
+            for listing in &self.listings {
+                let _ = sink.send(crate::olx::Collected {
+                    listing: listing.clone(),
+                    reason: None,
+                });
+            }
+            Box::pin(async { crate::olx::SearchResult::default() })
+        }
+    }
+
+    fn s24_listing(id: usize, price: i64) -> Listing {
+        let attrs: serde_json::Map<String, Value> = serde_json::json!({
+            "state": "Б/у",
+            "capacity": "128 Гб",
+            "mobile_phone_manufacturer": "Samsung"
+        })
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+        Listing {
+            url: format!("https://www.olx.kz/d/obyavlenie/s24-ID{id}.html"),
+            title: "Samsung Galaxy S24 128GB".into(),
+            price_kzt: Some(price),
+            city: Some("Алматы".into()),
+            published_at: Some(Utc::now()),
+            description: "Телефон в хорошем состоянии".into(),
+            attributes: attrs.into_iter().collect(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_refresh_ignores_budget_caches_and_limits_searches() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hunter.sqlite3");
+        storage::initialize(&db_path).unwrap();
+        let collector = Arc::new(RefreshCollector {
+            listings: (0..9)
+                .map(|index| s24_listing(100 + index, 130_000 + index as i64 * 1000))
+                .collect(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            market_flags: std::sync::Mutex::new(Vec::new()),
+        });
+        let target = s24_listing(999, 138_000);
+        let first = refresh_market_for_listing(
+            db_path.clone(),
+            collector.clone(),
+            target.clone(),
+            "Алматы".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.status, "ok");
+        let stats = first.stats.clone().unwrap();
+        assert_eq!(stats.median, 134_000);
+        assert_eq!(stats.count, 9);
+        assert_eq!(first.found, 9);
+        assert_eq!(first.samples.len(), 9);
+        assert_eq!(collector.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(collector.market_flags.lock().unwrap()[0]);
+        let connection = storage::connect(&db_path).unwrap();
+        assert_eq!(storage::market_observation_count(&connection).unwrap(), 9);
+
+        // The shared 12-hour cache prevents a second OLX request.
+        let second = refresh_market_for_listing(
+            db_path.clone(),
+            collector.clone(),
+            target.clone(),
+            "Алматы".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.stats, first.stats);
+        assert_eq!(collector.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Forced refreshes respect the server limit of 10 per hour.
+        for _ in 0..9 {
+            refresh_market_for_listing(
+                db_path.clone(),
+                collector.clone(),
+                target.clone(),
+                "Алматы".into(),
+                true,
+            )
+            .await
+            .unwrap();
+        }
+        let blocked = refresh_market_for_listing(
+            db_path.clone(),
+            collector.clone(),
+            target.clone(),
+            "Алматы".into(),
+            true,
+        )
+        .await;
+        assert!(matches!(blocked, Err(MarketRefreshError::RateLimited)));
+        assert_eq!(
+            collector.calls.load(std::sync::atomic::Ordering::SeqCst),
+            10
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_refreshes_of_same_model_share_one_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hunter.sqlite3");
+        storage::initialize(&db_path).unwrap();
+        let collector = Arc::new(RefreshCollector {
+            listings: (0..9)
+                .map(|index| s24_listing(200 + index, 130_000 + index as i64 * 1000))
+                .collect(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            market_flags: std::sync::Mutex::new(Vec::new()),
+        });
+        let target = s24_listing(998, 138_000);
+        let (left, right) = tokio::join!(
+            refresh_market_for_listing(
+                db_path.clone(),
+                collector.clone(),
+                target.clone(),
+                "Алматы".into(),
+                false
+            ),
+            refresh_market_for_listing(
+                db_path.clone(),
+                collector.clone(),
+                target.clone(),
+                "Алматы".into(),
+                false
+            )
+        );
+        assert_eq!(left.unwrap().stats.unwrap().median, 134_000);
+        assert_eq!(right.unwrap().stats.unwrap().median, 134_000);
+        assert_eq!(collector.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn outlier_and_cluster_checks_mark_unreliable() {
         let prices: Vec<i64> = (1..=20).map(|value| value * 10_000).collect();

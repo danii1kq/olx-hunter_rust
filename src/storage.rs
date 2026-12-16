@@ -909,6 +909,37 @@ pub struct PricePoint {
 /// Price and version history of one listing, oldest first. Telegram
 /// callers pass the owner so shared listing ids never leak another
 /// user's observation dates, prices and reasons.
+pub struct ListingMarketTarget {
+    pub run_id: i64,
+    pub snapshot: String,
+    pub profile: String,
+}
+
+/// Latest visible run item for a listing, used by the manual market refresh
+/// endpoint. Owner scoping prevents probing another user's listing ids.
+pub fn listing_market_target(
+    connection: &Connection,
+    listing_id: i64,
+    owner: Option<i64>,
+) -> StorageResult<Option<ListingMarketTarget>> {
+    Ok(connection
+        .query_row(
+            "SELECT i.run_id, i.snapshot, r.profile
+             FROM run_items i JOIN runs r ON r.id=i.run_id
+             WHERE i.listing_id=? AND (? IS NULL OR r.owner_user_id=?)
+             ORDER BY i.run_id DESC LIMIT 1",
+            params![listing_id, owner, owner],
+            |row| {
+                Ok(ListingMarketTarget {
+                    run_id: row.get(0)?,
+                    snapshot: row.get(1)?,
+                    profile: row.get(2)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
 pub fn listing_price_history(
     connection: &Connection,
     listing_id: i64,
@@ -1217,6 +1248,7 @@ pub struct RunSummary {
     pub pending: i64,
     pub included: i64,
     pub needs_retry: i64,
+    pub stale: i64,
     pub collection_finished: bool,
     pub collection_error: Option<String>,
     pub analysis_error: Option<String>,
@@ -1249,21 +1281,28 @@ fn run_summary_from_row(row: &Row<'_>) -> rusqlite::Result<RunSummary> {
         pending: row.get(10)?,
         included: row.get(11)?,
         needs_retry: row.get(12)?,
+        stale: row.get(13)?,
         stats: row
-            .get::<_, Option<String>>(13)?
+            .get::<_, Option<String>>(14)?
             .and_then(|text| serde_json::from_str(&text).ok()),
     })
 }
 
-const SUMMARY_SELECT: &str = "
+fn summary_select() -> String {
+    format!(
+        "
     SELECT r.id, r.started_at, r.status, r.profile,
         r.collection_finished, r.collection_error, r.analysis_error, r.analysis_retry_at,
         count(i.listing_id) AS saved, count(i.result) AS analyzed,
         count(i.analysis_input) AS pending, coalesce(sum(i.included), 0) AS included,
         count(CASE WHEN i.analysis_input IS NOT NULL
             AND i.reason='retry_requires_confirmation' THEN 1 END) AS needs_retry,
+        count(CASE WHEN i.result IS NOT NULL AND i.result_revision < {} THEN 1 END) AS stale,
         r.stats_json
-    FROM (SELECT * FROM runs ";
+    FROM (SELECT * FROM runs ",
+        crate::analysis::ANALYSIS_REVISION
+    )
+}
 
 /// Returns run summaries, newest first. `run_id` narrows the result to one
 /// run; when `owner` is set only that user's runs are visible.
@@ -1289,9 +1328,10 @@ pub fn run_summaries(
         format!("WHERE {} ", conditions.join(" AND "))
     };
     let sql = format!(
-        "{SUMMARY_SELECT}{where_clause}ORDER BY id DESC LIMIT ?) r
+        "{}{where_clause}ORDER BY id DESC LIMIT ?) r
         LEFT JOIN run_items i ON i.run_id=r.id
-        GROUP BY r.id ORDER BY r.id DESC"
+        GROUP BY r.id ORDER BY r.id DESC",
+        summary_select()
     );
     let mut statement = connection.prepare(&sql)?;
     let rows = statement
