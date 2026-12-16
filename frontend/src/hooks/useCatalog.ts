@@ -144,14 +144,15 @@ export function useCatalog({ request, token, scope, run, visible, cycle, refresh
     }
   }
 
-  function patchItem(id: number, patch: Partial<Listing>) {
-    const apply = (item: Listing) => item.id === id ? { ...item, ...patch } : item
+  function patchItem(runId: number, id: number, patch: Partial<Listing>) {
+    const matches = (item: Listing) => item.id === id && item.run_id === runId
+    const apply = (item: Listing) => matches(item) ? { ...item, ...patch } : item
     setPages(old => Object.fromEntries(Object.entries(old).map(([key, page]) => {
-      if (!page.items.some(item => item.id === id)) return [key, page]
+      if (!page.items.some(matches)) return [key, page]
       return [key, { ...page, items: page.items.map(apply) }]
     })))
     setStaged(old => old ? { ...old, items: old.items.map(apply) } : old)
-    setSelected(old => old && old.id === id ? { ...old, ...patch } : old)
+    setSelected(old => old && matches(old) ? { ...old, ...patch } : old)
   }
 
   const changes = staged?.path === path ? staged : null

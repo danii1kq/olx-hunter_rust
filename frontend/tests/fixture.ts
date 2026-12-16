@@ -138,7 +138,8 @@ export async function openHunter(page: Page, options: Options = {}) {
     }
     if (path.endsWith("/market/refresh")) {
       const id = Number(path.split("/")[1])
-      const item = state.items.find(entry => entry.id === id)!
+      const runId = Number(q.get("run_id") ?? 41)
+      const item = state.items.find(entry => entry.id === id && entry.run_id === runId)!
       item.market = {
         version: 4, status: "ok",
         stats: { median: 165000, count: 15, low: 150000, high: 180000, scope: "model_memory_city", comparability: "high" },
@@ -154,7 +155,8 @@ export async function openHunter(page: Page, options: Options = {}) {
     }
     if (path.endsWith("/reanalyze")) {
       const id = Number(path.split("/")[1])
-      const item = state.items.find(entry => entry.id === id)!
+      const runId = Number(q.get("run_id") ?? 41)
+      const item = state.items.find(entry => entry.id === id && entry.run_id === runId)!
       item.analysis_stale = false
       item.analysis = { ...item.analysis!, score: 8, price_score: 8, summary: "Обновлённая оценка." }
       return respond({ ...item })

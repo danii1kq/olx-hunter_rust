@@ -1311,7 +1311,6 @@ pub async fn refresh_market_for_listing(
     let target_for_db = target.clone();
     let city_for_db = city_text.clone();
     let city_key_for_db = city_key.clone();
-    let model_key_for_db = model_key.clone();
     let base_key_for_db = base_key.clone();
     let (refreshed_at, expires_at) = cache_times();
     let refreshed_for_db = refreshed_at.clone();
@@ -1337,7 +1336,6 @@ pub async fn refresh_market_for_listing(
             &now_text,
         )?;
         let index = MarketIndex::from_snapshots(&snapshots);
-        let mut target_assessment: Option<MarketAssessment> = None;
         for (run_id, listing_id, snapshot, profile, _) in
             storage::run_items_market_context(connection)?
         {
@@ -1356,19 +1354,14 @@ pub async fn refresh_market_for_listing(
             item_assessment.updated_at = refreshed_for_db.clone();
             let json = serde_json::to_string(&item_assessment)?;
             storage::update_run_item_market(connection, run_id, listing_id, &json)?;
-            if item_identity.model_key.as_deref() == Some(model_key_for_db.as_str())
-                && config.city.trim().to_lowercase() == city_key_for_db
-            {
-                target_assessment = Some(item_assessment);
-            }
         }
-        if target_assessment.is_none() {
-            let mut item_assessment =
-                index.assess(&target_for_db, &city_for_db, target_for_db.price_kzt, "olx");
-            item_assessment.updated_at = refreshed_for_db.clone();
-            target_assessment = Some(item_assessment);
-        }
-        Ok(target_assessment.expect("assessment is always set"))
+        // Always compute the returned assessment for the exact requested
+        // listing/version, never reuse a sibling card's assessment from the
+        // persisted run-item loop above.
+        let mut target_assessment =
+            index.assess(&target_for_db, &city_for_db, target_for_db.price_kzt, "olx");
+        target_assessment.updated_at = refreshed_for_db.clone();
+        Ok(target_assessment)
     })
     .await?;
     bump_refresh_epoch(&lock_key);
@@ -2061,6 +2054,90 @@ mod tests {
                 .any(|sample| sample.url.contains("ID900"))
         );
         assert_eq!(second.stats.unwrap().median, 139_000);
+    }
+
+    #[tokio::test]
+    async fn forced_refresh_returns_exact_requested_card_when_same_model_cards_exist_in_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hunter.sqlite3");
+        storage::initialize(&db_path).unwrap();
+        let target_a = s24_listing(900, 139_000);
+        let target_b = s24_listing(901, 131_000);
+        let config =
+            Config::from_toml("query = \"Samsung Galaxy S24\"\ncity = \"Алматы\"\n").unwrap();
+        {
+            let mut connection = storage::connect(&db_path).unwrap();
+            let run_id = storage::start_run(&mut connection, &config, None).unwrap();
+            storage::save_item(&mut connection, run_id, &target_a, None, None, None, false)
+                .unwrap();
+            storage::save_item(&mut connection, run_id, &target_b, None, None, None, false)
+                .unwrap();
+        }
+        let mut listings: Vec<Listing> = (0..8)
+            .map(|index| s24_listing(100 + index, 135_000 + index as i64 * 1000))
+            .collect();
+        listings.push(target_a.clone());
+        listings.push(target_b.clone());
+        let collector = Arc::new(RefreshCollector {
+            listings,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            market_flags: std::sync::Mutex::new(Vec::new()),
+        });
+        let assessment = refresh_market_for_listing(
+            db_path.clone(),
+            collector.clone(),
+            target_b.clone(),
+            "Алматы".into(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(assessment.status, "ok");
+        assert_eq!(assessment.target_price_kzt, Some(131_000));
+        assert_eq!(assessment.stats.as_ref().unwrap().median, 139_000);
+        assert_eq!(assessment.delta_kzt, Some(-8_000));
+        assert!(
+            assessment
+                .samples
+                .iter()
+                .all(|sample| !sample.url.contains("ID901")),
+            "requested card must be excluded from its own sample"
+        );
+        assert!(
+            assessment
+                .samples
+                .iter()
+                .any(|sample| sample.url.contains("ID900"))
+        );
+        let assessment_a = refresh_market_for_listing(
+            db_path.clone(),
+            collector.clone(),
+            target_a.clone(),
+            "Алматы".into(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(assessment_a.target_price_kzt, Some(139_000));
+        assert_eq!(assessment_a.stats.as_ref().unwrap().median, 138_000);
+        assert_eq!(assessment_a.delta_kzt, Some(1_000));
+        assert!(
+            assessment_a
+                .samples
+                .iter()
+                .any(|sample| sample.url.contains("ID901"))
+        );
+        let connection = storage::connect(&db_path).unwrap();
+        let stored: String = connection
+            .query_row(
+                "SELECT market_json FROM run_items WHERE market_json IS NOT NULL
+                 ORDER BY listing_id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let stored: MarketAssessment = serde_json::from_str(&stored).unwrap();
+        assert_eq!(stored.target_price_kzt, Some(131_000));
     }
 
     #[test]

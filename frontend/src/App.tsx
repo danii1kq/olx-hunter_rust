@@ -173,7 +173,7 @@ export default function App() {
   const showPast = home && !monitor.running && !watching && run && profile &&
     (run.profile.query !== profile.query || run.profile.city !== profile.city || run.profile.min_price_kzt !== profile.min_price_kzt ||
       run.profile.max_price_kzt !== profile.max_price_kzt || run.profile.category_id !== profile.category_id)
-  const detail = wide ? catalog.items.find(item => item.id === selected?.id) ?? catalog.items[0] : selected
+  const detail = wide ? catalog.items.find(item => item.id === selected?.id && item.run_id === selected?.run_id) ?? catalog.items[0] : selected
   const showDetail = !!detail && page !== "history"
   const showIssue = monitor.statusIssue || monitor.historyIssue
   return <div className="app">
@@ -232,7 +232,7 @@ export default function App() {
           </>}
       </div>
       {showDetail && <ListingDetail key={detail.run_id + "-" + detail.id} item={detail} wide={wide} onFullscreen={setFullscreen} request={request} token={token}
-        onUpdated={updated => catalog.patchItem(updated.id, {
+        onUpdated={updated => catalog.patchItem(updated.run_id, updated.id, {
           listing: updated.listing, analysis: updated.analysis, reason: updated.reason,
           included: updated.included, market: updated.market, analysis_stale: updated.analysis_stale,
         })}
