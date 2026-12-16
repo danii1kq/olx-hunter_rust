@@ -985,6 +985,10 @@ pub fn enrich_payload_with_market(payload: &mut Value, assessment: &MarketAssess
         Value::from(assessment.required as u64),
     );
     criteria.insert(
+        "market_fingerprint".into(),
+        Value::String(analysis_market_hash(assessment)),
+    );
+    criteria.insert(
         "market_excluded_count".into(),
         Value::from(assessment.excluded_count as u64),
     );
