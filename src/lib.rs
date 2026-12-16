@@ -8,6 +8,7 @@ pub mod listing;
 pub mod market;
 pub mod notify;
 pub mod olx;
+pub mod product;
 pub mod service;
 pub mod storage;
 pub mod telegram;

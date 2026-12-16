@@ -243,6 +243,31 @@ impl Config {
         config.validate()?;
         Ok(config)
     }
+
+    /// Profile for an independent market observation query: no user budget,
+    /// no user keyword filters and at most three OLX pages.
+    pub fn market_search(query: &str, city: &str) -> Self {
+        let mut config = Config::from_toml("query = \"market\"\ncity = \"market\"\n")
+            .expect("minimal market profile is valid");
+        config.query = query.to_string();
+        config.city = city.to_string();
+        config.max_price_kzt = None;
+        config.min_price_kzt = None;
+        config.max_age_hours = 720;
+        config.min_score = 1;
+        config.desired.clear();
+        config.red_flags.clear();
+        config.required_keywords.clear();
+        config.excluded_keywords.clear();
+        config.condition = None;
+        config.reference_price_kzt = None;
+        config.category_id = None;
+        config.request_delay_seconds = 0.3;
+        config.max_pages = crate::market::MAX_REFRESH_PAGES;
+        config.max_navigations = crate::market::MAX_REFRESH_PAGES;
+        config.watch_interval_seconds = 120;
+        config
+    }
 }
 
 #[cfg(test)]

@@ -72,6 +72,10 @@ pub struct Listing {
     /// OLX category id of the offer, when the API reported one.
     #[serde(default)]
     pub category_id: Option<i64>,
+    /// OLX seller/shop id when the feed exposes one. Used to limit the
+    /// influence of a single seller on the market sample.
+    #[serde(default)]
+    pub seller_id: Option<String>,
 }
 
 impl Listing {
@@ -169,6 +173,29 @@ impl Listing {
                 _ => return Err("category_id должен быть положительным целым".into()),
             },
         };
+        let seller_id = object
+            .get("seller_id")
+            .or_else(|| object.get("user_id"))
+            .and_then(|value| match value {
+                Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+                Value::Number(number) => Some(number.to_string()),
+                _ => None,
+            })
+            .or_else(|| {
+                ["user", "shop", "seller"].iter().find_map(|key| {
+                    object
+                        .get(*key)
+                        .and_then(Value::as_object)
+                        .and_then(|nested| nested.get("id"))
+                        .and_then(|value| match value {
+                            Value::String(text) if !text.trim().is_empty() => {
+                                Some(text.trim().to_string())
+                            }
+                            Value::Number(number) => Some(number.to_string()),
+                            _ => None,
+                        })
+                })
+            });
         Ok(Self {
             url,
             title: title.to_string(),
@@ -180,6 +207,7 @@ impl Listing {
             image_url,
             photos,
             category_id,
+            seller_id,
         })
     }
 }
@@ -568,6 +596,80 @@ pub fn market_exclusion(text: &str) -> Option<&'static str> {
             .any(|(index, matched)| !is_negated(&lowered, index, index + matched.len()))
     })
 }
+/// Market-only cleaning rules: listings that must not shape a median even
+/// when they remain visible in the user's catalog.
+pub fn market_candidate_exclusion(title: &str, description: &str) -> Option<&'static str> {
+    let title_lower = title.to_lowercase();
+    let description_lower = description.to_lowercase();
+    for marker in ACCESSORY_MARKERS {
+        for (index, matched) in title_lower.match_indices(marker) {
+            let end = index + matched.len();
+            if !is_negated(&title_lower, index, end) && !is_bonus_context(&title_lower, index, end)
+            {
+                return Some("accessory_or_parts");
+            }
+        }
+    }
+    if market_exclusion(&format!("{title_lower} {description_lower}")).is_some() {
+        return Some("damaged_or_bait");
+    }
+    const INSTALLMENT_TITLE: &[&str] = &[
+        "рассрочк",
+        "0-0-12",
+        "ежемесячн",
+        "в месяц",
+        "первый взнос",
+        "первоначальный взнос",
+        "аренд",
+        "скупк",
+        "выкуп",
+        "обмен",
+        "обменяю",
+    ];
+    if INSTALLMENT_TITLE
+        .iter()
+        .any(|marker| title_lower.contains(marker))
+        || [
+            "первый взнос",
+            "ежемесячн",
+            "0-0-12",
+            "платеж в месяц",
+            "платёж в месяц",
+        ]
+        .iter()
+        .any(|marker| description_lower.contains(marker))
+    {
+        return Some("installment_or_service");
+    }
+    const REPLICA_TITLE: &[&str] = &["реплик", "подделк", "не оригинал", "копия", "копии"];
+    for marker in REPLICA_TITLE {
+        if title_lower
+            .match_indices(marker)
+            .any(|(index, matched)| !is_negated(&title_lower, index, index + matched.len()))
+        {
+            return Some("replica");
+        }
+    }
+    const DAMAGE_TITLE: &[&str] = &[
+        "трещин",
+        "скол",
+        "утоплен",
+        "залит",
+        "нет изображения",
+        "не читает",
+        "не видит сеть",
+        "не включается",
+        "под восстановление",
+    ];
+    if DAMAGE_TITLE
+        .iter()
+        .any(|marker| title_lower.contains(marker))
+    {
+        return Some("damaged_or_bait");
+    }
+    None
+}
+
 /// Replaces links, e-mail addresses and phone numbers with a neutral marker.
 pub fn redact(text: &str) -> String {
     let text = CONTACT_RE.replace_all(text, "[контакт]");

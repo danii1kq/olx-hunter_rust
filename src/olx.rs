@@ -57,6 +57,9 @@ pub struct CollectOptions {
     /// can detect price or description changes; early-stop then counts
     /// only ids that are not in `known`.
     pub check_known: bool,
+    /// Market refresh mode bypasses user budget/city/query filters and
+    /// returns raw OLX offers for exact product recognition later.
+    pub market_mode: bool,
     pub stop: CancellationToken,
 }
 
@@ -408,20 +411,27 @@ async fn collect_with(
                 if options.stop.is_cancelled() {
                     break 'outer;
                 }
-                match offer_to_listing(&offer, config.query.as_str(), category_only, started_at) {
+                match offer_to_listing(
+                    &offer,
+                    config.query.as_str(),
+                    category_only || options.market_mode,
+                    started_at,
+                ) {
                     Ok(Some(listing)) => {
                         let identity = olx_id(&listing.url).unwrap_or_else(|| listing.url.clone());
                         let is_known = options.known.contains(&identity);
                         if !seen.insert(identity.clone()) || (is_known && !options.check_known) {
                             continue;
                         }
-                        if let Some(reason) = filter_reason(
-                            &listing,
-                            &config,
-                            chrono::Utc::now(),
-                            Some(started_at),
-                            false,
-                        ) {
+                        if !options.market_mode
+                            && let Some(reason) = filter_reason(
+                                &listing,
+                                &config,
+                                chrono::Utc::now(),
+                                Some(started_at),
+                                false,
+                            )
+                        {
                             *result.skipped.entry(reason.to_string()).or_default() += 1;
                             continue;
                         }
@@ -562,6 +572,7 @@ fn offer_to_listing(
         .and_then(Value::as_i64)
         .filter(|id| *id > 0);
     let attributes = offer_attributes(object.get("params"));
+    let seller_id = offer_seller_id(object);
     let raw = serde_json::json!({
         "url": url,
         "title": title,
@@ -573,8 +584,37 @@ fn offer_to_listing(
         "image_url": image_url,
         "photos": photos,
         "category_id": category_id,
+        "seller_id": seller_id,
     });
     Listing::from_value(&raw).map(Some)
+}
+
+/// Seller/shop id from the OLX offer when the feed exposes one.
+fn offer_seller_id(object: &serde_json::Map<String, Value>) -> Option<String> {
+    for key in ["user_id", "seller_id", "shop_id", "business_id"] {
+        if let Some(value) = object.get(key).and_then(|value| match value {
+            Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+            Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        }) {
+            return Some(value);
+        }
+    }
+    for key in ["user", "seller", "shop", "business"] {
+        if let Some(value) = object
+            .get(key)
+            .and_then(Value::as_object)
+            .and_then(|nested| nested.get("id"))
+            .and_then(|value| match value {
+                Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+                Value::Number(number) => Some(number.to_string()),
+                _ => None,
+            })
+        {
+            return Some(value);
+        }
+    }
+    None
 }
 
 /// Parses an OLX timestamp and rejects implausible dates (far future or
@@ -769,6 +809,7 @@ mod tests {
                 limit: None,
                 known,
                 check_known: false,
+                market_mode: false,
                 stop: CancellationToken::new(),
             },
             sender,
@@ -870,6 +911,7 @@ mod tests {
                 limit: None,
                 known: HashSet::new(),
                 check_known: false,
+                market_mode: false,
                 stop: CancellationToken::new(),
             },
             sender,
@@ -946,6 +988,7 @@ mod tests {
                 limit: None,
                 known: HashSet::new(),
                 check_known: false,
+                market_mode: false,
                 stop: CancellationToken::new(),
             },
             sender,
@@ -979,6 +1022,7 @@ mod tests {
                 limit: None,
                 known,
                 check_known: true,
+                market_mode: false,
                 stop: CancellationToken::new(),
             },
             sender,

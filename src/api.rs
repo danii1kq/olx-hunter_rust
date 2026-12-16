@@ -1186,6 +1186,7 @@ async fn start_scan(
     let mut request = ScanRequest::new(config, state.db_path.clone());
     request.owner_user_id = owner;
     request.use_ai = true;
+    request.auto_market_refresh = true;
     request.limit = options.limit;
     request.retry_failed = options.retry_failed;
     let scan_slot = state.scan_slot.clone();
@@ -1268,6 +1269,7 @@ fn spawn_watch_job(
         use_ai,
         initial_run_id,
         resume_next_cycle_at,
+        auto_market_refresh: true,
     };
     tokio::spawn(async move {
         let result = service::run_watch(

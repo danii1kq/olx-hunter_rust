@@ -12,8 +12,7 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::config::Config;
-use crate::market::MarketStats;
+use crate::market::MarketAssessment;
 use crate::service::db_call;
 use crate::storage;
 use crate::telegram::BotClient;
@@ -35,7 +34,7 @@ pub struct NotifyItem {
     pub pros: Vec<String>,
     pub risks: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub market: Option<MarketStats>,
+    pub market: Option<MarketAssessment>,
     pub analysis_key: String,
     pub attributes: serde_json::Map<String, Value>,
 }
@@ -128,22 +127,31 @@ pub fn photo_caption(item: &NotifyItem) -> String {
     if !item.risks.is_empty() {
         caption.push_str(&format!("\nРиски: {}", item.risks.join("; ")));
     }
-    if let Some(market) = &item.market {
-        let scope_note = market.scope_label();
+    if let Some(market) = &item.market
+        && let Some(stats) = market.stats()
+    {
+        let scope_note = stats.scope_label();
         caption.push_str(&format!(
             "\n📊 Медиана {scope_note}: ~{} ₸ ({}–{}, выборка {}, сопоставимость {})",
-            market.median,
-            market.low,
-            market.high,
-            market.count,
-            market.comparability_label()
+            stats.median,
+            stats.low,
+            stats.high,
+            stats.count,
+            stats.comparability_label()
         ));
-        if let Some(price) = item.price_kzt
-            && market.median > 0
-            && price < market.median
-        {
-            let percent = (market.median - price) * 100 / market.median;
-            caption.push_str(&format!("\nЦена ниже медианы на {percent}%."));
+        if let Some(percent) = market.delta_percent {
+            let abs = percent.abs().round();
+            if abs > 0.0 {
+                caption.push_str(&format!(
+                    "\nЦена {} медианы на {}%.",
+                    if percent < 0.0 {
+                        "ниже"
+                    } else {
+                        "выше"
+                    },
+                    abs
+                ));
+            }
         }
     }
     if caption.chars().count() > 1020 {
@@ -199,12 +207,14 @@ fn telegram_item_block(item: &NotifyItem) -> String {
     if !item.url.is_empty() {
         block.push_str(&format!("\n  {}", item.url));
     }
-    if let Some(market) = &item.market {
+    if let Some(market) = &item.market
+        && let Some(stats) = market.stats()
+    {
         block.push_str(&format!(
             "\n  Медиана по региону: ~{} ₸ (выборка {}, сопоставимость {})",
-            market.median,
-            market.count,
-            market.comparability_label()
+            stats.median,
+            stats.count,
+            stats.comparability_label()
         ));
     }
     block
@@ -322,13 +332,9 @@ pub async fn deliver_webhook_outbox(db_path: &Path, worker_id: &str) -> Result<u
             if due.is_empty() {
                 return Ok(Vec::new());
             }
-            let snapshots = storage::market_snapshots(connection)?;
-            let index = crate::market::MarketIndex::from_snapshots(&snapshots);
-            let mut run_configs: std::collections::HashMap<i64, Option<Config>> =
-                std::collections::HashMap::new();
             let mut prepared = Vec::new();
             for row in due {
-                let Some(mut item) = storage::notify_item(connection, row.run_id, row.listing_id)?
+                let Some(item) = storage::notify_item(connection, row.run_id, row.listing_id)?
                 else {
                     storage::block_webhook_row(
                         connection,
@@ -340,24 +346,6 @@ pub async fn deliver_webhook_outbox(db_path: &Path, worker_id: &str) -> Result<u
                 if item.analysis_key != row.analysis_key {
                     storage::block_webhook_row(connection, row.id, "Версия объявления устарела")?;
                     continue;
-                }
-                let config = run_configs
-                    .entry(row.run_id)
-                    .or_insert_with(|| {
-                        storage::find_run(connection, row.run_id)
-                            .ok()
-                            .flatten()
-                            .and_then(|run| Config::from_profile_json(&run.profile).ok())
-                    })
-                    .clone();
-                if let Some(config) = config {
-                    item.market = index.stats_for(
-                        &config.city,
-                        &config.query,
-                        &item.title,
-                        &item.attributes,
-                        &item.url,
-                    );
                 }
                 prepared.push((row, item));
             }
@@ -435,12 +423,8 @@ pub async fn deliver_outbox(
             if due.is_empty() {
                 return Ok(Vec::new());
             }
-            let snapshots = storage::market_snapshots(connection)?;
-            let market_index = crate::market::MarketIndex::from_snapshots(&snapshots);
             let mut prepared = Vec::new();
             let mut blocked: std::collections::HashSet<i64> = std::collections::HashSet::new();
-            let mut run_configs: std::collections::HashMap<i64, Option<Config>> =
-                std::collections::HashMap::new();
             for row in due {
                 if blocked.contains(&row.recipient_user_id) {
                     continue;
@@ -488,24 +472,6 @@ pub async fn deliver_outbox(
                 if item.analysis_key != row.analysis_key {
                     storage::block_outbox_row(connection, row.id, "Версия объявления устарела")?;
                     continue;
-                }
-                let config = run_configs
-                    .entry(row.run_id)
-                    .or_insert_with(|| {
-                        storage::find_run(connection, row.run_id)
-                            .ok()
-                            .flatten()
-                            .and_then(|run| Config::from_profile_json(&run.profile).ok())
-                    })
-                    .clone();
-                if let Some(config) = config {
-                    item.market = market_index.stats_for(
-                        &config.city,
-                        &config.query,
-                        &item.title,
-                        &item.attributes,
-                        &item.url,
-                    );
                 }
                 if let Some(previous) = storage::last_delivered_price(
                     connection,
@@ -779,15 +745,37 @@ mod tests {
         }
     }
 
+    fn assessment(stats: crate::market::MarketStats) -> MarketAssessment {
+        MarketAssessment {
+            version: crate::market::MARKET_VERSION,
+            status: "ok".into(),
+            found: stats.count,
+            required: crate::market::MIN_SAMPLES,
+            stats: Some(stats),
+            model_key: None,
+            model_label: None,
+            city: "Алматы".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            source: "observations".into(),
+            samples: vec![],
+            excluded_count: 0,
+            excluded_reasons: std::collections::BTreeMap::new(),
+            message: None,
+            target_price_kzt: None,
+            delta_kzt: None,
+            delta_percent: None,
+        }
+    }
+
     #[test]
-    fn market_stats_needs_ten_samples_and_caption_fits() {
-        assert!(crate::market::market_stats(&[100; 9], "city").is_none());
+    fn market_stats_needs_eight_samples_and_caption_fits() {
+        assert!(crate::market::market_stats(&[100; 7], "city").is_none());
         let prices: Vec<i64> = (2..=11).map(|value| value * 10_000).collect();
         let stats = crate::market::market_stats(&prices, "spec_city").unwrap();
         assert_eq!(stats.median, 65_000);
         assert_eq!(stats.count, 10);
         let mut rich = item(1);
-        rich.market = Some(stats);
+        rich.market = Some(assessment(stats));
         let caption = photo_caption(&rich);
         assert!(caption.contains("Медиана"));
         let mut long = item(1);
@@ -811,14 +799,14 @@ mod tests {
     #[test]
     fn captions_contain_no_double_encoded_text() {
         let mut sample = item(1);
-        sample.market = Some(MarketStats {
+        sample.market = Some(assessment(crate::market::MarketStats {
             median: 100_000,
             low: 90_000,
             high: 110_000,
             count: 12,
-            scope: "spec".into(),
+            scope: "model_memory_city".into(),
             comparability: "medium".into(),
-        });
+        }));
         sample.summary = "Проверить состояние".into();
         for (text, expected) in [
             (photo_caption(&sample), "Оценка"),

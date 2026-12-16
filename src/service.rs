@@ -122,6 +122,13 @@ pub async fn prepare_database(path: PathBuf, recover: bool) -> Result<(), Servic
         false
     };
     if already_ready && !recover {
+        let backfill_path = path.clone();
+        db_call(&path, move |_| {
+            let mut connection = storage::connect(&backfill_path)?;
+            crate::market::ensure_market_backfill(&mut connection)?;
+            Ok(())
+        })
+        .await?;
         return Ok(());
     }
     let lock_path = path.parent().unwrap_or(Path::new(".")).join("scan.lock");
@@ -130,6 +137,13 @@ pub async fn prepare_database(path: PathBuf, recover: bool) -> Result<(), Servic
             let init_path = path.clone();
             db_call(&path, move |_| {
                 storage::initialize(&init_path)?;
+                Ok(())
+            })
+            .await?;
+            let backfill_path = path.clone();
+            db_call(&path, move |_| {
+                let mut connection = storage::connect(&backfill_path)?;
+                crate::market::ensure_market_backfill(&mut connection)?;
                 Ok(())
             })
             .await?;
@@ -160,6 +174,8 @@ pub struct ScanRequest {
     pub keep_open: bool,
     pub stop: CancellationToken,
     pub skip_known: bool,
+    /// Allows automatic supplemental OLX searches for market data.
+    pub auto_market_refresh: bool,
     /// Telegram workspace owner; `None` for local runs.
     pub owner_user_id: Option<i64>,
 }
@@ -178,6 +194,7 @@ impl ScanRequest {
             keep_open: false,
             stop: CancellationToken::new(),
             skip_known: false,
+            auto_market_refresh: false,
             owner_user_id: None,
         }
     }
@@ -202,6 +219,7 @@ pub async fn run_scan(
         keep_open,
         stop,
         skip_known,
+        auto_market_refresh,
         owner_user_id,
     } = request;
     // Generic queries ("телефон") automatically search the matching OLX
@@ -218,6 +236,13 @@ pub async fn run_scan(
     let init_path = db_path.clone();
     db_call(&db_path, move |_| {
         storage::initialize(&init_path)?;
+        Ok(())
+    })
+    .await?;
+    let backfill_path = db_path.clone();
+    db_call(&db_path, move |_| {
+        let mut connection = storage::connect(&backfill_path)?;
+        crate::market::ensure_market_backfill(&mut connection)?;
         Ok(())
     })
     .await?;
@@ -254,12 +279,18 @@ pub async fn run_scan(
     } else {
         HashSet::new()
     };
-    // Load comparable prices once per cycle; per-card lookups are in-memory.
+    // Load independent market observations once per cycle; per-card
+    // lookups stay in memory and never depend on the user query/budget.
     let market_snapshots = db_call(&db_path, |connection| {
-        Ok(storage::market_snapshots(connection)?)
+        Ok(storage::market_observation_snapshots(connection)?)
     })
     .await?;
     let mut market_index = crate::market::MarketIndex::from_snapshots(&market_snapshots);
+    let stale_ids = if use_ai {
+        rebuild_stale_items(&db_path, run_id, &config).await?
+    } else {
+        Vec::new()
+    };
 
     // Analysis workers consume listing ids while collection keeps running.
     let (queue_tx, queue_rx) = mpsc::unbounded_channel::<i64>();
@@ -291,6 +322,9 @@ pub async fn run_scan(
         for listing_id in pending {
             let _ = queue_tx.send(listing_id);
         }
+        for listing_id in stale_ids {
+            let _ = queue_tx.send(listing_id);
+        }
     }
 
     let mut processed = 0usize;
@@ -317,6 +351,8 @@ pub async fn run_scan(
                 true,
                 started_at,
                 use_ai,
+                auto_market_refresh,
+                Some(&collector),
                 &mut market_index,
                 &queue_tx,
                 &mut metrics,
@@ -338,6 +374,7 @@ pub async fn run_scan(
             limit,
             known,
             check_known: skip_known,
+            market_mode: false,
             stop: stop.clone(),
         };
         let collect_future = collector.collect(config.clone(), options, sink_tx);
@@ -355,6 +392,8 @@ pub async fn run_scan(
                 false,
                 started_at,
                 use_ai,
+                auto_market_refresh,
+                Some(&collector),
                 &mut market_index,
                 &queue_tx,
                 &mut metrics,
@@ -490,6 +529,8 @@ async fn store_listing(
     keep_filtered: bool,
     started_at: DateTime<Utc>,
     use_ai: bool,
+    auto_market_refresh: bool,
+    collector: Option<&Arc<dyn Collector>>,
     market_index: &mut crate::market::MarketIndex,
     queue_tx: &mpsc::UnboundedSender<i64>,
     metrics: &mut serde_json::Map<String, Value>,
@@ -540,41 +581,40 @@ async fn store_listing(
     let mut market_json: Option<String> = None;
     let mut final_reason = reason;
     if final_reason.is_none() {
-        let mut prepared = payload_for(listing, config);
-        // Estimate the local median from the in-memory index built once for
-        // this cycle. It is persisted with the run item so catalog responses
-        // can show it without rebuilding the market index per request.
-        let attributes: serde_json::Map<String, Value> = listing
-            .attributes
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let market_stats = market_index.stats_for(
-            &config.city,
-            &config.query,
-            &listing.title,
-            &attributes,
-            &listing.url,
-        );
-        market_json = market_stats
-            .as_ref()
-            .map(|stats| serde_json::to_string(stats).expect("market stats are serializable"));
-        if config.reference_price_kzt.is_none() {
-            if let Some(stats) = &market_stats {
-                prepared["criteria"]["market_price_kzt"] = serde_json::json!(stats.median);
-                prepared["criteria"]["market_scope"] = serde_json::json!(stats.scope);
-                prepared["criteria"]["market_sample"] = serde_json::json!(stats.count);
-                prepared["criteria"]["market_comparability"] =
-                    serde_json::json!(stats.comparability);
-            } else {
-                // Explicitly tell the model there is no reliable local anchor
-                // instead of silently omitting the field.
-                prepared["criteria"]["market_price_kzt"] = Value::Null;
-                prepared["criteria"]["market_scope"] = serde_json::json!("insufficient");
-                prepared["criteria"]["market_note"] =
-                    serde_json::json!("недостаточно похожих объявлений для надёжного ориентира");
+        let mut assessment =
+            market_index.assess(listing, &config.city, listing.price_kzt, "observations");
+        if auto_market_refresh
+            && matches!(assessment.status.as_str(), "insufficient" | "unreliable")
+            && let Some(collector) = collector
+        {
+            match crate::market::refresh_market_for_listing(
+                db_path.to_path_buf(),
+                collector.clone(),
+                listing.clone(),
+                config.city.clone(),
+                false,
+            )
+            .await
+            {
+                Ok(fresh) => {
+                    assessment = fresh;
+                    if let Ok(snapshots) = db_call(db_path, |connection| {
+                        Ok(storage::market_observation_snapshots(connection)?)
+                    })
+                    .await
+                    {
+                        *market_index = crate::market::MarketIndex::from_snapshots(&snapshots);
+                    }
+                }
+                Err(error) => eprintln!("Не удалось обновить рыночные данные: {error}"),
             }
         }
+        market_json =
+            Some(serde_json::to_string(&assessment).expect("market assessment is serializable"));
+        let mut prepared = payload_for(listing, config);
+        // User budget, manual reference price and actual market data are
+        // separate fields; the model never recomputes market percentages.
+        crate::market::enrich_payload_with_market(&mut prepared, &assessment);
         let key = cache_key(&prepared, &config.ai.model);
         let match_result = db_call(db_path, move |connection| {
             Ok(storage::cached_analysis(connection, &key)?)
@@ -619,7 +659,6 @@ async fn store_listing(
             Ok(())
         })
         .await?;
-        market_index.push_listing(listing);
         if payload.is_some() {
             let _ = queue_tx.send(listing_id);
         }
@@ -647,7 +686,6 @@ async fn store_listing(
         metrics.entry("first_saved_seconds").or_insert_with(|| {
             Value::from((started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0)
         });
-        market_index.push_listing(listing);
     }
     if payload.is_some()
         && let Some(id) = listing_id
@@ -655,6 +693,61 @@ async fn store_listing(
         let _ = queue_tx.send(id);
     }
     Ok(listing_id)
+}
+
+/// Rebuilds market assessments and model payloads for results produced by
+/// an older analysis/product revision so they can be re-evaluated with the
+/// current algorithm while keeping existing notifications untouched.
+async fn rebuild_stale_items(
+    db_path: &Path,
+    run_id: i64,
+    config: &Config,
+) -> Result<Vec<i64>, ServiceError> {
+    let stale = db_call(db_path, move |connection| {
+        Ok(storage::stale_result_listing_ids(connection, run_id)?)
+    })
+    .await?;
+    if stale.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stale_set: HashSet<i64> = stale.iter().copied().collect();
+    let snapshots = db_call(db_path, |connection| {
+        Ok(storage::market_observation_snapshots(connection)?)
+    })
+    .await?;
+    let index = crate::market::MarketIndex::from_snapshots(&snapshots);
+    let items = db_call(db_path, move |connection| {
+        Ok(storage::run_item_snapshots(connection, run_id)?)
+    })
+    .await?;
+    let mut ids = Vec::new();
+    for (listing_id, snapshot) in items {
+        if !stale_set.contains(&listing_id) {
+            continue;
+        }
+        let Ok(listing) = serde_json::from_str::<Listing>(&snapshot) else {
+            continue;
+        };
+        let assessment = index.assess(&listing, &config.city, listing.price_kzt, "observations");
+        let mut payload = payload_for(&listing, config);
+        crate::market::enrich_payload_with_market(&mut payload, &assessment);
+        let market_json =
+            serde_json::to_string(&assessment).expect("market assessment is serializable");
+        let payload_json = serde_json::to_string(&payload).expect("payload is serializable");
+        db_call(db_path, move |connection| {
+            storage::update_run_item_market_and_payload(
+                connection,
+                run_id,
+                listing_id,
+                &market_json,
+                &payload_json,
+            )?;
+            Ok(())
+        })
+        .await?;
+        ids.push(listing_id);
+    }
+    Ok(ids)
 }
 
 fn result_included(result: &str, config: &Config) -> Option<bool> {
@@ -1274,6 +1367,8 @@ pub struct WatchOptions {
     /// Saved next-cycle timestamp; a restored watch waits for it instead of
     /// running immediately.
     pub resume_next_cycle_at: Option<String>,
+    /// Allows automatic market refreshes during watch cycles.
+    pub auto_market_refresh: bool,
 }
 
 impl Default for WatchOptions {
@@ -1285,6 +1380,7 @@ impl Default for WatchOptions {
             use_ai: true,
             initial_run_id: None,
             resume_next_cycle_at: None,
+            auto_market_refresh: false,
         }
     }
 }
@@ -1497,6 +1593,7 @@ async fn watch_loop(
         request.run_id = run_id;
         request.keep_open = true;
         request.skip_known = true;
+        request.auto_market_refresh = options.auto_market_refresh;
         request.stop = stop.clone();
         request.owner_user_id = owner_user_id;
         let outcome = run_scan(
@@ -1607,7 +1704,7 @@ async fn resume_with_exemptions(
 ) -> Result<(bool, Option<String>), ServiceError> {
     let progress = progress.unwrap_or_else(no_progress);
     let _lock = ScanLock::acquire(&db_path.parent().unwrap_or(Path::new(".")).join("scan.lock"))?;
-    let (config, ids, owner_user_id) = db_call(&db_path, move |connection| {
+    let (config, owner_user_id) = db_call(&db_path, move |connection| {
         let run = storage::find_run(connection, run_id)?
             .ok_or_else(|| ServiceError::Message("Запуск не найден".into()))?;
         let mut config = Config::from_profile_json(&run.profile).map_err(ServiceError::Message)?;
@@ -1623,16 +1720,23 @@ async fn resume_with_exemptions(
                 "Сервис модели ещё ограничивает запросы".into(),
             ));
         }
+        Ok((config, run.owner_user_id))
+    })
+    .await?;
+    let stale_ids = rebuild_stale_items(&db_path, run_id, &config).await?;
+    let has_stale = !stale_ids.is_empty();
+    let mut ids = db_call(&db_path, move |connection| {
         let ids = storage::pending_listing_ids(connection, run_id)?;
-        if ids.is_empty() {
+        if ids.is_empty() && !has_stale {
             return Err(ServiceError::Message(
                 "В очереди этого запуска нет объявлений".into(),
             ));
         }
         storage::reset_run_for_resume(connection, run_id)?;
-        Ok((config, ids, run.owner_user_id))
+        Ok(ids)
     })
     .await?;
+    ids.extend(stale_ids);
     progress(Progress {
         phase: Some("analyzing".into()),
         run_id: Some(run_id),
@@ -1782,6 +1886,11 @@ mod tests {
                     Ok(Analysis {
                         score: 8,
                         confidence: Some(8),
+                        requirements_score: None,
+                        condition_score: None,
+                        trust_score: None,
+                        price_score: None,
+                        risk_score: None,
                         summary: "Проверить".into(),
                         pros: vec![],
                         risks: vec![],
@@ -1827,32 +1936,78 @@ mod tests {
         assert!(!limited.try_reserve(2));
     }
 
+    struct FixedCollector {
+        listing: Listing,
+    }
+
+    impl Collector for FixedCollector {
+        fn collect(
+            &self,
+            _config: Config,
+            _options: CollectOptions,
+            sink: mpsc::UnboundedSender<Collected>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SearchResult> + Send>> {
+            let _ = sink.send(Collected {
+                listing: self.listing.clone(),
+                reason: None,
+            });
+            Box::pin(async { SearchResult::default() })
+        }
+    }
+
     #[tokio::test]
     async fn market_anchor_is_computed_when_reference_is_missing() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("data/hunter.sqlite3");
         prepare_database(db_path.clone(), false).await.unwrap();
-        db_call(&db_path, move |connection| {
-            let run_id = storage::start_run(connection, &config(), None)?;
-            for index in 0..12 {
-                let listing = Listing {
-                    url: format!("https://www.olx.kz/d/obyavlenie/thinkpad-seed-ID{index}.html"),
-                    title: "ThinkPad T14".into(),
-                    price_kzt: Some(100_000 + index * 1000),
-                    city: Some("Алматы".into()),
-                    published_at: Some(Utc::now()),
-                    description: "Рабочий ноутбук".into(),
-                    ..Default::default()
-                };
-                storage::save_item(connection, run_id, &listing, None, None, None, false)?;
+        let attrs = serde_json::json!({
+            "state": "Б/у",
+            "capacity": "128 Гб",
+            "mobile_phone_manufacturer": "Samsung"
+        });
+        let attributes: std::collections::BTreeMap<String, Value> = attrs
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        db_call(&db_path, {
+            let attributes = attributes.clone();
+            move |connection| {
+                let run_id = storage::start_run(connection, &config(), None)?;
+                for index in 0..12 {
+                    let listing = Listing {
+                        url: format!("https://www.olx.kz/d/obyavlenie/s24-seed-ID{index}.html"),
+                        title: "Samsung Galaxy S24 128GB".into(),
+                        price_kzt: Some(100_000 + index * 1000),
+                        city: Some("Алматы".into()),
+                        published_at: Some(Utc::now()),
+                        description: "Телефон в хорошем состоянии".into(),
+                        attributes: attributes.clone(),
+                        ..Default::default()
+                    };
+                    storage::save_item(connection, run_id, &listing, None, None, None, false)?;
+                    if let Some(row) = crate::market::observation_row_from_listing(&listing, "olx")
+                    {
+                        storage::upsert_market_observation(connection, &row)?;
+                    }
+                }
+                Ok(())
             }
-            Ok(())
         })
         .await
         .unwrap();
-        let collector = Arc::new(MockCollector {
-            calls: AtomicUsize::new(0),
-            seen_known: Mutex::new(Vec::new()),
+        let collector = Arc::new(FixedCollector {
+            listing: Listing {
+                url: "https://www.olx.kz/d/obyavlenie/target-ID999.html".into(),
+                title: "Samsung Galaxy S24 128GB".into(),
+                price_kzt: Some(170_000),
+                city: Some("Алматы".into()),
+                published_at: Some(Utc::now()),
+                description: "Телефон в хорошем состоянии".into(),
+                attributes,
+                ..Default::default()
+            },
         });
         let analyser = analyser();
         let mut request = ScanRequest::new(config(), db_path);
@@ -1861,9 +2016,11 @@ mod tests {
             .await
             .unwrap();
         let payload = analyser.last_payload.lock().unwrap().clone().unwrap();
-        assert_eq!(payload["criteria"]["market_scope"], "city");
+        assert_eq!(payload["criteria"]["market_scope"], "model_memory_city");
         assert_eq!(payload["criteria"]["market_price_kzt"], 105_500);
         assert_eq!(payload["criteria"]["market_sample"], 12);
+        assert_eq!(payload["criteria"]["market_status"], "ok");
+        assert_eq!(payload["criteria"]["reference_price_kzt"], Value::Null);
     }
     #[tokio::test]
     async fn generic_query_auto_selects_a_category() {
@@ -2156,6 +2313,7 @@ mod tests {
                     use_ai: true,
                     initial_run_id: None,
                     resume_next_cycle_at: None,
+                    auto_market_refresh: false,
                 },
                 Some(owner),
             ))
@@ -2412,6 +2570,11 @@ mod tests {
                     Ok(Analysis {
                         score: 8,
                         confidence: Some(8),
+                        requirements_score: None,
+                        condition_score: None,
+                        trust_score: None,
+                        price_score: None,
+                        risk_score: None,
                         summary: "ok".into(),
                         pros: vec![],
                         risks: vec![],
@@ -2523,6 +2686,11 @@ mod tests {
                     Ok(Analysis {
                         score: 8,
                         confidence: Some(8),
+                        requirements_score: None,
+                        condition_score: None,
+                        trust_score: None,
+                        price_score: None,
+                        risk_score: None,
                         summary: "ok".into(),
                         pros: vec![],
                         risks: vec![],
