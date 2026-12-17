@@ -504,7 +504,7 @@ fn migration_v16_preserves_user_data_and_marks_old_ai_stale() {
     }
     initialize(&path).unwrap();
     let connection = connect(&path).unwrap();
-    assert_eq!(schema_version(&connection).unwrap(), 16);
+    assert_eq!(schema_version(&connection).unwrap(), SCHEMA_VERSION);
     for (table, expected) in [
         ("runs", 1i64),
         ("run_items", 1),

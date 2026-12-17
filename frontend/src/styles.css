@@ -1,6 +1,7 @@
 @import "@fontsource-variable/golos-text";
 @import "./sheets.css";
 @import "./detail.css";
+@import "./pets.css";
 
 :root {
   color-scheme: light;
@@ -112,8 +113,12 @@ button:active, .btn:active { background-color: var(--tint); }
 .catalog { min-width: 0; background: var(--surface); }
 .app-header { padding: 15px var(--side) 0; }
 .head-row, .utilities, .nav-inner, .watch-bar, .progress, .toolbar, .tabs, .search-box, .history-open, .notice, .toast { display: flex; align-items: center; }
-.head-row { gap: 6px; }
-.utilities { flex: none; margin: 0 -10px 0 auto; }
+.head-row { gap: 6px; flex-wrap: wrap; }
+.utilities { flex: none; margin: 0 -10px 0 auto; order: 2; }
+@media (min-width: 680px) {
+  .head-row { flex-wrap: nowrap; }
+  .utilities { order: 3; margin-left: 0; }
+}
 .utilities .icon-btn { color: var(--text); }
 .profile-card, .past-title { text-align: left; min-width: 0; }
 h1 { font-size: 25px; line-height: 1.22; font-weight: 720; letter-spacing: -.038em; }

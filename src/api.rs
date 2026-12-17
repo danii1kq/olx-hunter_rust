@@ -339,6 +339,11 @@ pub fn create_app_with_state(options: AppOptions) -> (Router, AppState) {
         .route("/api/access/revoke", post(access_revoke))
         .route("/api/profiles", get(list_profiles).post(save_profile))
         .route("/api/profiles/{profile_id}", delete(delete_profile))
+        .route("/api/pets/search", post(pet_search))
+        .route("/api/pets/search/{search_id}", get(pet_search_status))
+        .route("/api/pets/{card_id}", get(pet_card))
+        .route("/api/pets/{card_id}/favorite", post(pet_favorite))
+        .route("/api/pets/{card_id}/hide", post(pet_hide))
         .route("/api/stats", get(owner_stats))
         .route("/api/admin/stats", get(admin_stats))
         .route("/", get(index))
@@ -733,6 +738,132 @@ fn require_admin(
             StatusCode::FORBIDDEN,
             "Требуется доступ владельца",
         )),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct PetMarkUpdate {
+    favorite: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct PetHideUpdate {
+    hidden: Option<bool>,
+}
+
+fn pet_search_owner(
+    state: &AppState,
+    context: &Option<axum::Extension<TelegramContext>>,
+) -> i64 {
+    request_owner(state, context).unwrap_or(0)
+}
+
+fn pet_search_error(error: crate::pet_search::PetSearchError) -> ApiError {
+    use crate::pet_search::PetSearchError;
+    match error {
+        PetSearchError::Invalid(message) => ApiError::bad_request(message),
+        PetSearchError::Collector(message) => {
+            ApiError::new(StatusCode::BAD_GATEWAY, message)
+        }
+        PetSearchError::Database(message) => {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+        }
+    }
+}
+
+async fn pet_search(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+    Json(filters): Json<crate::pet::PetFilters>,
+) -> Result<Json<crate::pet_search::PetSearchResponse>, ApiError> {
+    let owner = pet_search_owner(&state, &context);
+    let response = crate::pet_search::search_pets(
+        state.db_path.clone(),
+        state.collector.clone(),
+        owner,
+        filters,
+    )
+    .await
+    .map_err(pet_search_error)?;
+    Ok(Json(response))
+}
+
+async fn pet_search_status(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+    AxumPath(search_id): AxumPath<i64>,
+) -> Result<Json<crate::pet_search::PetSearchResponse>, ApiError> {
+    let owner = pet_search_owner(&state, &context);
+    let response = crate::pet_search::get_pet_search(&state.db_path, owner, search_id)
+        .await
+        .map_err(pet_search_error)?;
+    match response {
+        Some(response) => Ok(Json(response)),
+        None => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Поиск питомцев не найден",
+        )),
+    }
+}
+
+async fn pet_card(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+    AxumPath(card_id): AxumPath<i64>,
+) -> Result<Json<crate::pet_search::PetCardResponse>, ApiError> {
+    let owner = pet_search_owner(&state, &context);
+    let card = crate::pet_search::get_pet_card(&state.db_path, owner, card_id)
+        .await
+        .map_err(pet_search_error)?;
+    match card {
+        Some(card) => Ok(Json(card)),
+        None => Err(ApiError::new(StatusCode::NOT_FOUND, "Карточка питомца не найдена")),
+    }
+}
+
+async fn pet_favorite(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+    AxumPath(card_id): AxumPath<i64>,
+    Json(update): Json<PetMarkUpdate>,
+) -> Result<Json<Value>, ApiError> {
+    let owner = pet_search_owner(&state, &context);
+    let favorite = crate::pet_search::set_pet_mark(
+        &state.db_path,
+        owner,
+        card_id,
+        crate::pet_search::PetMarkKind::Favorite,
+        update.favorite,
+    )
+    .await
+    .map_err(pet_search_error)?;
+    match favorite {
+        Some(favorite) => Ok(Json(json!({"id": card_id, "favorite": favorite}))),
+        None => Err(ApiError::new(StatusCode::NOT_FOUND, "Карточка питомца не найдена")),
+    }
+}
+
+async fn pet_hide(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+    AxumPath(card_id): AxumPath<i64>,
+    Json(update): Json<PetHideUpdate>,
+) -> Result<Json<Value>, ApiError> {
+    let owner = pet_search_owner(&state, &context);
+    let hidden = crate::pet_search::set_pet_mark(
+        &state.db_path,
+        owner,
+        card_id,
+        crate::pet_search::PetMarkKind::Hidden,
+        update.hidden,
+    )
+    .await
+    .map_err(pet_search_error)?;
+    match hidden {
+        Some(hidden) => Ok(Json(json!({"id": card_id, "hidden": hidden}))),
+        None => Err(ApiError::new(StatusCode::NOT_FOUND, "Карточка питомца не найдена")),
     }
 }
 

@@ -549,9 +549,11 @@ async fn base_model_siblings_with_different_queries_do_not_share_cache_or_lock()
     )
     .await
     .unwrap();
-    let configs = collector.configs.lock().unwrap();
-    assert_eq!(configs.len(), 2, "both queries must reach OLX");
-    assert_ne!(configs[0].query, configs[1].query);
+    {
+        let configs = collector.configs.lock().unwrap();
+        assert_eq!(configs.len(), 2, "both queries must reach OLX");
+        assert_ne!(configs[0].query, configs[1].query);
+    }
     let cache_count: i64 = crate::service::db_call(&db, |connection| {
         Ok(connection.query_row("SELECT count(*) FROM market_cache", [], |row| row.get(0))?)
     })

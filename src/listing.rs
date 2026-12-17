@@ -56,6 +56,43 @@ pub fn olx_id(url: &str) -> Option<String> {
         .map(|captures| captures[1].to_string())
 }
 
+/// How the OLX price is expressed. Goods search keeps using `price_kzt`;
+/// pet adoption additionally distinguishes free, fixed, negotiable and
+/// exchange offers without treating an unknown price as free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PriceType {
+    Free,
+    Fixed,
+    Negotiable,
+    Exchange,
+    #[default]
+    Unknown,
+}
+
+impl PriceType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Free => "free",
+            Self::Fixed => "fixed",
+            Self::Negotiable => "negotiable",
+            Self::Exchange => "exchange",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_lowercase().as_str() {
+            "free" | "бесплатно" => Some(Self::Free),
+            "fixed" | "price" | "фиксированная" => Some(Self::Fixed),
+            "negotiable" | "arranged" | "договорная" | "торг" => Some(Self::Negotiable),
+            "exchange" | "обмен" => Some(Self::Exchange),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+
 /// A normalized OLX advertisement.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Listing {
@@ -64,9 +101,20 @@ pub struct Listing {
     #[serde(default)]
     pub price_kzt: Option<i64>,
     #[serde(default)]
+    pub price_type: PriceType,
+    #[serde(default)]
     pub city: Option<String>,
+    /// OLX district/city area when the feed reports one.
+    #[serde(default)]
+    pub district: Option<String>,
     #[serde(default)]
     pub published_at: Option<DateTime<Utc>>,
+    /// True publication time (`created_time` on OLX).
+    #[serde(default)]
+    pub created_at: Option<DateTime<Utc>>,
+    /// Last bump time (`pushup_time`/`last_refresh_time` on OLX).
+    #[serde(default)]
+    pub bumped_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
@@ -111,18 +159,42 @@ impl Listing {
         if title.chars().count() > 500 {
             return Err("title длиннее 500 символов".into());
         }
+        let price_type = match object.get("price_type") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let text = value
+                    .as_str()
+                    .ok_or("price_type должен быть строкой")?;
+                Some(
+                    PriceType::parse(text)
+                        .ok_or("price_type должен быть free, fixed, negotiable, exchange или unknown")?,
+                )
+            }
+        };
         let price_kzt = match object.get("price_kzt") {
             None | Some(Value::Null) => None,
             Some(value) => match value.as_i64() {
+                Some(0) if price_type == Some(PriceType::Free) => Some(0),
                 Some(price) if price > 0 => Some(price),
                 _ => return Err("price_kzt должен быть положительным целым".into()),
             },
         };
+        let price_type = price_type.unwrap_or(if price_kzt.is_some_and(|price| price > 0) {
+            PriceType::Fixed
+        } else {
+            PriceType::Unknown
+        });
         let city = object
             .get("city")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|city| !city.is_empty())
+            .map(str::to_string);
+        let district = object
+            .get("district")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|district| !district.is_empty())
             .map(str::to_string);
         let published_at = match object.get("published_at") {
             None | Some(Value::Null) => None,
@@ -130,6 +202,24 @@ impl Listing {
                 let text = value
                     .as_str()
                     .ok_or("published_at должен быть строкой ISO 8601")?;
+                Some(parse_rfc3339(text)?)
+            }
+        };
+        let created_at = match object.get("created_at") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let text = value
+                    .as_str()
+                    .ok_or("created_at должен быть строкой ISO 8601")?;
+                Some(parse_rfc3339(text)?)
+            }
+        };
+        let bumped_at = match object.get("bumped_at") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let text = value
+                    .as_str()
+                    .ok_or("bumped_at должен быть строкой ISO 8601")?;
                 Some(parse_rfc3339(text)?)
             }
         };
@@ -213,8 +303,12 @@ impl Listing {
             url,
             title: title.to_string(),
             price_kzt,
+            price_type,
             city,
+            district,
             published_at,
+            created_at,
+            bumped_at,
             description,
             attributes,
             image_url,

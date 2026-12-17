@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::listing::{Listing, olx_id};
 use sha2::{Digest, Sha256};
 
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 
 #[derive(Debug, Clone, Default)]
 struct ProductColumns {
@@ -601,6 +601,90 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
             "CREATE INDEX IF NOT EXISTS market_jobs_dedupe ON market_jobs(dedupe_key, status)",
             [],
         )?;
+        if version < 17 {
+            // v17: independent pet-adoption searches/cards/marks. Pet data
+            // never enters market_observations or market_jobs and survives
+            // goods pipeline migrations unchanged.
+            transaction.execute(
+                "CREATE TABLE IF NOT EXISTS pet_searches (
+                    id INTEGER PRIMARY KEY,
+                    owner_user_id INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    profile TEXT NOT NULL,
+                    stats_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'completed',
+                    found INTEGER NOT NULL DEFAULT 0,
+                    error TEXT
+                )",
+                [],
+            )?;
+            transaction.execute(
+                "CREATE INDEX IF NOT EXISTS pet_searches_owner
+                 ON pet_searches(owner_user_id, created_at DESC)",
+                [],
+            )?;
+            transaction.execute(
+                "CREATE TABLE IF NOT EXISTS pet_cards (
+                    id INTEGER PRIMARY KEY,
+                    owner_user_id INTEGER NOT NULL DEFAULT 0,
+                    olx_id TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    price_type TEXT NOT NULL DEFAULT 'unknown',
+                    price_kzt INTEGER,
+                    city TEXT,
+                    district TEXT,
+                    created_at TEXT,
+                    bumped_at TEXT,
+                    image_url TEXT,
+                    photos_json TEXT NOT NULL DEFAULT '[]',
+                    attributes_json TEXT NOT NULL DEFAULT '{}',
+                    seller_id TEXT,
+                    listing_json TEXT NOT NULL,
+                    profile_json TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    reasons_json TEXT NOT NULL DEFAULT '[]',
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    UNIQUE (owner_user_id, olx_id)
+                )",
+                [],
+            )?;
+            transaction.execute(
+                "CREATE INDEX IF NOT EXISTS pet_cards_owner_expiry
+                 ON pet_cards(owner_user_id, expires_at)",
+                [],
+            )?;
+            transaction.execute(
+                "CREATE TABLE IF NOT EXISTS pet_search_cards (
+                    search_id INTEGER NOT NULL REFERENCES pet_searches(id) ON DELETE CASCADE,
+                    card_id INTEGER NOT NULL REFERENCES pet_cards(id) ON DELETE CASCADE,
+                    decision TEXT NOT NULL,
+                    rank INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (search_id, card_id)
+                )",
+                [],
+            )?;
+            transaction.execute(
+                "CREATE INDEX IF NOT EXISTS pet_search_cards_order
+                 ON pet_search_cards(search_id, decision, rank)",
+                [],
+            )?;
+            transaction.execute(
+                "CREATE TABLE IF NOT EXISTS pet_marks (
+                    owner_user_id INTEGER NOT NULL,
+                    card_id INTEGER NOT NULL REFERENCES pet_cards(id) ON DELETE CASCADE,
+                    favorite INTEGER NOT NULL DEFAULT 0,
+                    hidden INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (owner_user_id, card_id)
+                )",
+                [],
+            )?;
+        }
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         transaction.commit()?;
     }
@@ -4971,7 +5055,7 @@ mod tests {
         }
         initialize(&path).unwrap();
         let mut connection = connect(&path).unwrap();
-        assert_eq!(schema_version(&connection).unwrap(), 16);
+        assert_eq!(schema_version(&connection).unwrap(), SCHEMA_VERSION);
         crate::market::ensure_market_backfill(&mut connection).unwrap();
         let counts = |table: &str| -> i64 {
             connection
@@ -5075,7 +5159,7 @@ mod tests {
         }
         initialize(&path).unwrap();
         let connection = connect(&path).unwrap();
-        assert_eq!(schema_version(&connection).unwrap(), 16);
+        assert_eq!(schema_version(&connection).unwrap(), SCHEMA_VERSION);
         let stale: i64 = connection
             .query_row("SELECT result_stale FROM run_items", [], |row| row.get(0))
             .unwrap();

@@ -76,12 +76,39 @@ fn default_workers() -> u32 {
     8
 }
 
+/// Top-level search mode. Goods mode keeps the existing electronics/items
+/// pipeline; pet adoption mode has its own independent one-off search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchMode {
+    #[default]
+    Goods,
+    PetAdoption,
+}
+
+impl SearchMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Goods => "goods",
+            Self::PetAdoption => "pet_adoption",
+        }
+    }
+}
+
 /// One search profile: what to look for and how much crawling is allowed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub query: String,
     pub city: String,
+    /// Optional OLX city id; pets use 1 for Almaty even when the visible
+    /// listing location is spelled differently.
+    #[serde(default)]
+    pub city_id: Option<i64>,
+    /// Search mode (`goods` or `pet_adoption`). Existing profiles default to
+    /// goods when the field is absent.
+    #[serde(default)]
+    pub mode: SearchMode,
     /// Optional upper price bound in tenge; `None` means no limit.
     #[serde(default)]
     pub max_price_kzt: Option<i64>,
@@ -203,6 +230,11 @@ impl Config {
         {
             return Err("category_id должен быть положительным".into());
         }
+        if let Some(city_id) = self.city_id
+            && city_id <= 0
+        {
+            return Err("city_id должен быть положительным".into());
+        }
         if !(0.0..=10.0).contains(&self.request_delay_seconds) {
             return Err("request_delay_seconds должен быть от 0 до 10".into());
         }
@@ -269,10 +301,39 @@ impl Config {
         config.condition = None;
         config.reference_price_kzt = None;
         config.category_id = category_id.filter(|id| *id > 0);
+        config.city_id = None;
+        config.mode = SearchMode::Goods;
         config.request_delay_seconds = 0.3;
         let pages = crate::market::refresh_pages_limit();
         config.max_pages = pages;
         config.max_navigations = pages;
+        config.watch_interval_seconds = 120;
+        config
+    }
+
+    /// Category-only OLX collection profile for one pet-adoption source:
+    /// Almaty city id 1, at most four pages, no user price/keyword filters.
+    pub fn pet_category_search(category_id: i64, category_name: &str) -> Self {
+        let mut config = Config::from_toml("query = \"pets\"\ncity = \"Алматы\"\n")
+            .expect("minimal pet profile is valid");
+        config.query = category_name.to_string();
+        config.city = "Алматы".into();
+        config.city_id = Some(1);
+        config.mode = SearchMode::PetAdoption;
+        config.max_price_kzt = None;
+        config.min_price_kzt = None;
+        config.max_age_hours = 168;
+        config.min_score = 1;
+        config.desired.clear();
+        config.red_flags.clear();
+        config.required_keywords.clear();
+        config.excluded_keywords.clear();
+        config.condition = None;
+        config.reference_price_kzt = None;
+        config.category_id = Some(category_id);
+        config.request_delay_seconds = 0.2;
+        config.max_pages = crate::pet::PET_PAGE_LIMIT;
+        config.max_navigations = crate::pet::PET_PAGE_LIMIT;
         config.watch_interval_seconds = 120;
         config
     }
@@ -363,5 +424,23 @@ mod tests {
         let config = Config::from_toml(MINIMAL).unwrap();
         let restored = Config::from_profile_json(&config.to_profile_json()).unwrap();
         assert_eq!(config, restored);
+    }
+
+    #[test]
+    fn pet_category_config_uses_almaty_city_id_and_four_pages() {
+        let config = Config::pet_category_search(256, "Животные даром");
+        assert_eq!(config.city_id, Some(1));
+        assert_eq!(config.city, "Алматы");
+        assert_eq!(config.mode, SearchMode::PetAdoption);
+        assert_eq!(config.category_id, Some(256));
+        assert_eq!(config.max_pages, crate::pet::PET_PAGE_LIMIT);
+        assert_eq!(config.max_navigations, crate::pet::PET_PAGE_LIMIT);
+        assert!(crate::categories::is_generic_query(&config.query, 256));
+        config.clone().validate().unwrap();
+        assert_eq!(
+            Config::from_toml(MINIMAL).unwrap().mode,
+            SearchMode::Goods
+        );
+        assert_eq!(Config::from_toml(MINIMAL).unwrap().city_id, None);
     }
 }

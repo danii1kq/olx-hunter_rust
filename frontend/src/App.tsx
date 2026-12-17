@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
-import { ArrowLeft, ArrowUp, Bookmark, ChevronDown, CircleAlert, History as HistoryIcon, Moon, Radar, RotateCcw, Settings2, Sun, X } from "lucide-react"
+import { ArrowLeft, ArrowUp, Bookmark, ChevronDown, CircleAlert, History as HistoryIcon, Moon, PawPrint, Radar, RotateCcw, Settings2, Sun, X } from "lucide-react"
 import { selectionFeedback, telegramBackButton, telegramInitData } from "./telegram"
 import { ListingCards, ListingDetail, ListingSkeletons } from "./components/Listings"
 import { ResultFilters } from "./components/ResultFilters"
@@ -7,6 +7,7 @@ import { Settings } from "./components/Settings"
 import { CatalogTools, EmptyCatalog } from "./components/CatalogTools"
 import { History, RunIssues, RunSummary } from "./components/History"
 import { WatchBar, WatchPanel } from "./components/Watch"
+import { PetMode } from "./components/PetMode"
 import { useSession } from "./hooks/useSession"
 import { useProfiles } from "./hooks/useProfiles"
 import { useCatalog } from "./hooks/useCatalog"
@@ -38,9 +39,12 @@ export default function App() {
   const monitor = useMonitor(request, token)
   const { watch, watching, job, latest, runs, busy } = monitor
   const [page, setPage] = useState<Page>("listings")
+  const [mode, setMode] = useState<"goods" | "pet_adoption">("goods")
+  const [petDetailOpen, setPetDetailOpen] = useState(false)
   const [historyRun, setHistoryRun] = useState<Run | null>(null)
   const scope = historyRun ? "run-" + historyRun.id : page
   const home = scope === "listings"
+  const petMode = home && mode === "pet_adoption"
   const run = historyRun ? (job.run?.id === historyRun.id ? job.run : runs.find(r => r.id === historyRun.id) ?? historyRun) : home ? latest : null
   const [panel, setPanel] = useState<Panel>(null)
   const [fullscreen, setFullscreen] = useState(false)
@@ -89,12 +93,13 @@ export default function App() {
   // Telegram can send the next Back event immediately after navigation.
   // Update the callback before paint without detaching it on each poll.
   const backAction = useRef<() => void>(() => {})
-  const modalOpen = !!(panel || fullscreen || (selected && !wide) || settingsOpen)
-  const canGoBack = !sessionExpired && (modalOpen || !home || searchOpen || hasSearch)
+  const modalOpen = !!(panel || fullscreen || (selected && !wide) || settingsOpen || petDetailOpen)
+  const canGoBack = !sessionExpired && (modalOpen || !home || mode !== "goods" || searchOpen || hasSearch)
   useLayoutEffect(() => {
     backAction.current = () => {
       if (modalOpen) document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
       else if (searchOpen || hasSearch) { setSearchOpen(false); catalog.update({ search: "" }) }
+      else if (mode === "pet_adoption") setMode("goods")
       else navigate(historyRun ? "history" : "listings")
     }
   })
@@ -173,15 +178,15 @@ export default function App() {
   const showPast = home && !monitor.running && !watching && run && profile &&
     (run.profile.query !== profile.query || run.profile.city !== profile.city || run.profile.min_price_kzt !== profile.min_price_kzt ||
       run.profile.max_price_kzt !== profile.max_price_kzt || run.profile.category_id !== profile.category_id)
-  const detail = wide ? catalog.items.find(item => item.id === selected?.id && item.run_id === selected?.run_id) ?? catalog.items[0] : selected
-  const showDetail = !!detail && page !== "history"
+  const detail = petMode ? null : wide ? catalog.items.find(item => item.id === selected?.id && item.run_id === selected?.run_id) ?? catalog.items[0] : selected
+  const showDetail = !petMode && !!detail && page !== "history"
   const showIssue = monitor.statusIssue || monitor.historyIssue
   return <div className="app">
     <nav className="bottom-nav" aria-label="Основная навигация">
       <div className="nav-inner">
         <div className="wordmark"><Radar />OLX Hunter</div>
         {nav.map(({ id, name, Icon }) => <button key={id} aria-current={(historyRun ? "history" : page) === id ? "page" : undefined}
-          onClick={() => { if (page === id && !historyRun) window.scrollTo(0, 0); else navigate(id) }}>
+          onClick={() => { if (page === id && !historyRun && mode === "goods") window.scrollTo(0, 0); else { setMode("goods"); navigate(id) } }}>
           <Icon size={22} strokeWidth={1.9} /><span>{name}</span>
         </button>)}
       </div>
@@ -191,30 +196,42 @@ export default function App() {
       <div className="catalog">
         <header className="app-header">
           <div className="head-row">
-            {home ? <button className="profile-card" aria-label="Выбрать профиль поиска" onClick={e => open("profiles", e.currentTarget)}>
-              <h1><span>{profile?.query || "Мой поиск"}</span><ChevronDown size={20} /></h1>
-              {profile && <span className="subtitle">{profile.city} · {priceRange(profile.min_price_kzt, profile.max_price_kzt)}</span>}
-            </button> : historyRun ? <>
-              <button className="icon-btn" aria-label="К истории" onClick={() => navigate("history")}><ArrowLeft /></button>
-              <div className="past-title"><h1>{historyRun.profile.query}</h1>
-              <span className="subtitle">{historyRun.profile.city} · {new Date(historyRun.started_at).toLocaleDateString("ru-RU")}</span></div>
-            </> : <h1>{page === "favorites" ? "Избранное" : "История"}</h1>}
+            {petMode ? <div className="pet-header-title"><h1>Питомцы</h1><span className="subtitle">Бесплатные кошки · Алматы</span></div>
+              : home ? <button className="profile-card" aria-label="Выбрать профиль поиска" onClick={e => open("profiles", e.currentTarget)}>
+                <h1><span>{profile?.query || "Мой поиск"}</span><ChevronDown size={20} /></h1>
+                {profile && <span className="subtitle">{profile.city} · {priceRange(profile.min_price_kzt, profile.max_price_kzt)}</span>}
+              </button> : historyRun ? <>
+                <button className="icon-btn" aria-label="К истории" onClick={() => navigate("history")}><ArrowLeft /></button>
+                <div className="past-title"><h1>{historyRun.profile.query}</h1>
+                <span className="subtitle">{historyRun.profile.city} · {new Date(historyRun.started_at).toLocaleDateString("ru-RU")}</span></div>
+              </> : <h1>{page === "favorites" ? "Избранное" : "История"}</h1>}
+            {home && <div className="mode-switch" role="tablist" aria-label="Режим поиска">
+              <button type="button" role="tab" aria-pressed={mode === "goods"} aria-selected={mode === "goods"}
+                onClick={() => { setMode("goods"); setSelected(null); window.scrollTo(0, 0) }}>
+                <Radar size={17} />Товары
+              </button>
+              <button type="button" role="tab" aria-pressed={mode === "pet_adoption"} aria-selected={mode === "pet_adoption"}
+                onClick={() => { setMode("pet_adoption"); setSelected(null); setSearchOpen(false); window.scrollTo(0, 0) }}>
+                <PawPrint size={17} />Питомцы
+              </button>
+            </div>}
             <div className="utilities">
               <button className="icon-btn" onClick={toggleTheme} aria-label={theme === "dark" ? "Светлая тема" : "Тёмная тема"}>
                 {theme === "dark" ? <Sun size={20} /> : <Moon size={20} />}</button>
               <button className="icon-btn" aria-label="Настройки поиска" onClick={e => open("settings", e.currentTarget)}><Settings2 size={22} /></button>
             </div>
           </div>
-          {home && <WatchBar monitor={monitor} start={observe => void act(observe ? "watch" : "scan")} open={target => open("watch", target)} />}
+          {home && mode === "goods" && <WatchBar monitor={monitor} start={observe => void act(observe ? "watch" : "scan")} open={target => open("watch", target)} />}
           {historyRun && run && <RunSummary run={run} telegram={telegram} exporting={exporting} send={() => void exportRun(run.id)} />}
         </header>
 
         {showIssue && <Retry text={monitor.statusIssue ? "Не удалось обновить статус поиска." : "Не удалось загрузить историю."} retry={monitor.refresh} />}
-        {home && !monitor.running && job.error && job.error !== run?.collection_error && job.error !== run?.analysis_error &&
+        {!petMode && home && !monitor.running && job.error && job.error !== run?.collection_error && job.error !== run?.analysis_error &&
           <p className="notice notice-error" role="alert">{job.error}</p>}
-        {run && <RunIssues run={run} busy={busy} resume={retry => void act("resume", retry)} />}
-        {showPast && <p className="previous">Результаты прошлого поиска · {run.profile.query}, {run.profile.city}</p>}
-        {page === "history" ?
+        {!petMode && run && <RunIssues run={run} busy={busy} resume={retry => void act("resume", retry)} />}
+        {!petMode && showPast && <p className="previous">Результаты прошлого поиска · {run.profile.query}, {run.profile.city}</p>}
+        {petMode ? <PetMode request={request} token={token} onDetailChange={setPetDetailOpen} />
+          : page === "history" ?
           <History runs={runs} owner={monitor.owner} loading={monitor.loading} open={id => navigate("listings", runs.find(entry => entry.id === id)!)} />
           : <>
             {catalog.hasPath && <CatalogTools key={scope} catalog={catalog} open={target => open("filters", target)}

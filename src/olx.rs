@@ -178,6 +178,7 @@ trait PageFetcher: Send + Sync {
         &'a self,
         query: Option<&'a str>,
         category_id: Option<i64>,
+        city_id: Option<i64>,
         offset: usize,
     ) -> Pin<Box<dyn Future<Output = PageOutcome> + Send + 'a>>;
 }
@@ -193,6 +194,7 @@ impl PageFetcher for HttpPageFetcher {
         &'a self,
         query: Option<&'a str>,
         category_id: Option<i64>,
+        city_id: Option<i64>,
         offset: usize,
     ) -> Pin<Box<dyn Future<Output = PageOutcome> + Send + 'a>> {
         Box::pin(async move {
@@ -202,6 +204,7 @@ impl PageFetcher for HttpPageFetcher {
                 &self.api_root,
                 query,
                 category_id,
+                city_id,
                 offset,
             )
             .await
@@ -236,6 +239,7 @@ async fn fetch_page(
     api_root: &str,
     query: Option<&str>,
     category_id: Option<i64>,
+    city_id: Option<i64>,
     offset: usize,
 ) -> PageOutcome {
     let mut params: Vec<(&str, String)> = vec![
@@ -247,6 +251,9 @@ async fn fetch_page(
     }
     if let Some(category_id) = category_id {
         params.push(("category_id", category_id.to_string()));
+    }
+    if let Some(city_id) = city_id {
+        params.push(("city_id", city_id.to_string()));
     }
     let mut last_error = None;
     for attempt in 0..3u32 {
@@ -381,6 +388,10 @@ async fn collect_with(
     let mut empty_batches = 0usize;
     let max_pages = config.max_pages as usize;
     let max_navigations = config.max_navigations as usize;
+    // Pet adoption collection is raw category browsing: city, price,
+    // freshness and condition rules are applied by the pet classifier, not
+    // by the goods pre-filter.
+    let pet_mode = config.mode == crate::config::SearchMode::PetAdoption;
     // A generic query naming the selected category itself ("телефон" in
     // "Мобильные телефоны") browses the category feed: full-text search
     // would miss listings that never spell the word out in the title.
@@ -413,7 +424,14 @@ async fn collect_with(
         let batch_start_fresh = fresh_selected;
         let requests = requested
             .iter()
-            .map(|request_offset| fetcher.fetch(search_query, config.category_id, *request_offset));
+            .map(|request_offset| {
+                fetcher.fetch(
+                    search_query,
+                    config.category_id,
+                    config.city_id,
+                    *request_offset,
+                )
+            });
         let responses = join_all(requests).await;
         navigations += responses.len();
         let mut batch_has_offers = false;
@@ -442,7 +460,7 @@ async fn collect_with(
                 match offer_to_listing(
                     &offer,
                     config.query.as_str(),
-                    category_only || options.market_mode,
+                    category_only || options.market_mode || pet_mode,
                     started_at,
                 ) {
                     Ok(Some(listing)) => {
@@ -458,6 +476,7 @@ async fn collect_with(
                             continue;
                         }
                         if !options.market_mode
+                            && !pet_mode
                             && let Some(reason) = filter_reason(
                                 &listing,
                                 &config,
@@ -563,7 +582,7 @@ fn offer_to_listing(
     if url.is_empty() || title.is_empty() || (!category_only && !matches_query(title, query)) {
         return Ok(None);
     }
-    let price_kzt = offer_price(object.get("params"));
+    let (price_kzt, price_type) = offer_price(object.get("params"));
     let city = object
         .get("location")
         .and_then(|location| location.get("city"))
@@ -571,14 +590,32 @@ fn offer_to_listing(
         .and_then(Value::as_str)
         .map(|city| city.trim().to_string())
         .filter(|city| !city.is_empty());
+    let district = object
+        .get("location")
+        .and_then(|location| location.get("district"))
+        .and_then(|district| district.get("name"))
+        .and_then(Value::as_str)
+        .map(|district| district.trim().to_string())
+        .filter(|district| !district.is_empty());
     // The visible card date on OLX is the last bump/refresh, not the creation
-    // date, so freshness filters must use the same source.
-    let published_at = object
+    // date. Keep both: goods freshness uses `published_at` as before, while
+    // pet adoption freshness uses the true publication date.
+    let created_at = object
+        .get("created_time")
+        .and_then(Value::as_str)
+        .and_then(sane_offer_date);
+    let bump_raw = object
         .get("pushup_time")
         .and_then(Value::as_str)
-        .or_else(|| object.get("last_refresh_time").and_then(Value::as_str))
-        .or_else(|| object.get("created_time").and_then(Value::as_str))
-        .and_then(sane_offer_date);
+        .or_else(|| object.get("last_refresh_time").and_then(Value::as_str));
+    let bumped_at = bump_raw.and_then(sane_offer_date);
+    let published_at = if bump_raw.is_some() {
+        // Preserve the legacy goods freshness rule: an invalid bump date must
+        // not silently fall back to the older created_time.
+        bumped_at
+    } else {
+        created_at
+    };
     let description = object
         .get("description")
         .and_then(Value::as_str)
@@ -611,8 +648,12 @@ fn offer_to_listing(
         "url": url,
         "title": title,
         "price_kzt": price_kzt,
+        "price_type": price_type.as_str(),
         "city": city,
+        "district": district,
         "published_at": published_at.map(|date| date.to_rfc3339()),
+        "created_at": created_at.map(|date| date.to_rfc3339()),
+        "bumped_at": bumped_at.map(|date| date.to_rfc3339()),
         "description": description,
         "attributes": attributes,
         "image_url": image_url,
@@ -664,13 +705,18 @@ fn sane_offer_date(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     Some(date)
 }
 
-fn offer_price(params: Option<&Value>) -> Option<i64> {
-    let params = params?.as_array()?;
+fn offer_price(params: Option<&Value>) -> (Option<i64>, crate::listing::PriceType) {
+    use crate::listing::PriceType;
+    let Some(params) = params.and_then(Value::as_array) else {
+        return (None, PriceType::Unknown);
+    };
     for param in params {
         if param.get("key").and_then(Value::as_str) != Some("price") {
             continue;
         }
-        let value = param.get("value")?;
+        let Some(value) = param.get("value") else {
+            continue;
+        };
         let currency = value
             .get("currency")
             .and_then(Value::as_str)
@@ -678,18 +724,57 @@ fn offer_price(params: Option<&Value>) -> Option<i64> {
         // A structured price in another currency is not a tenge amount;
         // do not silently treat it as KZT. Missing currency is legacy KZT.
         if currency.as_deref().is_some_and(|code| code != "KZT") {
-            return None;
+            return (None, PriceType::Unknown);
         }
-        if let Some(price) = value.get("value").and_then(Value::as_i64)
-            && price > 0
-        {
-            return Some(price);
+        let raw_type = value
+            .get("type")
+            .and_then(Value::as_str)
+            .map(|text| text.trim().to_lowercase());
+        let numeric = value.get("value").and_then(Value::as_i64);
+        let price_type = match raw_type.as_deref() {
+            Some("free") => PriceType::Free,
+            Some("exchange") => PriceType::Exchange,
+            Some("arranged") | Some("negotiable") => PriceType::Negotiable,
+            Some("price") | Some("fixed") => {
+                if value
+                    .get("negotiable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    PriceType::Negotiable
+                } else {
+                    PriceType::Fixed
+                }
+            }
+            _ => PriceType::Unknown,
+        };
+        if price_type == PriceType::Free {
+            return (Some(0), PriceType::Free);
+        }
+        if let Some(price) = numeric.filter(|price| *price > 0) {
+            let kind = if price_type == PriceType::Unknown {
+                PriceType::Fixed
+            } else {
+                price_type
+            };
+            return (Some(price), kind);
+        }
+        if matches!(price_type, PriceType::Negotiable | PriceType::Exchange) {
+            return (None, price_type);
         }
         if let Some(label) = value.get("label").and_then(Value::as_str) {
-            return crate::listing::parse_price(label);
+            let lowered = label.to_lowercase();
+            if lowered.contains("бесплат") || lowered.contains("даром") || lowered.contains("безвозмезд")
+            {
+                return (Some(0), PriceType::Free);
+            }
+            if let Some(price) = crate::listing::parse_price(label) {
+                return (Some(price), PriceType::Fixed);
+            }
         }
+        return (None, price_type);
     }
-    None
+    (None, PriceType::Unknown)
 }
 
 fn offer_attributes(params: Option<&Value>) -> serde_json::Map<String, Value> {
@@ -775,6 +860,7 @@ mod tests {
             &'a self,
             _query: Option<&'a str>,
             _category_id: Option<i64>,
+            _city_id: Option<i64>,
             offset: usize,
         ) -> Pin<Box<dyn Future<Output = PageOutcome> + Send + 'a>> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -901,6 +987,125 @@ mod tests {
         let known = HashSet::from(["1".to_string()]);
         let (count, _) = run_canned(vec![page(0..50)], 10, known).await;
         assert_eq!(count, 49);
+    }
+
+    #[test]
+    fn free_price_and_publication_date_are_distinguished_from_bump_date() {
+        let mut free = offer();
+        free["title"] = Value::String("Красотка в добрые руки".into());
+        free["category"] = serde_json::json!({"id": 65});
+        free["created_time"] = Value::String("2026-12-10T10:00:00+05:00".into());
+        free["pushup_time"] = Value::String("2026-12-16T12:00:00+05:00".into());
+        free["last_refresh_time"] = Value::String("2026-12-16T12:00:00+05:00".into());
+        free["params"] = serde_json::json!([
+            {"key": "price", "value": {"value": 0, "type": "free", "currency": "KZT", "label": "Бесплатно"}},
+            {"key": "cat_breed", "value": {"label": "Домашняя"}}
+        ]);
+        free["location"] = serde_json::json!({
+            "city": {"name": "Алматы"},
+            "district": {"name": "Бостандыкский район"}
+        });
+        let listing = offer_to_listing(&free, "кошки", true, chrono::Utc::now())
+            .unwrap()
+            .expect("free pet listing");
+        assert_eq!(listing.price_type, crate::listing::PriceType::Free);
+        assert_eq!(listing.price_kzt, Some(0));
+        assert_eq!(listing.category_id, Some(65));
+        assert_eq!(listing.district.as_deref(), Some("Бостандыкский район"));
+        assert_eq!(
+            listing.created_at.unwrap().to_rfc3339(),
+            "2026-12-10T05:00:00+00:00"
+        );
+        assert_eq!(
+            listing.bumped_at.unwrap().to_rfc3339(),
+            "2026-12-16T07:00:00+00:00"
+        );
+        assert_eq!(
+            listing.published_at.unwrap().to_rfc3339(),
+            "2026-12-16T07:00:00+00:00",
+            "goods freshness keeps using the last bump"
+        );
+    }
+
+    #[test]
+    fn pet_category_search_uses_category_only_and_city_id() {
+        let config = crate::config::Config::pet_category_search(65, "Кошки");
+        assert!(crate::categories::is_generic_query(&config.query, 65));
+        assert_eq!(config.city_id, Some(1));
+        assert_eq!(config.max_pages, 4);
+        assert_eq!(config.max_navigations, 4);
+        assert_eq!(config.mode, crate::config::SearchMode::PetAdoption);
+        assert_eq!(config.category_id, Some(65));
+    }
+
+    type SeenPage = (Option<String>, Option<i64>, Option<i64>, usize);
+    struct RecordingFetcher {
+        seen: std::sync::Mutex<Vec<SeenPage>>,
+    }
+
+    impl PageFetcher for RecordingFetcher {
+        fn fetch<'a>(
+            &'a self,
+            query: Option<&'a str>,
+            category_id: Option<i64>,
+            city_id: Option<i64>,
+            offset: usize,
+        ) -> Pin<Box<dyn Future<Output = PageOutcome> + Send + 'a>> {
+            self.seen.lock().unwrap().push((
+                query.map(str::to_string),
+                category_id,
+                city_id,
+                offset,
+            ));
+            let mut pet = offer();
+            pet["title"] = Value::String("Красотка в добрые руки".into());
+            pet["params"] = serde_json::json!([
+                {"key": "price", "value": {"value": 0, "type": "free", "currency": "KZT", "label": "Бесплатно"}}
+            ]);
+            pet["location"] = serde_json::json!({"city": {"name": "Алматы"}});
+            Box::pin(async move {
+                PageOutcome {
+                    offers: vec![pet],
+                    error: None,
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn free_cat_titles_need_no_cat_word_and_pass_city_id() {
+        let fetcher = RecordingFetcher {
+            seen: std::sync::Mutex::new(Vec::new()),
+        };
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let result = collect_with(
+            &fetcher,
+            crate::config::Config::pet_category_search(65, "Кошки"),
+            CollectOptions {
+                limit: None,
+                known: HashSet::new(),
+                check_known: true,
+                market_mode: false,
+                observation_sink: None,
+                stop: CancellationToken::new(),
+            },
+            sender,
+        )
+        .await;
+        let mut listings = Vec::new();
+        while let Ok(collected) = receiver.try_recv() {
+            listings.push(collected.listing);
+        }
+        assert_eq!(listings.len(), 1);
+        assert_eq!(listings[0].title, "Красотка в добрые руки");
+        assert_eq!(listings[0].price_type, crate::listing::PriceType::Free);
+        let seen = fetcher.seen.lock().unwrap();
+        assert!(!seen.is_empty());
+        assert!(seen.iter().all(|(query, category, city, _)| {
+            query.is_none() && *category == Some(65) && *city == Some(1)
+        }));
+        assert_eq!(result.error, None);
+        assert!(result.pages <= 4);
     }
 
     #[test]

@@ -1,6 +1,8 @@
 ﻿export type Config = {
   query: string
   city: string
+  city_id?: number | null
+  mode?: "goods" | "pet_adoption"
   max_price_kzt: number | null
   min_price_kzt: number | null
   max_age_hours: number
@@ -184,10 +186,26 @@ export type ListingAnalysis = {
   assumptions?: string[]
 }
 
+export type ListingFields = {
+  url: string
+  title: string
+  price_kzt: number | null
+  price_type?: string
+  city: string | null
+  district?: string | null
+  published_at: string | null
+  created_at?: string | null
+  bumped_at?: string | null
+  description?: string
+  image_url?: string | null
+  photos?: string[] | null
+  attributes?: Record<string, string | number | boolean | null>
+}
+
 export type Listing = {
   id: number
   run_id: number
-  listing: { url: string; title: string; price_kzt: number | null; city: string | null; published_at: string | null; image_url?: string | null; photos?: string[] | null; attributes?: Record<string, string | number | boolean | null> }
+  listing: ListingFields
   analysis: ListingAnalysis | null
   favorite: boolean
   included: boolean
@@ -196,6 +214,98 @@ export type Listing = {
   price_drop_percent?: number | null
   is_new?: boolean
   analysis_stale?: boolean
+}
+
+export type FactState = "confirmed" | "denied" | "unknown"
+
+export type PetFact = {
+  state: FactState
+  value?: string | null
+  quote?: string | null
+}
+
+export type PetProfile = {
+  species: PetFact
+  name: PetFact
+  sex: PetFact
+  age: PetFact
+  age_months?: number | null
+  color: PetFact
+  breed: PetFact
+  litter_trained: PetFact
+  scratching_post: PetFact
+  neutered: PetFact
+  vaccinated: PetFact
+  parasites_treated: PetFact
+  passport: PetFact
+  temperament: PetFact
+  health: PetFact
+  food_care: PetFact
+  reason: PetFact
+  multiple_pets: PetFact
+  district: PetFact
+  handover: PetFact
+  delivery: PetFact
+  quotes?: { field: string; quote: string }[]
+  missing_info?: string[]
+}
+
+export type PetFilters = {
+  city: string
+  include_suburbs: boolean
+  species: string
+  sex: string | null
+  age_group: string | null
+  breed: string | null
+  price: string
+  require_litter_trained: boolean
+  require_neutered: boolean
+  require_vaccinated: boolean
+  max_age_days: number
+  notifications: boolean
+}
+
+export type PetCard = {
+  id: number
+  olx_id: string
+  listing: ListingFields & {
+    description: string
+    price_type: string
+    photos: string[]
+    attributes: Record<string, string | number | boolean | null>
+    category_id?: number | null
+  }
+  profile: PetProfile
+  decision: "suitable" | "clarify" | "excluded" | string
+  tab: string
+  reasons: string[]
+  favorite: boolean
+  hidden: boolean
+  first_seen_at: string
+  last_seen_at: string
+  expires_at: string
+}
+
+export type PetSearchCounts = {
+  found: number
+  fetched: number
+  duplicates: number
+  suitable: number
+  clarify: number
+  excluded: number
+  too_old: number
+  reasons?: Record<string, number>
+}
+
+export type PetSearchResponse = {
+  id: number
+  status: string
+  created_at: string
+  expires_at: string
+  filters: PetFilters
+  counts: PetSearchCounts
+  stats?: unknown
+  cards: PetCard[]
 }
 
 export type MarketWorkerStatus = {
@@ -316,6 +426,12 @@ export type OwnerStats = {
 }
 export type TelegramAuth = { token: string; user_id: number; access: boolean; is_admin: boolean }
 export type AccessUser = { user_id: number; chat_id: number; username: string | null; first_name: string | null; access: boolean; is_admin: boolean }
+
+export const defaultPetFilters: PetFilters = {
+  city: "Алматы", include_suburbs: false, species: "cat", sex: null, age_group: null, breed: null,
+  price: "free", require_litter_trained: true, require_neutered: false, require_vaccinated: false,
+  max_age_days: 7, notifications: false,
+}
 
 export const defaultConfig: Config = {
   query: "", city: "", min_price_kzt: null, max_price_kzt: 200000, max_age_hours: 72, min_score: 8,

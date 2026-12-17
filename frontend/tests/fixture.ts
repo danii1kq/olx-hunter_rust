@@ -1,5 +1,77 @@
 import type { Page } from "@playwright/test"
-import { defaultConfig, type Config, type Listing, type Run } from "../src/types"
+import { defaultConfig, defaultPetFilters, type Config, type Listing, type PetCard, type PetFact, type PetProfile, type PetSearchResponse, type Run } from "../src/types"
+
+const confirmed = (value?: string, quote?: string): PetFact => ({
+  state: "confirmed", ...(value ? { value } : {}), ...(quote ? { quote } : {}),
+})
+const denied = (value?: string): PetFact => ({ state: "denied", ...(value ? { value } : {}) })
+const unknown = (): PetFact => ({ state: "unknown" })
+
+function petProfile(overrides: Partial<PetProfile> = {}): PetProfile {
+  return {
+    species: confirmed("cat", "Кошка"), name: confirmed("Мурка"), sex: confirmed("female"),
+    age: confirmed("2 года"), age_months: 24, color: confirmed("рыжая"), breed: confirmed("домашняя"),
+    litter_trained: confirmed("к лотку приучена"), scratching_post: unknown(), neutered: confirmed("стерилизована"),
+    vaccinated: unknown(), parasites_treated: unknown(), passport: unknown(), temperament: confirmed("ласковая"),
+    health: unknown(), food_care: unknown(), reason: unknown(), multiple_pets: denied("один питомец"),
+    district: confirmed("Бостандыкский район"), handover: confirmed("самовывоз"), delivery: denied("без доставки"),
+    quotes: [{ field: "litter_trained", quote: "к лотку приучена" }],
+    missing_info: ["scratching_post", "vaccinated", "parasites_treated", "passport", "health", "food_care", "reason"],
+    ...overrides,
+  }
+}
+
+function petCards(): PetCard[] {
+  const base = {
+    first_seen_at: "2026-12-17T08:00:00Z", last_seen_at: "2026-12-17T08:00:00Z",
+    expires_at: "2027-01-16T08:00:00Z", hidden: false, reasons: [] as string[],
+  }
+  const profileSuitable = petProfile()
+  const profileClarify = petProfile({
+    litter_trained: unknown(), scratching_post: confirmed("когтеточка"),
+    missing_info: ["litter_trained", "vaccinated", "passport", "health"],
+  })
+  return [
+    {
+      ...base, id: 101, olx_id: "pet101", decision: "suitable", tab: "suitable", favorite: false,
+      reasons: [],
+      profile: profileSuitable,
+      listing: {
+        url: "https://www.olx.kz/d/obyavlenie/pet-101-IDpet101.html", title: "Мурка ищет добрые руки",
+        price_kzt: 0, price_type: "free", city: "Алматы", district: "Бостандыкский район",
+        published_at: "2026-12-15T08:00:00Z", created_at: "2026-12-15T08:00:00Z", bumped_at: "2026-12-16T08:00:00Z",
+        description: "Отдадим в добрые руки кошечку. К лотку приучена, стерилизована. Очень ласковая и игривая.",
+        image_url: "https://test.olxcdn.com/cat1", photos: ["https://test.olxcdn.com/cat1", "https://test.olxcdn.com/cat2"],
+        attributes: { cat_breed: "Домашняя" }, category_id: 65,
+      },
+    },
+    {
+      ...base, id: 102, olx_id: "pet102", decision: "suitable", tab: "suitable", favorite: true,
+      profile: petProfile({ name: confirmed("Барсик"), sex: confirmed("male"), age: confirmed("1 год"), age_months: 12, color: confirmed("серый"), neutered: confirmed("кастрирован") }),
+      listing: {
+        url: "https://www.olx.kz/d/obyavlenie/pet-102-IDpet102.html", title: "Барсик в хорошие руки",
+        price_kzt: 0, price_type: "free", city: "Алматы", district: "Алмалинский район",
+        published_at: "2026-12-14T08:00:00Z", created_at: "2026-12-14T08:00:00Z", bumped_at: "2026-12-15T08:00:00Z",
+        description: "Отдам котика в хорошие руки. Знает лоток, кастрирован.",
+        image_url: "https://test.olxcdn.com/cat3", photos: ["https://test.olxcdn.com/cat3"],
+        attributes: {}, category_id: 65,
+      },
+    },
+    {
+      ...base, id: 103, olx_id: "pet103", decision: "clarify", tab: "clarify", favorite: false,
+      reasons: ["litter_unknown"],
+      profile: profileClarify,
+      listing: {
+        url: "https://www.olx.kz/d/obyavlenie/pet-103-IDpet103.html", title: "Кошечка в добрые руки",
+        price_kzt: 0, price_type: "free", city: "Алматы", district: null,
+        published_at: "2026-12-16T08:00:00Z", created_at: "2026-12-16T08:00:00Z", bumped_at: "2026-12-16T08:00:00Z",
+        description: "Очень ласковая кошечка ищет дом. Характер спокойный.",
+        image_url: "https://test.olxcdn.com/cat4", photos: ["https://test.olxcdn.com/cat4"],
+        attributes: {}, category_id: 65,
+      },
+    },
+  ]
+}
 
 type Options = {
   theme?: "light" | "dark"
@@ -26,6 +98,9 @@ export async function openHunter(page: Page, options: Options = {}) {
     commands: [] as string[],
     requests: [] as URL[],
     items: [] as Listing[],
+    petCards: petCards(),
+    petSearchId: 501,
+    petSearchFilters: defaultPetFilters,
     errors,
   }
   const photo = "https://test.olxcdn.com/photo"
@@ -122,6 +197,52 @@ export async function openHunter(page: Page, options: Options = {}) {
     if (path === "telegram/auth") return respond({ token: "test", access: true, user_id: 7, is_admin: !!options.admin })
     if (path === "bootstrap") return respond({ mode: options.local ? "local" : "telegram", token: "test",
       config: options.setup === false ? null : state.saved, setup_completed: options.setup !== false, has_key: true })
+    if (path === "pets/search" && method === "POST") {
+      state.petSearchFilters = { ...defaultPetFilters, ...req.postDataJSON() }
+      const visible = state.petCards.filter(card => !card.hidden)
+      const suitable = visible.filter(card => card.decision === "suitable").length
+      const clarify = visible.filter(card => card.decision === "clarify").length
+      const response: PetSearchResponse = {
+        id: state.petSearchId, status: "completed", created_at: "2026-12-17T08:00:00Z",
+        expires_at: "2027-01-16T08:00:00Z", filters: state.petSearchFilters,
+        counts: { found: visible.length, fetched: visible.length + 1, duplicates: 1, suitable, clarify, excluded: 1, too_old: 0, reasons: { paid: 1 } },
+        stats: { counts: {}, sources: [] }, cards: visible.map(card => ({ ...card })),
+      }
+      return respond(response)
+    }
+    if (path === "pets/search/501" && method === "GET") {
+      const visible = state.petCards.filter(card => !card.hidden)
+      const response: PetSearchResponse = {
+        id: 501, status: "completed", created_at: "2026-12-17T08:00:00Z",
+        expires_at: "2027-01-16T08:00:00Z", filters: state.petSearchFilters,
+        counts: {
+          found: visible.length, fetched: visible.length + 1, duplicates: 1,
+          suitable: visible.filter(card => card.decision === "suitable").length,
+          clarify: visible.filter(card => card.decision === "clarify").length,
+          excluded: 1, too_old: 0, reasons: { paid: 1 },
+        },
+        stats: { counts: {}, sources: [] }, cards: visible.map(card => ({ ...card })),
+      }
+      return respond(response)
+    }
+    if (path.startsWith("pets/") && path.endsWith("/favorite") && method === "POST") {
+      const id = Number(path.split("/")[1])
+      const card = state.petCards.find(entry => entry.id === id)!
+      const body = req.postDataJSON() as { favorite?: boolean }
+      card.favorite = body.favorite ?? !card.favorite
+      return respond({ id, favorite: card.favorite })
+    }
+    if (path.startsWith("pets/") && path.endsWith("/hide") && method === "POST") {
+      const id = Number(path.split("/")[1])
+      const card = state.petCards.find(entry => entry.id === id)!
+      const body = req.postDataJSON() as { hidden?: boolean }
+      card.hidden = body.hidden ?? true
+      return respond({ id, hidden: card.hidden })
+    }
+    if (path.startsWith("pets/") && method === "GET") {
+      const id = Number(path.split("/")[1])
+      return respond({ ...state.petCards.find(entry => entry.id === id)! })
+    }
     if (path === "scans/current") {
       if (state.pendingStop && --state.pendingStop === 0) state.active = false
       return respond({ run, phase: state.active ? "watching" : "completed", run_id: run.id, watch: state.active, error: null })
