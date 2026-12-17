@@ -1,0 +1,275 @@
+[
+  {
+    "title": "Samsung Galaxy S24 128GB",
+    "category_id": 85,
+    "product_type": "smartphone",
+    "group": "s24_128_used",
+    "attrs": {"state": "Б/у", "capacity": "128 Гб", "mobile_phone_manufacturer": "Samsung"}
+  },
+  {
+    "title": "Самсунг С24 128 ГБ",
+    "category_id": 85,
+    "product_type": "smartphone",
+    "group": "s24_128_used",
+    "attrs": {"state": "Б/у", "capacity": "128 Гб", "mobile_phone_manufacturer": "Samsung"}
+  },
+  {
+    "title": "Samsung Galaxy S24 256GB",
+    "category_id": 85,
+    "product_type": "smartphone",
+    "group": "s24_256_used",
+    "attrs": {"state": "Б/у", "capacity": "256 Гб", "mobile_phone_manufacturer": "Samsung"}
+  },
+  {
+    "title": "Samsung Galaxy S24 Ultra 128GB",
+    "category_id": 85,
+    "product_type": "smartphone",
+    "group": "s24_ultra_128_used",
+    "attrs": {"state": "Б/у", "capacity": "128 Гб", "mobile_phone_manufacturer": "Samsung"}
+  },
+  {
+    "title": "Apple iPhone 15 128GB",
+    "category_id": 85,
+    "product_type": "smartphone",
+    "group": "iphone15_128_used",
+    "attrs": {"state": "Б/у", "capacity": "128 Гб"}
+  },
+  {
+    "title": "Айфон 15 128 ГБ",
+    "category_id": 85,
+    "product_type": "smartphone",
+    "group": "iphone15_128_used",
+    "attrs": {"state": "Б/у", "capacity": "128 Гб"}
+  },
+  {
+    "title": "Apple iPhone 15 Pro 128GB",
+    "category_id": 85,
+    "product_type": "smartphone",
+    "group": "iphone15_pro_128_used",
+    "attrs": {"state": "Б/у", "capacity": "128 Гб"}
+  },
+  {
+    "title": "Samsung Galaxy Tab S9 128GB",
+    "category_id": 81,
+    "product_type": "tablet",
+    "group": "tab_s9_128_used",
+    "attrs": {"state": "Б/у", "capacity": "128 Гб"}
+  },
+  {
+    "title": "Galaxy Tab S9 128 ГБ",
+    "category_id": 81,
+    "product_type": "tablet",
+    "group": "tab_s9_128_used",
+    "attrs": {"state": "Б/у", "capacity": "128 Гб"}
+  },
+  {
+    "title": "Samsung Galaxy Tab S9 256GB",
+    "category_id": 81,
+    "product_type": "tablet",
+    "group": "tab_s9_256_used",
+    "attrs": {"state": "Б/у", "capacity": "256 Гб"}
+  },
+  {
+    "title": "Монитор ASUS 24\" 144 Гц",
+    "category_id": 83,
+    "product_type": "monitor",
+    "group": "monitor_asus_24_144",
+    "attrs": {"state": "Б/у", "diagonal": "24"}
+  },
+  {
+    "title": "ASUS монитор 24 дюйма 144Hz",
+    "category_id": 83,
+    "product_type": "monitor",
+    "group": "monitor_asus_24_144",
+    "attrs": {"state": "Б/у", "diagonal": "24"}
+  },
+  {
+    "title": "Монитор ASUS 32\" 240 Гц",
+    "category_id": 83,
+    "product_type": "monitor",
+    "group": "monitor_asus_32_240",
+    "attrs": {"state": "Б/у", "diagonal": "32"}
+  },
+  {
+    "title": "Видеокарта Gigabyte RTX 4060 8GB",
+    "category_id": 458,
+    "product_type": "gpu",
+    "group": "gpu_4060_8_used",
+    "attrs": {"state": "Б/у"}
+  },
+  {
+    "title": "Palit GeForce RTX 4060 8GB",
+    "category_id": 458,
+    "product_type": "gpu",
+    "group": "gpu_4060_8_used",
+    "attrs": {"state": "Б/у"}
+  },
+  {
+    "title": "Видеокарта Gigabyte RTX 4060 Ti 8GB",
+    "category_id": 458,
+    "product_type": "gpu",
+    "group": "gpu_4060ti_8_used",
+    "attrs": {"state": "Б/у"}
+  },
+  {
+    "title": "Видеокарта Palit RTX 3070 Ti 8GB",
+    "category_id": 458,
+    "product_type": "gpu",
+    "group": "gpu_3070ti_8_used",
+    "attrs": {"state": "Б/у"}
+  },
+  {
+    "title": "Игровой компьютер RTX 4060 i5-12400F 16/512 SSD",
+    "category_id": 78,
+    "product_type": "desktop_pc",
+    "group": "pc_4060_i5_16_512_used",
+    "attrs": {"state": "Б/у"}
+  },
+  {
+    "title": "Игровой ПК RTX 4060 i5-12400F 16/512 SSD",
+    "category_id": 78,
+    "product_type": "desktop_pc",
+    "group": "pc_4060_i5_16_512_used",
+    "attrs": {"state": "Б/у"}
+  },
+  {
+    "title": "Игровой компьютер RTX 4060 Ti i5-12400F 16/512 SSD",
+    "category_id": 78,
+    "product_type": "desktop_pc",
+    "group": "pc_4060ti_i5_16_512_used",
+    "attrs": {"state": "Б/у"}
+  },
+  {
+    "title": "Sony PlayStation 5 1TB",
+    "category_id": 101,
+    "product_type": "console",
+    "group": "ps5_1tb_used",
+    "attrs": {"state": "Б/у"}
+  },
+  {
+    "title": "PlayStation 5 1 ТБ",
+    "category_id": 101,
+    "product_type": "console",
+    "group": "ps5_1tb_used",
+    "attrs": {"state": "Б/у"}
+  },
+  {
+    "title": "Sony PlayStation 4 1TB",
+    "category_id": 101,
+    "product_type": "console",
+    "group": "ps4_1tb_used",
+    "attrs": {"state": "Б/у"}
+  },
+  {
+    "title": "Sony PlayStation 5 Slim Digital 1TB",
+    "category_id": 101,
+    "product_type": "console",
+    "group": "ps5_digital_slim_1tb_used",
+    "attrs": {"state": "Б/у"}
+  },
+  {
+    "title": "Холодильник Samsung RB34T6520 350 л",
+    "category_id": 370,
+    "product_type": "refrigerator",
+    "group": "fridge_samsung_rb34_350_used",
+    "attrs": {"state": "Б/у", "volume": "350"}
+  },
+  {
+    "title": "Samsung холодильник RB34T6520 350л",
+    "category_id": 370,
+    "product_type": "refrigerator",
+    "group": "fridge_samsung_rb34_350_used",
+    "attrs": {"state": "Б/у", "volume": "350"}
+  },
+  {
+    "title": "Стиральная машина Samsung WW65A 6 кг",
+    "category_id": 386,
+    "product_type": "washing_machine",
+    "group": "washer_samsung_ww65a_6_used",
+    "attrs": {"state": "Б/у", "load": "6"}
+  },
+  {
+    "title": "Стиральная машина Samsung WW65A 6kg",
+    "category_id": 386,
+    "product_type": "washing_machine",
+    "group": "washer_samsung_ww65a_6_used",
+    "attrs": {"state": "Б/у", "load": "6"}
+  },
+  {
+    "title": "Телевизор Samsung 55\" 4K QLED",
+    "category_id": 75,
+    "product_type": "tv",
+    "group": "tv_samsung_55_4k_qled_used",
+    "attrs": {"state": "Б/у", "diagonal": "55"}
+  },
+  {
+    "title": "Samsung TV 55 дюймов 4K QLED",
+    "category_id": 75,
+    "product_type": "tv",
+    "group": "tv_samsung_55_4k_qled_used",
+    "attrs": {"state": "Б/у", "diagonal": "55"}
+  },
+  {
+    "title": "Телевизор Samsung 55\" 1080p LED",
+    "category_id": 75,
+    "product_type": "tv",
+    "group": "tv_samsung_55_fhd_used",
+    "attrs": {"state": "Б/у", "diagonal": "55"}
+  },
+  {
+    "title": "Наушники Sony WH-1000XM5",
+    "category_id": 404,
+    "product_type": "headphones",
+    "group": "sony_wh1000xm5_used",
+    "attrs": {"state": "Б/у"}
+  },
+  {
+    "title": "Sony WH-1000XM5",
+    "category_id": 404,
+    "product_type": "headphones",
+    "group": "sony_wh1000xm5_used",
+    "attrs": {"state": "Б/у"}
+  },
+  {
+    "title": "Canon EOS R6 Body",
+    "category_id": 73,
+    "product_type": "camera",
+    "group": "canon_eos_r6_used",
+    "attrs": {"state": "Б/у"}
+  },
+  {
+    "title": "Canon EOS R6",
+    "category_id": 73,
+    "product_type": "camera",
+    "group": "canon_eos_r6_used",
+    "attrs": {"state": "Б/у"}
+  },
+  {
+    "title": "Canon EOS R5",
+    "category_id": 73,
+    "product_type": "camera",
+    "group": "canon_eos_r5_used",
+    "attrs": {"state": "Б/у"}
+  },
+  {
+    "title": "Lenovo ThinkPad T14 Gen 1 i5-1135G7 16/512",
+    "category_id": 80,
+    "product_type": "laptop",
+    "group": "thinkpad_t14_g1_i5_16_512_used",
+    "attrs": {"state": "Б/у", "laptop_manufacturer": "Lenovo"}
+  },
+  {
+    "title": "Lenovo ThinkPad T14 Gen 1 Core i5-1135G7 16/512 SSD",
+    "category_id": 80,
+    "product_type": "laptop",
+    "group": "thinkpad_t14_g1_i5_16_512_used",
+    "attrs": {"state": "Б/у", "laptop_manufacturer": "Lenovo"}
+  },
+  {
+    "title": "Samsung Galaxy S9 128GB",
+    "category_id": 85,
+    "product_type": "smartphone",
+    "group": "s9_128_used",
+    "attrs": {"state": "Б/у", "capacity": "128 Гб", "mobile_phone_manufacturer": "Samsung"}
+  }
+]
