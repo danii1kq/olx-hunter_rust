@@ -431,7 +431,10 @@ async fn partial_olx_response_saves_observations_but_still_requests_retry() {
     })
     .await
     .unwrap();
-    assert_eq!(cache_count, 0, "partial response must not be cached as success");
+    assert_eq!(
+        cache_count, 0,
+        "partial response must not be cached as success"
+    );
 }
 
 struct FlakyPartialCollector {
@@ -485,7 +488,10 @@ async fn retry_after_partial_or_503_issues_a_fresh_olx_request() {
         false,
     )
     .await;
-    assert!(matches!(first, Err(MarketRefreshError::Partial(_))), "{first:?}");
+    assert!(
+        matches!(first, Err(MarketRefreshError::Partial(_))),
+        "{first:?}"
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let second = refresh_market_for_listing(
         db.clone(),
@@ -496,7 +502,11 @@ async fn retry_after_partial_or_503_issues_a_fresh_olx_request() {
     )
     .await
     .unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 2, "retry must not skip the request");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "retry must not skip the request"
+    );
     assert_eq!(second.status, "insufficient");
 }
 
@@ -540,15 +550,9 @@ async fn base_model_siblings_with_different_queries_do_not_share_cache_or_lock()
     )
     .await
     .unwrap();
-    refresh_market_for_listing(
-        db.clone(),
-        collector.clone(),
-        fe,
-        "Алматы".into(),
-        false,
-    )
-    .await
-    .unwrap();
+    refresh_market_for_listing(db.clone(), collector.clone(), fe, "Алматы".into(), false)
+        .await
+        .unwrap();
     {
         let configs = collector.configs.lock().unwrap();
         assert_eq!(configs.len(), 2, "both queries must reach OLX");

@@ -85,7 +85,9 @@ impl PriceType {
         match text.trim().to_lowercase().as_str() {
             "free" | "бесплатно" => Some(Self::Free),
             "fixed" | "price" | "фиксированная" => Some(Self::Fixed),
-            "negotiable" | "arranged" | "договорная" | "торг" => Some(Self::Negotiable),
+            "negotiable" | "arranged" | "договорная" | "торг" => {
+                Some(Self::Negotiable)
+            }
             "exchange" | "обмен" => Some(Self::Exchange),
             "unknown" => Some(Self::Unknown),
             _ => None,
@@ -162,13 +164,10 @@ impl Listing {
         let price_type = match object.get("price_type") {
             None | Some(Value::Null) => None,
             Some(value) => {
-                let text = value
-                    .as_str()
-                    .ok_or("price_type должен быть строкой")?;
-                Some(
-                    PriceType::parse(text)
-                        .ok_or("price_type должен быть free, fixed, negotiable, exchange или unknown")?,
-                )
+                let text = value.as_str().ok_or("price_type должен быть строкой")?;
+                Some(PriceType::parse(text).ok_or(
+                    "price_type должен быть free, fixed, negotiable, exchange или unknown",
+                )?)
             }
         };
         let price_kzt = match object.get("price_kzt") {
@@ -763,8 +762,15 @@ fn unnegated_icloud_word(lowered: &str) -> bool {
             {
                 return true;
             }
-            const REMOVED_PREFIX: &[&str] =
-                &["без ", "нет ", "снят", "отвязан", "отключ", "удал", "не привязан"];
+            const REMOVED_PREFIX: &[&str] = &[
+                "без ",
+                "нет ",
+                "снят",
+                "отвязан",
+                "отключ",
+                "удал",
+                "не привязан",
+            ];
             const REMOVED_SUFFIX: &[&str] = &[
                 " снят",
                 " отключ",
@@ -1632,11 +1638,7 @@ mod tests {
             "iPhone 13 не снят с iCloud 128GB",
             "iPhone 13 passcode lock",
         ] {
-            assert_eq!(
-                market_exclusion(locked),
-                Some("locked_account"),
-                "{locked}"
-            );
+            assert_eq!(market_exclusion(locked), Some("locked_account"), "{locked}");
         }
         for unlocked in [
             "iPhone 13 128GB iCloud отключен",

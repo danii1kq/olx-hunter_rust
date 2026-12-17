@@ -422,16 +422,14 @@ async fn collect_with(
             break;
         }
         let batch_start_fresh = fresh_selected;
-        let requests = requested
-            .iter()
-            .map(|request_offset| {
-                fetcher.fetch(
-                    search_query,
-                    config.category_id,
-                    config.city_id,
-                    *request_offset,
-                )
-            });
+        let requests = requested.iter().map(|request_offset| {
+            fetcher.fetch(
+                search_query,
+                config.category_id,
+                config.city_id,
+                *request_offset,
+            )
+        });
         let responses = join_all(requests).await;
         navigations += responses.len();
         let mut batch_has_offers = false;
@@ -764,7 +762,9 @@ fn offer_price(params: Option<&Value>) -> (Option<i64>, crate::listing::PriceTyp
         }
         if let Some(label) = value.get("label").and_then(Value::as_str) {
             let lowered = label.to_lowercase();
-            if lowered.contains("бесплат") || lowered.contains("даром") || lowered.contains("безвозмезд")
+            if lowered.contains("бесплат")
+                || lowered.contains("даром")
+                || lowered.contains("безвозмезд")
             {
                 return (Some(0), PriceType::Free);
             }

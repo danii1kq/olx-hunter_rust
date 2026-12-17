@@ -834,7 +834,9 @@ async fn store_listing(
                 let needs_refresh = record
                     .market_json
                     .as_deref()
-                    .and_then(|json| serde_json::from_str::<crate::market::MarketAssessment>(json).ok())
+                    .and_then(|json| {
+                        serde_json::from_str::<crate::market::MarketAssessment>(json).ok()
+                    })
                     .map(|assessment| assessment.needs_refresh_at(Utc::now()))
                     .unwrap_or(true);
                 if needs_refresh

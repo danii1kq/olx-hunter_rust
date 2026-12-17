@@ -437,10 +437,7 @@ mod tests {
         assert_eq!(config.max_navigations, crate::pet::PET_PAGE_LIMIT);
         assert!(crate::categories::is_generic_query(&config.query, 256));
         config.clone().validate().unwrap();
-        assert_eq!(
-            Config::from_toml(MINIMAL).unwrap().mode,
-            SearchMode::Goods
-        );
+        assert_eq!(Config::from_toml(MINIMAL).unwrap().mode, SearchMode::Goods);
         assert_eq!(Config::from_toml(MINIMAL).unwrap().city_id, None);
     }
 }

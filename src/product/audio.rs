@@ -90,7 +90,10 @@ fn parse_apple_audio(title: &str, attributes: &BTreeMap<String, Value>) -> Optio
     parsed.model = Some(model.clone());
     let words = variant_token_list(&model_tokens(title), AUDIO_VARIANTS);
     let mut words = words;
-    let compact: String = text.chars().filter(|character| character.is_alphanumeric()).collect();
+    let compact: String = text
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .collect();
     if compact.contains("usbc") || compact.contains("typec") || compact.contains("usbtypec") {
         words.push("usb_c".into());
     }

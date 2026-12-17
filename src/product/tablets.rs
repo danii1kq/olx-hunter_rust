@@ -274,10 +274,12 @@ fn parse_ipad(
     {
         display = Some((value * 10.0).round() / 10.0);
     }
-    if display.is_none() && matches!(branch.as_str(), "pro" | "air")
-        && let Some(captures) = Regex::new(r#"(?i)\b(?:pro|air)\s+(\d{1,2}(?:[.,]\d)?)(?:\s|"|»|$)"#)
-            .ok()
-            .and_then(|regex| regex.captures(&chip_text))
+    if display.is_none()
+        && matches!(branch.as_str(), "pro" | "air")
+        && let Some(captures) =
+            Regex::new(r#"(?i)\b(?:pro|air)\s+(\d{1,2}(?:[.,]\d)?)(?:\s|"|»|$)"#)
+                .ok()
+                .and_then(|regex| regex.captures(&chip_text))
         && let Ok(value) = captures[1].replace(',', ".").parse::<f32>()
         && (8.0..=15.0).contains(&value)
     {
@@ -319,24 +321,24 @@ fn parse_ipad(
     if generation.is_none() && branch == "base" {
         // Explicit ordinals such as "iPad 10th Gen" / "iPad 10 gen" are
         // unambiguous even for two-digit generations.
-        if let Some(captures) = Regex::new(
-            r"(?i)\bipad\s*(?:\(?)(\d{1,2})(?:th|nd|rd|st|\s*(?:gen|generation))\b",
-        )
-        .ok()
-        .and_then(|regex| regex.captures(text))
-        {
-            generation = Some(captures[1].to_string());
-        } else if let Some(captures) =
-            Regex::new(r"(?i)\bipad\s*(?:\(?)(\d{1,2})")
+        if let Some(captures) =
+            Regex::new(r"(?i)\bipad\s*(?:\(?)(\d{1,2})(?:th|nd|rd|st|\s*(?:gen|generation))\b")
                 .ok()
                 .and_then(|regex| regex.captures(text))
+        {
+            generation = Some(captures[1].to_string());
+        } else if let Some(captures) = Regex::new(r"(?i)\bipad\s*(?:\(?)(\d{1,2})")
+            .ok()
+            .and_then(|regex| regex.captures(text))
         {
             let end = captures.get(1).expect("digit capture exists").end();
             let rest = &text[end..];
             let mut chars = rest.chars();
             let next = chars.next();
             let decimal = matches!(next, Some('.' | ','))
-                && chars.next().is_some_and(|character| character.is_ascii_digit());
+                && chars
+                    .next()
+                    .is_some_and(|character| character.is_ascii_digit());
             let value = captures[1].to_string();
             // A bare "iPad 10" is the 10th generation; larger bare numbers
             // (11, 12.9) are ambiguous screen sizes of other iPad lines.

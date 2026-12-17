@@ -101,7 +101,6 @@ pub struct PetProfile {
     pub missing_info: Vec<String>,
 }
 
-
 /// Personal pet search preferences. Defaults match the product brief:
 /// Almaty without suburbs, cats of any age/sex/breed, free only, litter
 /// training required, neuter/vaccines shown but not required, last 7 days,
@@ -147,18 +146,27 @@ impl PetFilters {
         if self.city.trim().is_empty() || self.city.chars().count() > 120 {
             return Err("city должен быть от 1 до 120 символов".into());
         }
-        if !matches!(self.species.trim().to_lowercase().as_str(), "cat" | "кот" | "кошка") {
+        if !matches!(
+            self.species.trim().to_lowercase().as_str(),
+            "cat" | "кот" | "кошка"
+        ) {
             return Err("Режим питомцев поддерживает поиск кошек".into());
         }
         if let Some(sex) = &self.sex
             && !sex.trim().is_empty()
-            && !matches!(sex.trim().to_lowercase().as_str(), "male" | "female" | "any")
+            && !matches!(
+                sex.trim().to_lowercase().as_str(),
+                "male" | "female" | "any"
+            )
         {
             return Err("sex должен быть male, female, any или пустым".into());
         }
         if let Some(age) = &self.age_group
             && !age.trim().is_empty()
-            && !matches!(age.trim().to_lowercase().as_str(), "kitten" | "adult" | "senior" | "any")
+            && !matches!(
+                age.trim().to_lowercase().as_str(),
+                "kitten" | "adult" | "senior" | "any"
+            )
         {
             return Err("age_group должен быть kitten, adult, senior, any или пустым".into());
         }
@@ -307,11 +315,7 @@ fn species_of_text(text: &str) -> Option<&'static str> {
     None
 }
 
-fn extract_species(
-    title_lower: &str,
-    lowered: &str,
-    category_id: Option<i64>,
-) -> PetFact {
+fn extract_species(title_lower: &str, lowered: &str, category_id: Option<i64>) -> PetFact {
     // The title names the animal being offered. Descriptions often mention
     // dogs/cats as friends ("ладит с кошками"), so for a title without an
     // explicit animal the most frequently mentioned species wins. The OLX
@@ -341,10 +345,7 @@ fn extract_species(
         }
     };
     // "Котята и щенок" in the title is still relevant to cat search.
-    if title_species.is_some()
-        && CAT_RE.is_match(title_lower)
-        && DOG_RE.is_match(title_lower)
-    {
+    if title_species.is_some() && CAT_RE.is_match(title_lower) && DOG_RE.is_match(title_lower) {
         species = Some("cat");
     }
     let Some(kind) = species else {
@@ -367,15 +368,47 @@ static NAME_EXPLICIT_RE: Lazy<Regex> = Lazy::new(|| {
         .expect("valid name regex")
 });
 static NAME_ANIMAL_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?:[Кк]ош(?:ка|ечка|ку)|[Кк]отик|[Кк]от|[Кк]от[её]нок)\s+([А-ЯЁA-Z][а-яёa-z\-]{1,20})")
-        .expect("valid animal name regex")
+    Regex::new(
+        r"(?:[Кк]ош(?:ка|ечка|ку)|[Кк]отик|[Кк]от|[Кк]от[её]нок)\s+([А-ЯЁA-Z][а-яёa-z\-]{1,20})",
+    )
+    .expect("valid animal name regex")
 });
 
 const NAME_STOPWORDS: &[&str] = &[
-    "ищет", "ищут", "ищем", "дом", "семью", "руки", "добрые", "хорошие", "срочно", "отдам",
-    "отдаем", "отдадим", "возьмите", "мальчик", "девочка", "малыш", "малышка", "красивая",
-    "красивый", "милый", "милая", "домашняя", "домашний", "возраст", "около", "примерно",
-    "подобрали", "нашли", "найден", "найдена", "потерялся", "потерялась", "пропал", "пропала",
+    "ищет",
+    "ищут",
+    "ищем",
+    "дом",
+    "семью",
+    "руки",
+    "добрые",
+    "хорошие",
+    "срочно",
+    "отдам",
+    "отдаем",
+    "отдадим",
+    "возьмите",
+    "мальчик",
+    "девочка",
+    "малыш",
+    "малышка",
+    "красивая",
+    "красивый",
+    "милый",
+    "милая",
+    "домашняя",
+    "домашний",
+    "возраст",
+    "около",
+    "примерно",
+    "подобрали",
+    "нашли",
+    "найден",
+    "найдена",
+    "потерялся",
+    "потерялась",
+    "пропал",
+    "пропала",
 ];
 
 fn extract_name(cleaned_original: &str) -> PetFact {
@@ -388,11 +421,7 @@ fn extract_name(cleaned_original: &str) -> PetFact {
             if name.chars().count() >= 2 && !NAME_STOPWORDS.contains(&lowered.as_str()) {
                 return PetFact::confirmed(
                     name,
-                    Some(snippet(
-                        cleaned_original,
-                        victim.start(),
-                        victim.end(),
-                    )),
+                    Some(snippet(cleaned_original, victim.start(), victim.end())),
                 );
             }
         }
@@ -423,18 +452,16 @@ fn extract_sex(lowered: &str) -> PetFact {
     let male = MALE_RE.find(lowered);
     let female = FEMALE_RE.find(lowered);
     match (male, female) {
-        (Some(male), None) => PetFact::confirmed(
-            "male",
-            Some(snippet(lowered, male.start(), male.end())),
-        ),
+        (Some(male), None) => {
+            PetFact::confirmed("male", Some(snippet(lowered, male.start(), male.end())))
+        }
         (None, Some(female)) => PetFact::confirmed(
             "female",
             Some(snippet(lowered, female.start(), female.end())),
         ),
-        (Some(male), Some(_)) => PetFact::unknown_with(
-            "mixed",
-            Some(snippet(lowered, male.start(), male.end())),
-        ),
+        (Some(male), Some(_)) => {
+            PetFact::unknown_with("mixed", Some(snippet(lowered, male.start(), male.end())))
+        }
         (None, None) => PetFact::default(),
     }
 }
@@ -449,13 +476,15 @@ static AGE_MONTHS_RE: Lazy<Regex> = Lazy::new(|| {
 });
 
 fn extract_age(lowered: &str) -> (PetFact, Option<u32>) {
-    if lowered.contains("полтора года") || lowered.contains("полтора годика") {
+    if lowered.contains("полтора года") || lowered.contains("полтора годика")
+    {
         return (
             PetFact::confirmed("1,5 года", Some("полтора года".into())),
             Some(18),
         );
     }
-    if lowered.contains("полгода") || lowered.contains("пол года") || lowered.contains("пол-года") {
+    if lowered.contains("полгода") || lowered.contains("пол года") || lowered.contains("пол-года")
+    {
         return (
             PetFact::confirmed("полгода", Some("полгода".into())),
             Some(6),
@@ -508,7 +537,16 @@ fn extract_age(lowered: &str) -> (PetFact, Option<u32>) {
     }
     if let Some(sample) = has_pattern(
         lowered,
-        &["котенок", "котенка", "котята", "котят", "малыш", "малыши", "малышка", "малышка"],
+        &[
+            "котенок",
+            "котенка",
+            "котята",
+            "котят",
+            "малыш",
+            "малыши",
+            "малышка",
+            "малышка",
+        ],
     ) {
         let months = (sample.contains("котят") || sample.contains("малыш")).then_some(6);
         return (
@@ -518,14 +556,21 @@ fn extract_age(lowered: &str) -> (PetFact, Option<u32>) {
     }
     if let Some(sample) = has_pattern(
         lowered,
-        &["пожилой", "пожилая", "старенький", "старенькая", "престарелый"],
+        &[
+            "пожилой",
+            "пожилая",
+            "старенький",
+            "старенькая",
+            "престарелый",
+        ],
     ) {
         return (
             PetFact::confirmed(sample.clone(), sentence_quote(lowered, &sample)),
             Some(120),
         );
     }
-    if let Some(sample) = has_pattern(lowered, &["взрослый", "взрослая", "взрослое"]) {
+    if let Some(sample) = has_pattern(lowered, &["взрослый", "взрослая", "взрослое"])
+    {
         return (
             PetFact::confirmed(sample.clone(), sentence_quote(lowered, &sample)),
             Some(36),
@@ -535,11 +580,72 @@ fn extract_age(lowered: &str) -> (PetFact, Option<u32>) {
 }
 
 const COLOR_TERMS: &[(&str, &[&str])] = &[
-    ("рыжий", &["рыжий", "рыжая", "рыжее", "рыжие", "рыжего", "рыжей", "рыжую", "рыжик", "рыженьк"]),
-    ("серый", &["серый", "серая", "серое", "серые", "серого", "серой", "серую", "сереньк"]),
-    ("черный", &["черный", "черная", "черное", "черные", "черного", "черной", "черную", "черненьк", "черно-бел"]),
-    ("белый", &["белый", "белая", "белое", "белые", "белого", "белой", "белую", "беленьк", "бело-"]),
-    ("голубой", &["голубой", "голубая", "голубое", "голубые", "голубого", "голубой"]),
+    (
+        "рыжий",
+        &[
+            "рыжий",
+            "рыжая",
+            "рыжее",
+            "рыжие",
+            "рыжего",
+            "рыжей",
+            "рыжую",
+            "рыжик",
+            "рыженьк",
+        ],
+    ),
+    (
+        "серый",
+        &[
+            "серый",
+            "серая",
+            "серое",
+            "серые",
+            "серого",
+            "серой",
+            "серую",
+            "сереньк",
+        ],
+    ),
+    (
+        "черный",
+        &[
+            "черный",
+            "черная",
+            "черное",
+            "черные",
+            "черного",
+            "черной",
+            "черную",
+            "черненьк",
+            "черно-бел",
+        ],
+    ),
+    (
+        "белый",
+        &[
+            "белый",
+            "белая",
+            "белое",
+            "белые",
+            "белого",
+            "белой",
+            "белую",
+            "беленьк",
+            "бело-",
+        ],
+    ),
+    (
+        "голубой",
+        &[
+            "голубой",
+            "голубая",
+            "голубое",
+            "голубые",
+            "голубого",
+            "голубой",
+        ],
+    ),
     ("дымчатый", &["дымчат"]),
     ("трехцветный", &["трехцвет"]),
     ("черепаховый", &["черепах"]),
@@ -595,7 +701,10 @@ fn forms_quote(lowered: &str, terms: &[(&str, &[&str])]) -> Option<String> {
 
 const BREED_TERMS: &[(&str, &[&str])] = &[
     ("британская", &["британ", "британец", "британка"]),
-    ("шотландская", &["шотланд", "скоттиш", "скоттиш-страйт", "скоттиш-фолд"]),
+    (
+        "шотландская",
+        &["шотланд", "скоттиш", "скоттиш-страйт", "скоттиш-фолд"],
+    ),
     ("сфинкс", &["сфинкс", "сфинкса"]),
     ("мейн-кун", &["мейн-кун", "мейн кун", "мейнкун"]),
     ("бенгальская", &["бенгал"]),
@@ -615,21 +724,31 @@ const BREED_TERMS: &[(&str, &[&str])] = &[
     ("корниш-рекс", &["корниш"]),
     ("бомбейская", &["бомбей"]),
     ("тайская", &["тайск"]),
-    ("домашняя", &["беспород", "дворян", "дворняж", "метис", "смешан", "домашняя кошка", "домашний кот", "домашнего кота"]),
+    (
+        "домашняя",
+        &[
+            "беспород",
+            "дворян",
+            "дворняж",
+            "метис",
+            "смешан",
+            "домашняя кошка",
+            "домашний кот",
+            "домашнего кота",
+        ],
+    ),
     ("породистая", &["породист"]),
 ];
 
 fn extract_breed(lowered: &str) -> PetFact {
-    if let Some(captures) = Regex::new(r"(?i)(?:порода|породы|породу|породой)\s*[:\-]?\s*([^.,;!?]{2,45})")
-        .ok()
-        .and_then(|regex| regex.captures(lowered))
+    if let Some(captures) =
+        Regex::new(r"(?i)(?:порода|породы|породу|породой)\s*[:\-]?\s*([^.,;!?]{2,45})")
+            .ok()
+            .and_then(|regex| regex.captures(lowered))
     {
         let value = captures[1].trim().to_string();
         if !value.is_empty() {
-            return PetFact::confirmed(
-                value,
-                sentence_quote(lowered, "пород"),
-            );
+            return PetFact::confirmed(value, sentence_quote(lowered, "пород"));
         }
     }
     let mut breeds = Vec::new();
@@ -754,11 +873,7 @@ fn extract_litter(lowered: &str) -> PetFact {
             || fragment.contains("справля");
         if positive || named_positive {
             let matched = LITTER_POSITIVE.find(fragment).unwrap_or(litter);
-            let quote = snippet(
-                lowered,
-                start + matched.start(),
-                start + matched.end(),
-            );
+            let quote = snippet(lowered, start + matched.start(), start + matched.end());
             return PetFact::confirmed(quote.clone(), Some(quote));
         }
     }
@@ -825,13 +940,56 @@ static SCRATCH_POSITIVE: Lazy<Regex> = Lazy::new(|| {
 });
 
 const TEMPERAMENT_TERMS: &[&str] = &[
-    "ласков", "нежн", "игрив", "активн", "спокойн", "добр", "дружелюб", "общительн",
-    "контактн", "ручн", "ладит", "дружит", "любит детей", "любит людей", "любит внимание",
-    "привязчив", "предан", "сообразительн", "умн", "самостоятельн", "независим",
-    "чистоплотн", "аккуратн", "мурлыч", "тих", "молчалив", "болтлив", "характер",
-    "темперамент", "стеснительн", "пуглив", "боязлив", "осторожн", "недоверчив",
-    "агрессивн", "кусает", "царапает", "шипит", "дик", "нелюдим", "вредн", "ревнив",
-    "навязчив", "энергичн", "подвижн", "шаловлив", "любопытн", "смел", "храбр", "труслив",
+    "ласков",
+    "нежн",
+    "игрив",
+    "активн",
+    "спокойн",
+    "добр",
+    "дружелюб",
+    "общительн",
+    "контактн",
+    "ручн",
+    "ладит",
+    "дружит",
+    "любит детей",
+    "любит людей",
+    "любит внимание",
+    "привязчив",
+    "предан",
+    "сообразительн",
+    "умн",
+    "самостоятельн",
+    "независим",
+    "чистоплотн",
+    "аккуратн",
+    "мурлыч",
+    "тих",
+    "молчалив",
+    "болтлив",
+    "характер",
+    "темперамент",
+    "стеснительн",
+    "пуглив",
+    "боязлив",
+    "осторожн",
+    "недоверчив",
+    "агрессивн",
+    "кусает",
+    "царапает",
+    "шипит",
+    "дик",
+    "нелюдим",
+    "вредн",
+    "ревнив",
+    "навязчив",
+    "энергичн",
+    "подвижн",
+    "шаловлив",
+    "любопытн",
+    "смел",
+    "храбр",
+    "труслив",
     "добродушн",
 ];
 
@@ -893,8 +1051,22 @@ fn extract_health(lowered: &str) -> PetFact {
 
 fn extract_food_care(lowered: &str) -> PetFact {
     const TERMS: &[&str] = &[
-        "кушает", "кушать", "ест ", "питани", "корм", "сушк", "влажн", "натуралк",
-        "рацион", "неприхотлив", "уход", "расчес", "вычес", "купа", "мыть", "чистоплотн",
+        "кушает",
+        "кушать",
+        "ест ",
+        "питани",
+        "корм",
+        "сушк",
+        "влажн",
+        "натуралк",
+        "рацион",
+        "неприхотлив",
+        "уход",
+        "расчес",
+        "вычес",
+        "купа",
+        "мыть",
+        "чистоплотн",
         "аккуратн",
     ];
     let mut selected = Vec::new();
@@ -924,12 +1096,41 @@ fn extract_food_care(lowered: &str) -> PetFact {
 
 fn extract_reason(lowered: &str) -> PetFact {
     const TERMS: &[&str] = &[
-        "причин", "отдаю потому", "отдаем потому", "потому что", "переезд", "переезжа",
-        "аллерги", "родились", "родила", "не ужива", "не поладил", "нет времени",
-        "не можем больше", "не имеем возможности", "вынужден", "к сожалению",
-        "семейным обстоятельств", "смена работы", "уезжаю", "уезжаем", "беременн", "развод",
-        "подобрал", "нашли", "нашел", "спасли", "спасен", "выброшен", "прибил", "прибилась",
-        "подкинул", "отказник", "отказн", "не получается оставить", "не могу оставить",
+        "причин",
+        "отдаю потому",
+        "отдаем потому",
+        "потому что",
+        "переезд",
+        "переезжа",
+        "аллерги",
+        "родились",
+        "родила",
+        "не ужива",
+        "не поладил",
+        "нет времени",
+        "не можем больше",
+        "не имеем возможности",
+        "вынужден",
+        "к сожалению",
+        "семейным обстоятельств",
+        "смена работы",
+        "уезжаю",
+        "уезжаем",
+        "беременн",
+        "развод",
+        "подобрал",
+        "нашли",
+        "нашел",
+        "спасли",
+        "спасен",
+        "выброшен",
+        "прибил",
+        "прибилась",
+        "подкинул",
+        "отказник",
+        "отказн",
+        "не получается оставить",
+        "не могу оставить",
         "невозможно оставить",
     ];
     for (start, end) in paragraph_fragments(lowered) {
@@ -963,18 +1164,47 @@ fn extract_multiple_pets(lowered: &str) -> PetFact {
 }
 
 static DISTRICT_NAMES: &[&str] = &[
-    "алмалинск", "ауэзовск", "бостандыкск", "жетысуск", "медеуск", "наурызбайск",
-    "турксибск", "алатауск",
+    "алмалинск",
+    "ауэзовск",
+    "бостандыкск",
+    "жетысуск",
+    "медеуск",
+    "наурызбайск",
+    "турксибск",
+    "алатауск",
 ];
 static MICRODISTRICTS: &[&str] = &[
-    "орбита", "самал", "жулдыз", "аксай", "казахфильм", "коктем", "тастак", "айнабулак",
-    "кулагер", "ожет", "шугыла", "алгабас", "калкаман", "таусамалы", "рахат", "мамыр",
-    "алмагуль", "ерменсай", "горный гигант", "керемет", "нурлытау", "думан", "коктобе",
+    "орбита",
+    "самал",
+    "жулдыз",
+    "аксай",
+    "казахфильм",
+    "коктем",
+    "тастак",
+    "айнабулак",
+    "кулагер",
+    "ожет",
+    "шугыла",
+    "алгабас",
+    "калкаман",
+    "таусамалы",
+    "рахат",
+    "мамыр",
+    "алмагуль",
+    "ерменсай",
+    "горный гигант",
+    "керемет",
+    "нурлытау",
+    "думан",
+    "коктобе",
     "пирогово",
 ];
 
 fn extract_district(lowered: &str, listing_district: Option<&str>) -> PetFact {
-    if let Some(district) = listing_district.map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(district) = listing_district
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         return PetFact::confirmed(district, Some(district.to_string()));
     }
     for stem in DISTRICT_NAMES {
@@ -995,7 +1225,10 @@ fn extract_district(lowered: &str, listing_district: Option<&str>) -> PetFact {
     for micro in MICRODISTRICTS {
         if let Some(index) = lowered.find(micro) {
             let value = (*micro).to_string();
-            return PetFact::confirmed(value.clone(), Some(snippet(lowered, index, index + micro.len())));
+            return PetFact::confirmed(
+                value.clone(),
+                Some(snippet(lowered, index, index + micro.len())),
+            );
         }
     }
     PetFact::default()
@@ -1010,10 +1243,34 @@ static DELIVERY_POSITIVE: Lazy<Regex> = Lazy::new(|| {
         .expect("valid delivery positive regex")
 });
 static HANDOVER_TERMS: &[&str] = &[
-    "самовывоз", "самозабор", "забрать", "заберете", "заберет", "подъехать", "подъеду",
-    "приехать", "встрет", "встреч", "у метро", "возле метро", "рядом с метро", "передам",
-    "лично", "забирать с", "находится в", "живет в", "живем в", "привезем", "привезу",
-    "отвезу", "отвезем", "доставлю", "доставка", "перевозка", "переноска", "курьер",
+    "самовывоз",
+    "самозабор",
+    "забрать",
+    "заберете",
+    "заберет",
+    "подъехать",
+    "подъеду",
+    "приехать",
+    "встрет",
+    "встреч",
+    "у метро",
+    "возле метро",
+    "рядом с метро",
+    "передам",
+    "лично",
+    "забирать с",
+    "находится в",
+    "живет в",
+    "живем в",
+    "привезем",
+    "привезу",
+    "отвезу",
+    "отвезем",
+    "доставлю",
+    "доставка",
+    "перевозка",
+    "переноска",
+    "курьер",
 ];
 
 fn extract_handover(lowered: &str) -> PetFact {
@@ -1073,11 +1330,7 @@ fn collect_quotes_and_missing(profile: &mut PetProfile) {
 /// Extracts the structured profile from one listing. The source quotes are
 /// always real substrings of the title/description, never generated text.
 pub fn extract_profile(listing: &Listing) -> PetProfile {
-    let raw = format!(
-        "{}\n{}",
-        listing.title,
-        listing.description
-    );
+    let raw = format!("{}\n{}", listing.title, listing.description);
     let attributes_text = listing
         .attributes
         .values()
@@ -1205,7 +1458,9 @@ fn regex_matches_unnegated(text: &str, regex: &Regex) -> Option<String> {
         let negated = ["не ", "без ", "нет ", "не имеет "]
             .iter()
             .any(|marker| prefix.contains(marker))
-            || [" не ", " нет", " отсутств"].iter().any(|marker| suffix.contains(marker));
+            || [" не ", " нет", " отсутств"]
+                .iter()
+                .any(|marker| suffix.contains(marker));
         if !negated {
             return Some(snippet(text, start, end));
         }
@@ -1302,17 +1557,65 @@ fn title_species_is_absent(title_lower: &str) -> bool {
 }
 
 const OTHER_CITIES: &[&str] = &[
-    "астан", "шымкент", "актобе", "тараз", "павлодар", "усть-каменогорск", "семей",
-    "атырау", "костанай", "кызылорд", "актау", "уральск", "петропавловск", "туркестан",
-    "темиртау", "экибастуз", "рудный", "жезказган", "балхаш", "кокшетау", "талдыкорган",
+    "астан",
+    "шымкент",
+    "актобе",
+    "тараз",
+    "павлодар",
+    "усть-каменогорск",
+    "семей",
+    "атырау",
+    "костанай",
+    "кызылорд",
+    "актау",
+    "уральск",
+    "петропавловск",
+    "туркестан",
+    "темиртау",
+    "экибастуз",
+    "рудный",
+    "жезказган",
+    "балхаш",
+    "кокшетау",
+    "талдыкорган",
 ];
 const SUBURBS: &[&str] = &[
-    "каскелен", "талгар", "есик", "иссык", "конаев", "капшагай", "боралдай", "узынагаш",
-    "шелек", "чилик", "жаркент", "хоргос", "алматинская область", "алматинской области",
-    "алматинскую область", "алматинской обл", "райымбек", "кеген", "нарынкол",
-    "ескельды", "сарыозек", "баканас", "бахбахты", "ават", "жаланаш", "тургень",
-    "турген", "таутургень", "кыргауылды", "енибек", "шиликтобе", "бесагаш", "кызылкайрат",
-    "алмалыбак", "ыссык", "шыгыс",
+    "каскелен",
+    "талгар",
+    "есик",
+    "иссык",
+    "конаев",
+    "капшагай",
+    "боралдай",
+    "узынагаш",
+    "шелек",
+    "чилик",
+    "жаркент",
+    "хоргос",
+    "алматинская область",
+    "алматинской области",
+    "алматинскую область",
+    "алматинской обл",
+    "райымбек",
+    "кеген",
+    "нарынкол",
+    "ескельды",
+    "сарыозек",
+    "баканас",
+    "бахбахты",
+    "ават",
+    "жаланаш",
+    "тургень",
+    "турген",
+    "таутургень",
+    "кыргауылды",
+    "енибек",
+    "шиликтобе",
+    "бесагаш",
+    "кызылкайрат",
+    "алмалыбак",
+    "ыссык",
+    "шыгыс",
 ];
 
 fn is_wanted(lowered: &str) -> bool {
@@ -1353,9 +1656,18 @@ fn found_lost_context(lowered: &str, start: usize) -> bool {
         .map(|(index, _)| index)
         .unwrap_or(0);
     let prefix = &lowered[prefix_start..start];
-    ["наверное", "возможно", "видимо", "нашли", "найден", "найдена", "подобрали", "похоже"]
-        .iter()
-        .any(|marker| prefix.contains(marker))
+    [
+        "наверное",
+        "возможно",
+        "видимо",
+        "нашли",
+        "найден",
+        "найдена",
+        "подобрали",
+        "похоже",
+    ]
+    .iter()
+    .any(|marker| prefix.contains(marker))
 }
 
 const WORD_SUFFIXES: &[&str] = &[
@@ -1400,7 +1712,11 @@ fn marker_position(text: &str, marker: &str) -> Option<usize> {
     None
 }
 
-fn city_exclusion(listing: &Listing, filters: &PetFilters, lowered: &str) -> (Option<String>, bool) {
+fn city_exclusion(
+    listing: &Listing,
+    filters: &PetFilters,
+    lowered: &str,
+) -> (Option<String>, bool) {
     let requested = filters.city.trim().to_lowercase().replace('ё', "е");
     let listing_city = listing
         .city
@@ -1427,9 +1743,16 @@ fn city_exclusion(listing: &Listing, filters: &PetFilters, lowered: &str) -> (Op
             .map(|(index, _)| index)
             .unwrap_or(0);
         let prefix = &lowered[prefix_start..position];
-        ["доставка в", "доставлю в", "отправлю в", "отвезу в", "привезу в", "переезжаю в"]
-            .iter()
-            .any(|marker| prefix.contains(marker))
+        [
+            "доставка в",
+            "доставлю в",
+            "отправлю в",
+            "отвезу в",
+            "привезу в",
+            "переезжаю в",
+        ]
+        .iter()
+        .any(|marker| prefix.contains(marker))
     };
     let mentions_other_city = OTHER_CITIES.iter().find_map(|city| {
         marker_position(lowered, city)
@@ -1442,9 +1765,8 @@ fn city_exclusion(listing: &Listing, filters: &PetFilters, lowered: &str) -> (Op
             .map(|_| *suburb)
     });
     if requested == "алматы" {
-        let city_is_almaty = listing_city.is_empty()
-            || listing_city == "алматы"
-            || listing_city.contains("алматы");
+        let city_is_almaty =
+            listing_city.is_empty() || listing_city == "алматы" || listing_city.contains("алматы");
         let city_is_suburb = SUBURBS
             .iter()
             .any(|suburb| contains_word_marker(&listing_city, suburb))
@@ -1497,13 +1819,9 @@ pub fn analyze_listing(listing: &Listing, filters: &PetFilters) -> (PetProfile, 
     // Paid/exchange/deposit/symbolic compensation. Price type and positive
     // numeric price are authoritative, text markers catch "free" category
     // ads that still ask for food or money.
-    let price_not_free = matches!(
-        listing.price_type,
-        PriceType::Exchange
-    ) || matches!(
-        listing.price_type,
-        PriceType::Fixed | PriceType::Negotiable
-    ) && listing.price_kzt.unwrap_or(0) > 0
+    let price_not_free = matches!(listing.price_type, PriceType::Exchange)
+        || matches!(listing.price_type, PriceType::Fixed | PriceType::Negotiable)
+            && listing.price_kzt.unwrap_or(0) > 0
         || listing.price_kzt.unwrap_or(0) > 0;
     let paid_text = paid_exclusion(&lowered);
     if price_not_free || paid_text.is_some() {
@@ -1536,9 +1854,10 @@ pub fn analyze_listing(listing: &Listing, filters: &PetFilters) -> (PetProfile, 
     let free_price = listing.price_type == PriceType::Free || listing.price_kzt == Some(0);
     let free_text = FREE_RE.is_match(&lowered);
     let handover_positive = ADOPTION_POSITIVE_RE.is_match(&lowered) || free_price || free_text;
-    let price_ok = (free_price || free_text || (handover_positive && !price_not_free && paid_text.is_none()))
-        && !price_not_free
-        && paid_text.is_none();
+    let price_ok =
+        (free_price || free_text || (handover_positive && !price_not_free && paid_text.is_none()))
+            && !price_not_free
+            && paid_text.is_none();
     let free = price_ok;
 
     if is_wanted(&lowered) {
@@ -1589,8 +1908,11 @@ pub fn analyze_listing(listing: &Listing, filters: &PetFilters) -> (PetProfile, 
                 .as_deref()
                 .unwrap_or_default()
                 .to_lowercase();
-            if value.contains("приуча") || value.contains("учим") || value.contains("учится")
-                || value.contains("обуча") || value.contains("үйреніп")
+            if value.contains("приуча")
+                || value.contains("учим")
+                || value.contains("учится")
+                || value.contains("обуча")
+                || value.contains("үйреніп")
             {
                 reasons.push("litter_in_progress".into());
                 "in_progress"
@@ -1614,12 +1936,14 @@ pub fn analyze_listing(listing: &Listing, filters: &PetFilters) -> (PetProfile, 
             }
         }
     };
-    if !free && !reasons.iter().any(|reason| {
-        matches!(
-            reason.as_str(),
-            "paid" | "exchange" | "deposit" | "symbolic_compensation"
-        )
-    }) {
+    if !free
+        && !reasons.iter().any(|reason| {
+            matches!(
+                reason.as_str(),
+                "paid" | "exchange" | "deposit" | "symbolic_compensation"
+            )
+        })
+    {
         reasons.push("not_free_adoption".into());
     }
     if !handover_positive && !reasons.iter().any(|reason| reason == "free") {
@@ -1659,7 +1983,13 @@ pub fn analyze_listing(listing: &Listing, filters: &PetFilters) -> (PetProfile, 
     }
     if let Some(breed) = filters.normalized_breed()
         && !lowered.contains(&breed)
-        && !profile.breed.value.as_deref().unwrap_or_default().to_lowercase().contains(&breed)
+        && !profile
+            .breed
+            .value
+            .as_deref()
+            .unwrap_or_default()
+            .to_lowercase()
+            .contains(&breed)
     {
         reasons.push("wrong_breed".into());
     }
@@ -1724,24 +2054,30 @@ pub fn is_fresh(listing: &Listing, filters: &PetFilters, now: DateTime<Utc>) -> 
 pub fn age_matches(profile: &PetProfile, group: &str) -> bool {
     let months = profile.age_months;
     match group {
-        "kitten" => months.is_some_and(|value| value <= 12)
-            || profile
-                .age
-                .value
-                .as_deref()
-                .is_some_and(|value| value.contains("котен") || value.contains("малыш")),
-        "adult" => months.is_some_and(|value| value > 12 && value <= 96)
-            || profile
-                .age
-                .value
-                .as_deref()
-                .is_some_and(|value| value.contains("взросл")),
-        "senior" => months.is_some_and(|value| value > 96)
-            || profile
-                .age
-                .value
-                .as_deref()
-                .is_some_and(|value| value.contains("пожил") || value.contains("стар")),
+        "kitten" => {
+            months.is_some_and(|value| value <= 12)
+                || profile
+                    .age
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| value.contains("котен") || value.contains("малыш"))
+        }
+        "adult" => {
+            months.is_some_and(|value| value > 12 && value <= 96)
+                || profile
+                    .age
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| value.contains("взросл"))
+        }
+        "senior" => {
+            months.is_some_and(|value| value > 96)
+                || profile
+                    .age
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| value.contains("пожил") || value.contains("стар"))
+        }
         _ => true,
     }
 }
@@ -1815,11 +2151,9 @@ pub fn merge_listing(existing: &mut Listing, incoming: &Listing) {
         existing.created_at = incoming.created_at;
     }
     if existing.bumped_at.is_none()
-        || incoming.bumped_at.is_some_and(|date| {
-            existing
-                .bumped_at
-                .is_some_and(|current| date > current)
-        })
+        || incoming
+            .bumped_at
+            .is_some_and(|date| existing.bumped_at.is_some_and(|current| date > current))
     {
         existing.bumped_at = incoming.bumped_at.or(existing.bumped_at);
     }
@@ -1963,18 +2297,41 @@ mod tests {
     #[test]
     fn paid_wanted_lost_breeding_goods_and_other_cities_are_excluded() {
         for (title, description, price_type, price) in [
-            ("Британские котята", "Продаются котята, к лотку приучены", PriceType::Fixed, 50_000),
-            ("Кошечка в добрые руки", "Отдам за корм, к лотку приучена", PriceType::Free, 0),
+            (
+                "Британские котята",
+                "Продаются котята, к лотку приучены",
+                PriceType::Fixed,
+                50_000,
+            ),
+            (
+                "Кошечка в добрые руки",
+                "Отдам за корм, к лотку приучена",
+                PriceType::Free,
+                0,
+            ),
             ("Куплю котенка", "Приму в дар котенка", PriceType::Free, 0),
             ("Пропал котик", "Потерялся кот, ищем", PriceType::Free, 0),
-            ("Котята для разведения", "Питомник, к лотку приучены", PriceType::Free, 0),
-            ("Отдам корм для кошек", "Корм сухой, 2 кг", PriceType::Free, 0),
+            (
+                "Котята для разведения",
+                "Питомник, к лотку приучены",
+                PriceType::Free,
+                0,
+            ),
+            (
+                "Отдам корм для кошек",
+                "Корм сухой, 2 кг",
+                PriceType::Free,
+                0,
+            ),
         ] {
             let mut item = listing(title, description);
             item.price_type = price_type;
             item.price_kzt = Some(price);
             let (_, classification) = analyze_listing(&item, &PetFilters::default());
-            assert_eq!(classification.decision, "excluded", "{title}: {classification:?}");
+            assert_eq!(
+                classification.decision, "excluded",
+                "{title}: {classification:?}"
+            );
         }
         let mut other = listing("Кошка ищет дом", "Отдам, к лотку приучена");
         other.city = Some("Астана".into());
@@ -1999,17 +2356,22 @@ mod tests {
         assert_eq!(profile.age.value.as_deref(), Some("3 года"));
         assert_eq!(profile.district.state, FactState::Confirmed);
         assert!(!profile.quotes.is_empty());
-        assert!(profile.quotes.iter().any(|quote| quote.field == "litter_trained"));
-        assert!(profile.missing_info.contains(&"delivery".into()) || profile.delivery.state == FactState::Unknown);
+        assert!(
+            profile
+                .quotes
+                .iter()
+                .any(|quote| quote.field == "litter_trained")
+        );
+        assert!(
+            profile.missing_info.contains(&"delivery".into())
+                || profile.delivery.state == FactState::Unknown
+        );
     }
 
     #[test]
     fn kazakh_variants_negations_and_nearby_neuter_are_handled() {
         let (_, kk) = analyze_listing(
-            &listing(
-                "Мысықтар үйге тегін",
-                "Лотоққа үйретілген, тегін, Алматы",
-            ),
+            &listing("Мысықтар үйге тегін", "Лотоққа үйретілген, тегін, Алматы"),
             &PetFilters::default(),
         );
         assert_eq!(kk.decision, "suitable", "{kk:?}");
@@ -2037,7 +2399,10 @@ mod tests {
 
     #[test]
     fn wrong_city_despite_location_and_suburbs_are_excluded() {
-        let mut wrong_text = listing("Отдам кошку в добрые руки", "К лотку приучена, находимся в Астане");
+        let mut wrong_text = listing(
+            "Отдам кошку в добрые руки",
+            "К лотку приучена, находимся в Астане",
+        );
         wrong_text.city = Some("Алматы".into());
         let (_, classification) = analyze_listing(&wrong_text, &PetFilters::default());
         assert_eq!(classification.decision, "excluded");
@@ -2104,7 +2469,10 @@ mod tests {
         let litter_precision = litter_tp as f64 / (litter_tp + litter_fp).max(1) as f64;
         assert!(precision >= 0.98, "free-adoption precision {precision}");
         assert!(recall >= 0.95, "free-adoption recall {recall}");
-        assert!(litter_precision >= 0.98, "confirmed-litter precision {litter_precision}");
+        assert!(
+            litter_precision >= 0.98,
+            "confirmed-litter precision {litter_precision}"
+        );
         assert!(litter_tp >= 50, "fixture must cover confirmed litter cases");
     }
 }

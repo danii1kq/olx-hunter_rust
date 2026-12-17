@@ -18,8 +18,8 @@ use crate::config::Config;
 use crate::listing::{Listing, olx_id};
 use crate::olx::{CollectOptions, Collector, SearchResult};
 use crate::pet::{
-    PetClassification, PetFilters, PetProfile, analyze_listing, freshness_timestamp,
-    is_fresh, merge_listing, preference_score,
+    PetClassification, PetFilters, PetProfile, analyze_listing, freshness_timestamp, is_fresh,
+    merge_listing, preference_score,
 };
 use crate::service;
 use crate::storage::StorageError;
@@ -466,8 +466,8 @@ fn search_response(
         return Ok(None);
     };
     let stats: Value = serde_json::from_str(&stored.stats_json).unwrap_or_else(|_| json!({}));
-    let parsed: PetSearchStats = serde_json::from_value(stats.clone())
-        .unwrap_or_else(|_| PetSearchStats {
+    let parsed: PetSearchStats =
+        serde_json::from_value(stats.clone()).unwrap_or_else(|_| PetSearchStats {
             counts: PetSearchCounts::default(),
             sources: Vec::new(),
         });
@@ -667,8 +667,7 @@ pub async fn get_pet_card(
     let response = service::db_call(&db_path, move |connection| {
         let now_text = timestamp();
         cleanup_pet_data(connection, &now_text)?;
-        row_to_card(connection, owner_user_id, card_id)
-            .map_err(service::ServiceError::Storage)
+        row_to_card(connection, owner_user_id, card_id).map_err(service::ServiceError::Storage)
     })
     .await?;
     Ok(response)

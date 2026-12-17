@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use chrono::Utc;
 use olx_hunter::analysis::{AnalyseFuture, Analyser, AnalysisError};
 use olx_hunter::api::{AppOptions, RuntimeMode, create_app};
 use olx_hunter::config::{Config, SearchMode};
@@ -82,7 +82,11 @@ impl Collector for PetMockCollector {
                 price_type: PriceType::Fixed,
                 price_kzt: Some(50_000),
                 description: "Продаются котята, к лотку приучены".into(),
-                ..pet_listing("1003", "Британские котята", "Продаются котята, к лотку приучены")
+                ..pet_listing(
+                    "1003",
+                    "Британские котята",
+                    "Продаются котята, к лотку приучены",
+                )
             };
             let untrained = pet_listing(
                 "1004",
@@ -199,9 +203,11 @@ async fn pet_search_is_independent_owner_scoped_and_never_touches_watch_or_marke
     assert_eq!(response.counts.clarify, 1);
     assert_eq!(response.counts.excluded, 2);
     assert_eq!(response.cards.len(), 3);
-    assert!(response.cards.iter().all(|card| {
-        card.decision != "excluded" && card.listing.price_type == PriceType::Free
-    }));
+    assert!(
+        response.cards.iter().all(|card| {
+            card.decision != "excluded" && card.listing.price_type == PriceType::Free
+        })
+    );
     let suitable = response
         .cards
         .iter()
@@ -217,10 +223,7 @@ async fn pet_search_is_independent_owner_scoped_and_never_touches_watch_or_marke
             .contains("лотку")
     );
     assert!(
-        suitable
-            .listing
-            .description
-            .contains("Подробнее"),
+        suitable.listing.description.contains("Подробнее"),
         "duplicate sources are merged preferring richer text"
     );
 
@@ -311,7 +314,12 @@ async fn pet_search_is_independent_owner_scoped_and_never_touches_watch_or_marke
             )
             .unwrap();
     }
-    assert!(get_pet_search(&db, 39, response.id).await.unwrap().is_none());
+    assert!(
+        get_pet_search(&db, 39, response.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let favorite_card = get_pet_card(&db, 39, card_id).await.unwrap().unwrap();
     assert!(favorite_card.favorite);
     let library = olx_hunter::pet_search::pet_library(&db, 39).await.unwrap();
@@ -335,7 +343,10 @@ fn schema_v17_migration_preserves_v16_user_data_and_watch() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("hunter.sqlite3");
     storage::initialize(&db).unwrap();
-    assert_eq!(storage::schema_version(&storage::connect(&db).unwrap()).unwrap(), 17);
+    assert_eq!(
+        storage::schema_version(&storage::connect(&db).unwrap()).unwrap(),
+        17
+    );
     {
         let connection = storage::connect(&db).unwrap();
         connection
@@ -367,7 +378,13 @@ fn schema_v17_migration_preserves_v16_user_data_and_watch() {
     storage::initialize(&db).unwrap();
     let connection = storage::connect(&db).unwrap();
     assert_eq!(storage::schema_version(&connection).unwrap(), 17);
-    for table in ["runs", "listings", "watches", "user_configs", "market_observations"] {
+    for table in [
+        "runs",
+        "listings",
+        "watches",
+        "user_configs",
+        "market_observations",
+    ] {
         assert_eq!(
             connection
                 .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {

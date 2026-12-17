@@ -1699,9 +1699,7 @@ pub async fn refresh_market_for_listing(
     let lock_key = format!("{}|{scope_key}|{city_key}", db_path.display());
     let start_epoch = refresh_epoch(&lock_key);
 
-    if !force
-        && let Some(cache) = fresh_refresh_cache(&db_path, &scope_key, &city_key).await?
-    {
+    if !force && let Some(cache) = fresh_refresh_cache(&db_path, &scope_key, &city_key).await? {
         return compute_assessment(
             &db_path,
             &target,
@@ -1715,9 +1713,7 @@ pub async fn refresh_market_for_listing(
 
     let lock = refresh_lock(&lock_key).await;
     let _guard = lock.lock().await;
-    if !force
-        && let Some(cache) = fresh_refresh_cache(&db_path, &scope_key, &city_key).await?
-    {
+    if !force && let Some(cache) = fresh_refresh_cache(&db_path, &scope_key, &city_key).await? {
         return compute_assessment(
             &db_path,
             &target,

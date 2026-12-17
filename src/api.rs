@@ -343,7 +343,10 @@ pub fn create_app_with_state(options: AppOptions) -> (Router, AppState) {
         .route("/api/profiles/{profile_id}", delete(delete_profile))
         .route("/api/pets/search", post(pet_search))
         .route("/api/pets/library", get(pet_library))
-        .route("/api/chat", post(listing_chat).layer(axum::extract::DefaultBodyLimit::max(4096)))
+        .route(
+            "/api/chat",
+            post(listing_chat).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route("/api/pets/search/{search_id}", get(pet_search_status))
         .route("/api/pets/{card_id}", get(pet_card))
         .route("/api/pets/{card_id}/favorite", post(pet_favorite))
@@ -757,10 +760,7 @@ struct PetHideUpdate {
     hidden: Option<bool>,
 }
 
-fn pet_search_owner(
-    state: &AppState,
-    context: &Option<axum::Extension<TelegramContext>>,
-) -> i64 {
+fn pet_search_owner(state: &AppState, context: &Option<axum::Extension<TelegramContext>>) -> i64 {
     request_owner(state, context).unwrap_or(0)
 }
 
@@ -768,9 +768,7 @@ fn pet_search_error(error: crate::pet_search::PetSearchError) -> ApiError {
     use crate::pet_search::PetSearchError;
     match error {
         PetSearchError::Invalid(message) => ApiError::bad_request(message),
-        PetSearchError::Collector(message) => {
-            ApiError::new(StatusCode::BAD_GATEWAY, message)
-        }
+        PetSearchError::Collector(message) => ApiError::new(StatusCode::BAD_GATEWAY, message),
         PetSearchError::Database(message) => {
             ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
         }
@@ -802,15 +800,31 @@ async fn listing_chat(
     use crate::chat::Error;
     let owner = request_owner(&state, &context);
     if state.mode == RuntimeMode::Telegram && owner.is_none() {
-        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Войдите через Telegram"));
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "Войдите через Telegram",
+        ));
     }
-    state.chat.ask(&state.db_path, owner, question).await.map(Json).map_err(|e| match e {
-        Error::Invalid => ApiError::bad_request("Введите вопрос до 500 символов."),
-        Error::Expired => ApiError::conflict("Карточка изменилась или чат устарел. Начните новый чат."),
-        Error::NotFound => ApiError::new(StatusCode::NOT_FOUND, "Объявление недоступно."),
-        Error::Busy => ApiError::new(StatusCode::TOO_MANY_REQUESTS, "Чат занят или исчерпан лимит вопросов. Попробуйте позже."),
-        Error::Unavailable => ApiError::new(StatusCode::BAD_GATEWAY, "Не удалось получить ответ. Попробуйте ещё раз."),
-    })
+    state
+        .chat
+        .ask(&state.db_path, owner, question)
+        .await
+        .map(Json)
+        .map_err(|e| match e {
+            Error::Invalid => ApiError::bad_request("Введите вопрос до 500 символов."),
+            Error::Expired => {
+                ApiError::conflict("Карточка изменилась или чат устарел. Начните новый чат.")
+            }
+            Error::NotFound => ApiError::new(StatusCode::NOT_FOUND, "Объявление недоступно."),
+            Error::Busy => ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Чат занят или исчерпан лимит вопросов. Попробуйте позже.",
+            ),
+            Error::Unavailable => ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "Не удалось получить ответ. Попробуйте ещё раз.",
+            ),
+        })
 }
 
 async fn pet_library(
@@ -852,7 +866,10 @@ async fn pet_card(
         .map_err(pet_search_error)?;
     match card {
         Some(card) => Ok(Json(card)),
-        None => Err(ApiError::new(StatusCode::NOT_FOUND, "Карточка питомца не найдена")),
+        None => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Карточка питомца не найдена",
+        )),
     }
 }
 
@@ -874,7 +891,10 @@ async fn pet_favorite(
     .map_err(pet_search_error)?;
     match favorite {
         Some(favorite) => Ok(Json(json!({"id": card_id, "favorite": favorite}))),
-        None => Err(ApiError::new(StatusCode::NOT_FOUND, "Карточка питомца не найдена")),
+        None => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Карточка питомца не найдена",
+        )),
     }
 }
 
@@ -896,7 +916,10 @@ async fn pet_hide(
     .map_err(pet_search_error)?;
     match hidden {
         Some(hidden) => Ok(Json(json!({"id": card_id, "hidden": hidden}))),
-        None => Err(ApiError::new(StatusCode::NOT_FOUND, "Карточка питомца не найдена")),
+        None => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Карточка питомца не найдена",
+        )),
     }
 }
 
