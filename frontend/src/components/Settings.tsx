@@ -1,7 +1,7 @@
 import { AccessAdmin, AdminStatsPanel } from "./Admin"
-﻿import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import * as Dialog from "@radix-ui/react-dialog"
-import { Check, ChevronDown, ChevronLeft, ChevronRight, LockKeyhole, X, UserRoundCog, Trash2, FolderOpen, ListChecks, ScanLine, Radar, Settings2 } from "lucide-react"
+import { Check, ChevronDown, ChevronLeft, ChevronRight, LockKeyhole, X, UserRoundCog, Trash2, FolderOpen, ListChecks, ScanLine, Radar, PawPrint, Settings2 } from "lucide-react"
 import { defaultConfig, type AccessUser, type AdminStats, type CategoryNode, type CategorySuggestion, type Config, type SavedProfile } from "../types"
 
 type Props = {
@@ -24,6 +24,7 @@ type Props = {
   savedProfiles?: SavedProfile[]
   onSaveProfile?: (name: string, config: Config) => Promise<void>
   onDeleteProfile?: (id: number) => Promise<void>
+  onPets: () => void
   onClose: () => void
   onSave: (config: Config, key: string, restart?: boolean) => Promise<void>
 }
@@ -32,7 +33,7 @@ function cleanInt(value: string): string {
   return value.replace(/\D/g, "").replace(/^0+(?=\d)/, "")
 }
 
-export function Settings({ activeConfig, profileIssue, startWithProfiles, open, required, config, hasKey, telegram, returnFocus, watching = false, isAdmin = false, categories = [], onSuggestCategory, onListUsers, onSetAccess, onLoadStats, savedProfiles = [], onSaveProfile, onDeleteProfile, onClose, onSave }: Props) {
+export function Settings({ activeConfig, profileIssue, startWithProfiles, open, required, config, hasKey, telegram, returnFocus, watching = false, isAdmin = false, categories = [], onSuggestCategory, onListUsers, onSetAccess, onLoadStats, savedProfiles = [], onSaveProfile, onDeleteProfile, onPets, onClose, onSave }: Props) {
   const [screen, setScreen] = useState<"edit" | "profiles" | "admin">(startWithProfiles ? "profiles" : "edit")
   const initial = config ?? defaultConfig
   const [query, setQuery] = useState(initial.query)
@@ -286,7 +287,13 @@ export function Settings({ activeConfig, profileIssue, startWithProfiles, open, 
           <div className="sheet-scroll settings-fields">
           {activeConfig && (query !== activeConfig.query || city !== activeConfig.city) &&
             <p className="form-hint">Сейчас ищем «{activeConfig.query}» в городе {activeConfig.city}. Новые условия вступят в силу после перезапуска.</p>}
-          {required && <p className="setup-intro">Подберём объявления по вашему бюджету и покажем, какие стоит проверить.</p>}
+          {required && <>
+            <button className="settings-link" type="button" disabled={saving}
+              onClick={() => { if (!dirty || window.confirm("Перейти к питомцам без сохранения настроек товара?")) onPets() }}>
+              <PawPrint size={19} />Ищу кошку в Алматы<ChevronRight size={18} />
+            </button>
+            <p className="setup-intro">Для поиска товаров укажите запрос, город и бюджет.</p>
+          </>}
           {!required && <button className="settings-link" type="button" onClick={() => { setScreen("profiles"); setProfileNotice(""); setError("") }}>
             <FolderOpen size={19} /> Мои поиски <ChevronRight size={18} /></button>}
           {profileNotice && <p className="form-hint" role="status">{profileNotice}</p>}

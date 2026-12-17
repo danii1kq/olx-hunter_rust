@@ -53,7 +53,7 @@ export default function App() {
   const [error, setError] = useState("")
   const [notice, setNotice] = useState("")
   const [exporting, setExporting] = useState(false)
-  const settingsOpen = panel === "profiles" || panel === "settings" || (!!boot && !boot.setup_completed)
+  const settingsOpen = panel === "profiles" || panel === "settings" || (home && !!boot && !boot.setup_completed)
   const profiles = useProfiles(request, token, settingsOpen)
   const catalog = useCatalog({ request, token, scope, run, onError: setError, visible: monitor.visible,
     cycle: run && run.id === watch?.run_id ? watch?.last_cycle_at : null, refresh: monitor.tick })
@@ -172,8 +172,8 @@ export default function App() {
   const settings = settingsOpen && <Settings {...profiles} open required={!boot.setup_completed} config={boot.config}
     hasKey={boot.has_key} telegram={telegram} isAdmin={!!tgUser?.is_admin} watching={watching}
     activeConfig={watch?.active ? watch.profile : null} startWithProfiles={panel === "profiles"}
-    onClose={() => setPanel(null)} onSave={saveSettings} returnFocus={returnFocus} />
-  if (!boot.setup_completed) return settings
+    onClose={() => setPanel(null)} onPets={() => navigate("pets")} onSave={saveSettings} returnFocus={returnFocus} />
+  if (!boot.setup_completed && settingsOpen) return settings
 
   const profile = historyRun ? historyRun.profile : watch?.active ? watch.profile ?? job.run?.profile ?? latest?.profile :
     (monitor.running && job.run ? job.run.profile : boot.config)
@@ -210,7 +210,7 @@ export default function App() {
             <div className="utilities">
               <button className="icon-btn" onClick={toggleTheme} aria-label={theme === "dark" ? "Светлая тема" : "Тёмная тема"}>
                 {theme === "dark" ? <Sun size={20} /> : <Moon size={20} />}</button>
-              { !petMode && <button className="icon-btn" aria-label="Настройки поиска" onClick={e => open("settings", e.currentTarget)}><Settings2 size={22} /></button>}
+              { !petMode && <button className={home ? "edit-search" : "icon-btn"} aria-label="Настройки поиска" onClick={e => open("settings", e.currentTarget)}><Settings2 size={20} />{home && "Изменить"}</button>}
             </div>
           </div>
           {page === "favorites" && <div className="tabs saved-tabs" role="group" aria-label="Раздел избранного">

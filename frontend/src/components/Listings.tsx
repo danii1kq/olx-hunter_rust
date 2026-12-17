@@ -201,6 +201,9 @@ export function ListingDetail({ item, close, toggle, saving, returnFocus, token,
           </>}
         </section>
         <Pricing item={item} request={request} token={token} onUpdated={onUpdated} />
+        {listing.description?.trim() && <Block title="Описание продавца">
+          <p className="seller-description">{listing.description}</p>
+        </Block>}
         {analysis && (stale
           ? <details className="detail-section stale-analysis">
               <summary>Старая оценка ИИ (скрыта)<ChevronDown size={18} /></summary>

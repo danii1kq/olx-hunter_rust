@@ -121,7 +121,9 @@ button:active, .btn:active { background-color: var(--tint); }
   .utilities { order: 3; margin-left: 0; }
 }
 .utilities .icon-btn { color: var(--text); }
-.profile-card, .past-title { text-align: left; min-width: 0; }
+.edit-search { display: flex; align-items: center; justify-content: center; gap: 5px; padding: 0 10px 0 4px; min-height: 44px; font-size: 14px; font-weight: 600; color: var(--accent); }
+.seller-description { white-space: pre-line; overflow-wrap: anywhere; }
+.profile-card, .past-title { flex: 1; text-align: left; min-width: 0; }
 h1 { font-size: 25px; line-height: 1.22; font-weight: 720; letter-spacing: -.038em; }
 .profile-card h1 { display: flex; gap: 6px; align-items: center; }
 .profile-card h1 svg { color: var(--accent); }

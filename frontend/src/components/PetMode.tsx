@@ -17,7 +17,7 @@ const fieldLabels: Record<string, string> = {
   litter_trained: "Лоток", scratching_post: "Когтеточка", neutered: "Стерилизация",
   vaccinated: "Прививки", parasites_treated: "Обработка от паразитов", passport: "Ветпаспорт",
   temperament: "Характер", health: "Здоровье", food_care: "Питание и уход", reason: "Причина отдачи",
-  multiple_pets: "Несколько животных", district: "Район", handover: "Передача", delivery: "Доставка",
+  multiple_pets: "Количество", district: "Район", handover: "Передача", delivery: "Доставка",
 }
 
 const reasonLabels: Record<string, string> = {
