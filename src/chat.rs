@@ -1,9 +1,6 @@
 //! Listing-scoped advice. No tools, browser, shell or model-selected destinations.
 mod search;
-use crate::{
-    analysis, config::AiConfig, listing::Listing, market::MarketAssessment, pet_search, product,
-    service,
-};
+use crate::{analysis, listing::Listing, market::MarketAssessment, pet_search, product, service};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use rusqlite::OptionalExtension;
@@ -251,7 +248,10 @@ fn refused() -> Reply {
     }
 }
 async fn bounded(req: reqwest::RequestBuilder, max: usize) -> Option<String> {
-    let mut response = req.send().await.ok()?;
+    read_bounded(req.send().await.ok()?, max).await
+}
+
+async fn read_bounded(mut response: reqwest::Response, max: usize) -> Option<String> {
     if !response.status().is_success() || response.content_length().is_some_and(|n| n > max as u64)
     {
         return None;
@@ -312,18 +312,37 @@ impl Chat {
     }
     async fn answer(&self, input: &Value) -> Result<Answer, Error> {
         let key = analysis::llm_api_key().ok_or(Error::Unavailable)?;
-        let config = AiConfig::default();
-        for model in analysis::model_candidates(&config.model, config.fallback_model.as_deref()) {
-            let body = json!({"model":model,"max_tokens":950,
-                "reasoning_effort":if model.starts_with("muse-ember"){"minimal"}else{"none"},
-                "messages":[{"role":"system","content":POLICY},{"role":"user","content":input.to_string()}]});
+        // Text-only chat is independent of the user's photo analysis profile.
+        // Do not send the retired muse-ember-1.1-free as a first attempt.
+        let body = json!({
+            "model":"hy4-flash", "max_tokens":950, "reasoning_effort":"none",
+            "messages":[{"role":"system","content":POLICY},{"role":"user","content":input.to_string()}]
+        });
+        for attempt in 0..2 {
+            if attempt != 0 {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
             let req = self
                 .client
                 .post(analysis::MODEL_ENDPOINT)
                 .bearer_auth(&key)
                 .header("x-opencode-session", uuid::Uuid::new_v4().to_string())
                 .json(&body);
-            if let Some(raw) = bounded(req, 100_000).await
+            let response = match req.send().await {
+                Ok(res) => res,
+                Err(_) => continue,
+            };
+            let status = response.status();
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(Error::Busy);
+            }
+            if status.is_server_error() {
+                continue;
+            }
+            if !status.is_success() {
+                return Err(Error::Unavailable);
+            }
+            if let Some(raw) = read_bounded(response, 100_000).await
                 && let Some(answer) = parse(&raw)
             {
                 return Ok(answer);
