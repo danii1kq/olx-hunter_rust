@@ -197,6 +197,7 @@ export async function openHunter(page: Page, options: Options = {}) {
     if (path === "telegram/auth") return respond({ token: "test", access: true, user_id: 7, is_admin: !!options.admin })
     if (path === "bootstrap") return respond({ mode: options.local ? "local" : "telegram", token: "test",
       config: options.setup === false ? null : state.saved, setup_completed: options.setup !== false, has_key: true })
+    if (path === "pets/library") return respond({ latest: null, marked: state.petCards.filter(c => c.favorite || c.hidden) })
     if (path === "pets/search" && method === "POST") {
       state.petSearchFilters = { ...defaultPetFilters, ...req.postDataJSON() }
       const visible = state.petCards.filter(card => !card.hidden)

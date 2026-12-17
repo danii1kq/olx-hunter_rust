@@ -1,12 +1,15 @@
 import * as Dialog from "@radix-ui/react-dialog"
 import { useEffect, useState } from "react"
 import {
-  ArrowUpRight, Bookmark, Check, ChevronDown, Copy, EyeOff, MapPin, PawPrint, Search, X,
+  ArrowUpRight, Bookmark, Check, ChevronDown, Copy, EyeOff, MapPin, PawPrint, RefreshCw, RotateCcw, SlidersHorizontal, X,
 } from "lucide-react"
 import type { Request } from "../hooks/useSession"
 import { date, safeImageUrl, safeOlxLink } from "../lib/listing"
-import { defaultPetFilters, type PetCard, type PetFact, type PetFilters, type PetProfile, type PetSearchResponse } from "../types"
+import { defaultPetFilters, type PetCard, type PetFact, type PetFilters, type PetSearchResponse } from "../types"
 import { Gallery } from "./Gallery"
+
+import { telegramWebApp } from "../telegram"
+import { PetFiltersSheet, PetStart, preferences } from "./PetSearch"
 
 const fieldLabels: Record<string, string> = {
   species: "Вид", name: "Имя", sex: "Пол", age: "Возраст", color: "Окрас", breed: "Порода",
@@ -17,6 +20,8 @@ const fieldLabels: Record<string, string> = {
 }
 
 const reasonLabels: Record<string, string> = {
+  unknown_age: "Уточните возраст",
+  unknown_sex: "Уточните пол",
   litter_in_progress: "Сейчас приучается к лотку",
   litter_in_gift: "Лоток предлагают в подарок, приученность не подтверждена",
   litter_unknown: "Не указано, приучен ли питомец к лотку",
@@ -48,438 +53,255 @@ const questionByField: Record<string, string> = {
   scratching_post: "приучен ли питомец к когтеточке",
 }
 
-function factStateLabel(fact: PetFact) {
-  if (fact.state === "confirmed") return "подтверждено"
-  if (fact.state === "denied") return "нет"
-  return "не указано"
+
+function litter(card: PetCard) {
+  if (card.profile.litter_trained.state === "confirmed") return "Знает лоток"
+  if (card.profile.litter_trained.state === "denied") return "Не приучен к лотку"
+  if (card.reasons.includes("litter_in_progress")) return "Приучается к лотку"
+  return "Уточнить про лоток"
 }
 
-function factValue(fact: PetFact | undefined, field?: string) {
-  if (!fact) return "Не указано"
-  if (fact.state === "unknown" && !fact.value) return "Не указано"
-  if (field === "sex") {
-    if (fact.value === "male") return fact.state === "confirmed" ? "Мальчик" : "Не указан"
-    if (fact.value === "female") return fact.state === "confirmed" ? "Девочка" : "Не указан"
-    if (fact.value === "mixed") return "Не указан"
-  }
-  if (field === "species" && fact.value === "cat") return "Кошка"
-  if (!fact.value) return fact.state === "denied" ? "Нет" : "Не указано"
-  return fact.value
+function summary(card: PetCard) {
+  const { sex, age, color } = card.profile
+  return [sex.value === "male" ? "Мальчик" : sex.value === "female" ? "Девочка" : "",
+    age.value, color.value].filter(Boolean).join(" · ")
 }
 
-function litterLabel(card: PetCard) {
-  const fact = card.profile.litter_trained
-  if (fact.state === "confirmed") return "К лотку приучен"
-  if (fact.state === "denied") return "Не приучен к лотку"
-  const value = (fact.value ?? "").toLowerCase()
-  if (card.reasons.includes("litter_in_progress") || value.includes("приуча")) return "Приучается к лотку"
-  if (card.reasons.includes("litter_in_gift") || value.includes("подар")) return "Лоток в подарок"
-  if (card.reasons.includes("litter_ambiguous")) return "Лоток под вопросом"
-  return "Лоток не указан"
-}
-
-function shortSummary(profile: PetProfile) {
-  const age = factValue(profile.age, "age")
-  const sex = factValue(profile.sex, "sex")
-  const color = factValue(profile.color, "color")
-  const breed = factValue(profile.breed, "breed")
-  return [
-    sex !== "Не указан" && sex !== "Не указано" ? sex : "",
-    age !== "Не указано" ? age : "",
-    color !== "Не указано" ? color : "",
-    breed !== "Не указано" ? breed : "",
-  ].filter(Boolean).join(" · ")
-}
-
-function ownerMessage(card: PetCard) {
-  const questions: string[] = []
-  const add = (text: string) => { if (!questions.includes(text)) questions.push(text) }
-  if (card.reasons.includes("litter_in_progress")) add("приучается ли питомец к лотку сейчас и когда планируется завершить приучение")
-  if (card.reasons.includes("litter_in_gift")) add("приучен ли питомец к лотку, ведь в объявлении лоток указан в подарок")
-  if (card.reasons.includes("litter_unknown") || card.reasons.includes("litter_ambiguous")) add("приучен ли питомец к лотку")
-  if (card.profile.litter_trained.state === "unknown" && questions.length === 0) add("приучен ли питомец к лотку")
-  for (const field of card.profile.missing_info ?? []) {
-    if (field === "litter_trained") continue
-    const question = questionByField[field]
-    if (question && questions.length < 5) add(question)
-  }
-  if (!questions.length) questions.push("расскажите подробнее о характере питомца и условиях передачи")
-  return [
-    "Здравствуйте! Интересует объявление «" + card.listing.title + "».",
-    "Подскажите, пожалуйста: " + questions.join("; ") + ".",
-    "Спасибо!",
-  ].join("\n")
-}
-
-function Fact({ label, fact, field }: { label: string; fact: PetFact | undefined; field?: string }) {
-  return <div className={"pet-fact fact-" + (fact?.state ?? "unknown")}>
-    <dt>{label}</dt>
-    <dd>
-      <span>{factValue(fact, field)}</span>
-      <small>{factStateLabel(fact ?? { state: "unknown" })}</small>
-    </dd>
-  </div>
-}
-
-function PetCardView({ card, onOpen, onFavorite, onHide, saving }: {
-  card: PetCard
-  onOpen: () => void
-  onFavorite: () => void
-  onHide: () => void
-  saving: boolean
-}) {
+function PetPhoto({ card }: { card: PetCard }) {
+  const [failed, setFailed] = useState(false)
   const photo = safeImageUrl(card.listing.image_url) ?? safeImageUrl(card.listing.photos?.[0])
-  const summary = shortSummary(card.profile)
-  const place = card.listing.district || card.listing.city || "Алматы"
-  return <article className="pet-card" data-decision={card.decision}>
-    <button className="pet-card-main" onClick={onOpen} aria-label={"Открыть карточку: " + card.listing.title}>
-      <span className="card-photo pet-card-photo">
-        {photo ? <img src={photo} alt="" loading="lazy" referrerPolicy="no-referrer" /> : <PawPrint size={26} aria-hidden="true" />}
-      </span>
-      <span className="pet-card-body">
-        <span className="card-title pet-card-title">{card.listing.title}</span>
-        {summary && <span className="pet-card-summary">{summary}</span>}
-        <span className="pet-badges">
-          <span className="pet-badge pet-badge-free">Бесплатно</span>
-          <span className="pet-badge"><MapPin size={13} />{place}</span>
-          <span className={"pet-badge pet-badge-litter " + (card.decision === "suitable" ? "is-good" : "is-clarify")}>{litterLabel(card)}</span>
+  return <span className="pet-photo">{photo && !failed
+    ? <img src={photo} alt="" loading="lazy" referrerPolicy="no-referrer" onError={() => setFailed(true)} />
+    : <PawPrint size={29} />}
+    {photo && !failed && card.listing.photos.length > 1 && <small>{card.listing.photos.length} фото</small>}
+  </span>
+}
+
+type Actions = {
+  card: PetCard; saving: boolean; favorite: () => void; hide: () => void
+}
+
+function Save({ card, saving, favorite }: Actions) {
+  return <button className="icon-btn pet-save" aria-pressed={card.favorite} disabled={saving}
+    aria-label={card.favorite ? "В избранном" : "В избранное"} onClick={favorite}>
+    <Bookmark size={21} fill={card.favorite ? "currentColor" : "none"} />
+  </button>
+}
+
+function PetRow({ open, ...props }: Actions & { open: () => void }) {
+  const { card, hide, saving } = props
+  const { listing, profile } = card
+  return <article className="pet-card">
+    <button className="pet-card-main" onClick={open}>
+      <PetPhoto card={card} />
+      <span className="pet-info">
+        <strong>{listing.title}</strong>
+        {summary(card) && <span>{summary(card)}</span>}
+        <span className={profile.litter_trained.state === "confirmed" ? "pet-positive" : "pet-doubt"}>
+          {profile.litter_trained.state === "confirmed" && <Check size={15} />}{litter(card)}
         </span>
-        <span className="pet-card-meta">{date(card.listing.created_at ?? card.listing.published_at)}</span>
+        <small>{listing.district?.replace(/ район$/i, "") || listing.city} · {date(listing.created_at ?? listing.published_at)}</small>
       </span>
     </button>
-    <div className="pet-card-actions">
-      <button type="button" className="icon-btn fav-btn pet-fav" aria-label={card.favorite ? "Убрать из избранного" : "В избранное"}
-        aria-pressed={card.favorite} disabled={saving} onClick={onFavorite}>
-        <Bookmark size={21} fill={card.favorite ? "currentColor" : "none"} strokeWidth={1.8} />
-      </button>
-      <button type="button" className="icon-btn pet-hide" aria-label="Скрыть объявление" disabled={saving} onClick={onHide}>
-        <EyeOff size={21} strokeWidth={1.8} />
-      </button>
-    </div>
+    <aside><Save {...props} /><button className="icon-btn pet-hide" aria-label={card.hidden ? "Вернуть в выдачу" : "Скрыть объявление"}
+      onClick={hide} disabled={saving}>{card.hidden ? <RotateCcw size={18} /> : <EyeOff size={18}/>}</button></aside>
   </article>
 }
 
-function PetDetail({ card, onClose, onFavorite, onHide, onFullscreen, saving }: {
-  card: PetCard
-  onClose: () => void
-  onFavorite: () => void
-  onHide: () => void
-  onFullscreen: (open: boolean) => void
-  saving: boolean
-}) {
-  const [copied, setCopied] = useState(false)
-  const [copyFailed, setCopyFailed] = useState(false)
-  const profile = card.profile
-  const missing = (profile.missing_info ?? []).filter(field => field in fieldLabels && field !== "species")
-  const reasonLines = card.reasons.map(reason => reasonLabels[reason]).filter((value): value is string => !!value)
-  const url = safeOlxLink(card.listing.url)
-  const description = card.listing.description?.trim() || "Описание не указано."
-  async function copyMessage() {
-    try {
-      await navigator.clipboard.writeText(ownerMessage(card))
-      setCopied(true)
-      setCopyFailed(false)
-    } catch {
-      setCopyFailed(true)
-    }
+function PetDetail({ close, ...props }: Actions & { close: () => void }) {
+  const { card, saving, hide } = props
+  const { profile, listing } = card
+  const [copy, setCopy] = useState<"ready"|"ok"|"manual">("ready")
+  const [error, setError] = useState("")
+  const url = safeOlxLink(listing.url)
+  const missing = ["litter_trained","age","sex","vaccinated","neutered","food_care","health","handover","scratching_post"]
+    .filter(field => (profile[field as keyof typeof profile] as PetFact)?.state === "unknown")
+    .map(field => questionByField[field]).slice(0,3)
+  const message = "Здравствуйте! Пишу по объявлению «" + listing.title + "». Питомец ещё ищет дом? " +
+    (missing.length ? "Подскажите, пожалуйста, " + missing.join(", ") + "? " : "") + "Когда можно познакомиться?"
+  const why = card.reasons.map(k => reasonLabels[k]).filter(Boolean)
+  const facts = (title: string, fields: string[]) => {
+    const known = fields.filter(k => (profile[k as keyof typeof profile] as PetFact)?.state !== "unknown")
+    if (!known.length) return null
+    return <section className="pet-block"><h3>{title}</h3><dl>{known.map(k => {
+      const fact = profile[k as keyof typeof profile] as PetFact
+      const binary = ["neutered","vaccinated","parasites_treated","passport","scratching_post","delivery"].includes(k)
+      return <div key={k}><dt>{fieldLabels[k]}</dt><dd>{binary ? fact.state === "confirmed" ? "Да" : "Нет" : fact.value}</dd></div>
+    })}</dl></section>
   }
-  const body = <>
-    <div className="sheet-scroll detail-content pet-detail-content">
-      <Gallery listing={card.listing} onFullscreen={onFullscreen} />
-      <div className="detail-copy">
-        <div className="detail-price pet-free-price">Бесплатно</div>
-        <h2>{card.listing.title}</h2>
-        <p className="subtitle">{[card.listing.city, card.listing.district, date(card.listing.created_at ?? card.listing.published_at)].filter(Boolean).join(" · ")}</p>
-        <div className="pet-detail-tags">
-          <span className={"pet-badge pet-badge-litter " + (card.decision === "suitable" ? "is-good" : "is-clarify")}>{litterLabel(card)}</span>
-          {!!shortSummary(profile) && <span className="pet-badge">{shortSummary(profile)}</span>}
-        </div>
-
-        <section className="pet-detail-section">
-          <h3>Характеристики</h3>
-          <dl className="pet-facts">
-            <Fact label="Вид" fact={profile.species} field="species" />
-            <Fact label="Имя" fact={profile.name} field="name" />
-            <Fact label="Пол" fact={profile.sex} field="sex" />
-            <Fact label="Возраст" fact={profile.age} field="age" />
-            <Fact label="Окрас" fact={profile.color} field="color" />
-            <Fact label="Порода" fact={profile.breed} field="breed" />
-            <Fact label="Несколько животных" fact={profile.multiple_pets} field="multiple_pets" />
-            <Fact label="Район" fact={profile.district} field="district" />
-          </dl>
-        </section>
-
-        <section className="pet-detail-section">
-          <h3>Уход и здоровье</h3>
-          <dl className="pet-facts">
-            <Fact label="Лоток" fact={profile.litter_trained} field="litter_trained" />
-            <Fact label="Когтеточка" fact={profile.scratching_post} field="scratching_post" />
-            <Fact label="Стерилизация" fact={profile.neutered} field="neutered" />
-            <Fact label="Прививки" fact={profile.vaccinated} field="vaccinated" />
-            <Fact label="Паразиты" fact={profile.parasites_treated} field="parasites_treated" />
-            <Fact label="Ветпаспорт" fact={profile.passport} field="passport" />
-            <Fact label="Характер" fact={profile.temperament} field="temperament" />
-            <Fact label="Здоровье" fact={profile.health} field="health" />
-            <Fact label="Питание и уход" fact={profile.food_care} field="food_care" />
-            <Fact label="Причина отдачи" fact={profile.reason} field="reason" />
-          </dl>
-        </section>
-
-        <section className="pet-detail-section pet-transfer">
-          <h3>Передача</h3>
-          <dl className="pet-facts">
-            <Fact label="Как передают" fact={profile.handover} field="handover" />
-            <Fact label="Доставка" fact={profile.delivery} field="delivery" />
-          </dl>
-        </section>
-
-        <section className="pet-detail-section pet-clarify">
-          <h3>Что уточнить</h3>
-          {reasonLines.length || missing.length ? <ul>
-            {reasonLines.map(line => <li key={line}>{line}</li>)}
-            {missing.map(field => <li key={field}>Не указано: {fieldLabels[field].toLowerCase()}</li>)}
-          </ul> : <p className="pet-all-good">Все ключевые данные указаны в объявлении.</p>}
-          <button type="button" className="btn btn-outline pet-copy" onClick={() => void copyMessage()}>
-            {copied ? <Check size={17} /> : <Copy size={17} />}
-            {copied ? "Скопировано" : "Скопировать сообщение владельцу"}
-          </button>
-          {copyFailed && <p role="alert">Выделите текст и скопируйте вручную.</p>}
-        </section>
-
-        <details className="detail-section pet-description" open>
-          <summary>Оригинальное описание<ChevronDown size={18} /></summary>
-          <div className="block-content pet-source-text">{description}</div>
-        </details>
-
-        {!!profile.quotes?.length && <details className="detail-section">
-          <summary>Цитаты из объявления<ChevronDown size={18} /></summary>
-          <div className="block-content">
-            <ul className="pet-quotes">
-              {profile.quotes.slice(0, 12).map((quote, index) => <li key={index}>
-                <strong>{fieldLabels[quote.field] ?? quote.field}:</strong> {quote.quote}
-              </li>)}
-            </ul>
+  return <Dialog.Root open onOpenChange={v => !v && close()}><Dialog.Portal>
+    <Dialog.Overlay className="dialog-overlay" />
+    <Dialog.Content className="sheet detail-sheet pet-detail-sheet"
+      onOpenAutoFocus={e => { e.preventDefault(); (e.currentTarget as HTMLElement).focus() }}>
+      <Dialog.Close className="icon-btn close-detail" aria-label="Закрыть карточку питомца"><X size={20} /></Dialog.Close>
+      <div className="sheet-scroll detail-content">
+        <Gallery listing={listing} onFullscreen={() => {}} />
+        <div className="detail-copy">
+          <div className="pet-loc"><MapPin size={15}/>{listing.district || listing.city} · {date(listing.created_at ?? listing.published_at)}</div>
+          <Dialog.Title>{listing.title}</Dialog.Title>
+          <Dialog.Description>{[summary(card), "Бесплатно"].filter(Boolean).join(" · ")}</Dialog.Description>
+          <div className="pet-proof">
+            <strong>{litter(card)}</strong>
+            {profile.litter_trained.quote && <p>«{profile.litter_trained.quote}»</p>}
+            {why.map(line => <p key={line}>{line}</p>)}
           </div>
-        </details>}
+          {facts("О питомце", ["name","breed","temperament","multiple_pets","reason"])}
+          {facts("Уход и здоровье", ["neutered","vaccinated","parasites_treated","passport","scratching_post","health","food_care"])}
+          {facts("Передача", ["handover","delivery"])}
+          <details className="detail-section" open><summary>Описание хозяина<ChevronDown size={18}/></summary>
+            <p className="pet-description">{listing.description || "Без описания"}</p>
+          </details>
+          <section className="pet-block pet-note">
+            <h3>Что уточнить</h3><p>{message}</p>
+            <button className="btn btn-outline" onClick={async () => {
+              try { await navigator.clipboard.writeText(message); setCopy("ok") } catch { setCopy("manual") }
+            }}>{copy === "ok" ? <Check size={17}/> : <Copy size={17}/>}{copy === "ok" ? "Скопировано" : "Скопировать сообщение владельцу"}</button>
+            {copy === "manual" && <small role="alert">Выделите и скопируйте текст выше.</small>}
+          </section>
+          <button className="btn btn-ghost pet-hide" onClick={hide} disabled={saving}>
+            {card.hidden ? <RotateCcw size={17}/> : <EyeOff size={17}/>}{card.hidden ? "Вернуть в выдачу" : "Скрыть объявление"}
+          </button>
+          {error && <p role="alert">{error}</p>}
+        </div>
       </div>
-    </div>
-    <div className="sheet-footer detail-actions pet-detail-actions">
-      <button type="button" className="btn btn-outline" onClick={onFavorite} disabled={saving} aria-pressed={card.favorite}>
-        <Bookmark size={18} fill={card.favorite ? "currentColor" : "none"} />
-        {card.favorite ? "В избранном" : "В избранное"}
-      </button>
-      <button type="button" className="btn btn-outline" onClick={onHide} disabled={saving}>
-        <EyeOff size={18} />Скрыть
-      </button>
-      {url ? <a className="btn btn-primary" href={url} target="_blank" rel="noopener noreferrer" onClick={event => {
-        const webApp = (window as unknown as { Telegram?: { WebApp?: { initData?: string; openLink?: (link: string) => void } } }).Telegram?.WebApp
-        if (webApp?.initData && webApp.openLink) {
-          event.preventDefault()
-          webApp.openLink(url)
-        }
-      }}>Открыть на OLX <ArrowUpRight size={19} /></a> : <span>Ссылка недоступна</span>}
-    </div>
-  </>
-  return <Dialog.Root open onOpenChange={open => { if (!open) onClose() }}>
-    <Dialog.Portal>
-      <Dialog.Overlay className="dialog-overlay" />
-      <Dialog.Content className="sheet detail-sheet pet-detail-sheet"
-        onOpenAutoFocus={event => { event.preventDefault(); (event.currentTarget as HTMLElement)?.focus() }}>
-        <Dialog.Title className="sr-only">Карточка питомца</Dialog.Title>
-        <Dialog.Description className="sr-only">{card.listing.title}</Dialog.Description>
-        <Dialog.Close asChild><button type="button" className="icon-btn close-detail" aria-label="Закрыть карточку питомца"><X size={20} /></button></Dialog.Close>
-        {body}
-      </Dialog.Content>
-    </Dialog.Portal>
-  </Dialog.Root>
+      <div className="sheet-footer detail-actions">
+        <Save {...props} />
+        {url ? <a className="btn btn-primary" href={url} target="_blank" rel="noopener noreferrer" onClick={e => {
+          const tg = telegramWebApp()
+          if (tg?.initData && tg.openLink) {
+            e.preventDefault()
+            try { tg.openLink(url) } catch { setError("Не удалось открыть OLX") }
+          }
+        }}>Открыть на OLX <ArrowUpRight size={18}/></a> : <span>Ссылка недоступна</span>}
+      </div>
+    </Dialog.Content>
+  </Dialog.Portal></Dialog.Root>
 }
 
-export function PetMode({ request, token, onDetailChange }: {
-  request: Request
-  token: string
-  onDetailChange: (open: boolean) => void
+type Library = { latest: PetSearchResponse | null; marked: PetCard[] }
+type Tab = "suitable" | "clarify" | "hidden"
+
+export function PetMode({ request, token, bookmarks, findPets, onDetailChange }: {
+  request: Request; token: string; bookmarks: boolean; findPets: () => void; onDetailChange: (open: boolean) => void
 }) {
-  const [filters, setFilters] = useState<PetFilters>(defaultPetFilters)
-  const [result, setResult] = useState<PetSearchResponse | null>(null)
-  const [tab, setTab] = useState<"suitable" | "clarify">("suitable")
-  const [loading, setLoading] = useState(false)
+  const [data, setData] = useState<Library>({ latest: null, marked: [] })
+  const [tab, setTab] = useState<Tab>("suitable")
+  const [loading, setLoading] = useState(true)
+  const [searching, setSearching] = useState(false)
   const [error, setError] = useState("")
-  const [selected, setSelected] = useState<PetCard | null>(null)
-  const [detailFullscreen, setDetailFullscreen] = useState(false)
+  const [options, setOptions] = useState(false)
+  const [selected, select] = useState<number | null>(null)
   const [saving, setSaving] = useState<ReadonlySet<number>>(new Set())
-
+  const [undo, setUndo] = useState<PetCard | null>(null)
+  const { latest, marked } = data
+  const filters = latest?.filters ?? defaultPetFilters
+  const cards = latest?.cards ?? []
+  const visible = cards.filter(c => !c.hidden)
+  const saved = marked.filter(c => c.favorite && !c.hidden)
+  const hidden = marked.filter(c => c.hidden)
+  const shown = bookmarks ? saved : tab === "hidden" ? hidden : visible.filter(c => c.decision === tab)
+  const detail = shown.find(c => c.id === selected)
+  const partial = (latest?.stats as { sources?: { errors: number; error?: string }[] })?.sources?.some(s => s.errors || s.error)
   useEffect(() => {
-    onDetailChange(!!selected || detailFullscreen)
-  }, [selected, detailFullscreen, onDetailChange])
-  useEffect(() => () => onDetailChange(false), [onDetailChange])
-
-  function updateFilter<K extends keyof PetFilters>(key: K, value: PetFilters[K]) {
-    setFilters(old => ({ ...old, [key]: value }))
-  }
-  function patchCard(id: number, patch: Partial<PetCard>) {
-    setResult(old => old ? { ...old, cards: old.cards.map(card => card.id === id ? { ...card, ...patch } : card) } : old)
-    setSelected(old => old?.id === id ? { ...old, ...patch } : old)
-  }
-  async function runSearch() {
-    if (loading) return
-    setLoading(true)
-    setError("")
-    setSelected(null)
-    try {
-      const payload: PetFilters = {
-        ...filters,
-        city: filters.city.trim() || "Алматы",
-        species: "cat",
-        price: "free",
-        notifications: false,
-        sex: filters.sex || null,
-        age_group: filters.age_group || null,
-        breed: filters.breed?.trim() || null,
+    onDetailChange(!!detail || options)
+    return () => onDetailChange(false)
+  }, [!!detail, options, onDetailChange])
+  useEffect(() => {
+    if (!undo) return
+    const id = window.setTimeout(() => setUndo(null), 5500)
+    return () => clearTimeout(id)
+  }, [undo])
+  useEffect(() => {
+    const ctrl = new AbortController()
+    request<Library>("/api/pets/library", token, { signal: ctrl.signal }).then(res => {
+      if (!ctrl.signal.aborted) {
+        setData(res)
+        if (res.latest?.cards.length && !res.latest.cards.some(c => c.decision === "suitable")) setTab("clarify")
       }
-      const response = await request<PetSearchResponse>("/api/pets/search", token, {
-        method: "POST", body: JSON.stringify(payload),
-      })
-      setResult(response)
-      const hasSuitable = response.cards.some(card => card.decision === "suitable")
-      setTab(hasSuitable ? "suitable" : "clarify")
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Не удалось выполнить поиск питомцев.")
-    } finally {
-      setLoading(false)
-    }
-  }
-  async function toggleFavorite(card: PetCard) {
-    if (!token || saving.has(card.id)) return
-    setSaving(old => new Set(old).add(card.id))
+    }).catch(() => {
+      if (!ctrl.signal.aborted) setError("Не удалось загрузить прошлый поиск. Попробуйте открыть раздел снова.")
+    }).finally(() => { if (!ctrl.signal.aborted) setLoading(false) })
+    return () => ctrl.abort()
+  }, [request,token])
+  async function search(query: PetFilters) {
+    if (searching) return
+    setSearching(true); setError(""); setOptions(false); setUndo(null)
     try {
-      const next = !card.favorite
-      const response = await request<{ favorite: boolean }>("/api/pets/" + card.id + "/favorite", token, {
-        method: "POST", body: JSON.stringify({ favorite: next }),
+      const result = await request<PetSearchResponse>("/api/pets/search", token, {
+        method: "POST", body: JSON.stringify(query), signal: AbortSignal.timeout(75000),
       })
-      patchCard(card.id, { favorite: response.favorite })
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Не удалось обновить избранное.")
-    } finally {
-      setSaving(old => { const next = new Set(old); next.delete(card.id); return next })
-    }
+      setData(old => ({ latest: result, marked: old.marked.map(c => result.cards.find(o => o.id === c.id) ?? c) }))
+      setTab(result.cards.some(c => c.decision === "suitable") || !result.cards.length ? "suitable" : "clarify")
+      window.scrollTo(0,0)
+    } catch { setError("Не удалось обновить объявления. Повторите поиск чуть позже.") }
+    finally { setSearching(false) }
   }
-  async function hideCard(card: PetCard) {
-    if (!token || saving.has(card.id)) return
-    setSaving(old => new Set(old).add(card.id))
+  async function mark(card: PetCard, key: "favorite" | "hidden", value: boolean) {
+    if (saving.has(card.id)) return
+    setSaving(old => new Set(old).add(card.id)); setError("")
     try {
-      await request<{ hidden: boolean }>("/api/pets/" + card.id + "/hide", token, {
-        method: "POST", body: JSON.stringify({ hidden: true }),
+      const res = await request<Record<string,boolean>>("/api/pets/" + card.id + (key === "favorite" ? "/favorite" : "/hide"),
+        token, { method: "POST", body: JSON.stringify({ [key]: value }) })
+      const updated = { ...card, [key]: res[key] }
+      setData(old => {
+        const others = old.marked.filter(c => c.id !== card.id)
+        const marked = updated.favorite || updated.hidden ? [updated, ...others] : others
+        return { marked, latest: old.latest && { ...old.latest, cards: old.latest.cards.map(c => c.id === card.id ? updated : c) } }
       })
-      setResult(old => old ? { ...old, cards: old.cards.filter(entry => entry.id !== card.id) } : old)
-      if (selected?.id === card.id) setSelected(null)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Не удалось скрыть объявление.")
-    } finally {
-      setSaving(old => { const next = new Set(old); next.delete(card.id); return next })
-    }
+      if (key === "hidden") {
+        select(null); setUndo(value ? updated : null)
+        if (!value && !cards.some(c => c.id === card.id)) {
+          const library = await request<Library>("/api/pets/library", token)
+          setData(library)
+        }
+      } else if (bookmarks && !value) select(null)
+    } catch { setError("Не удалось сохранить изменение. Попробуйте ещё раз.") }
+    finally { setSaving(old => { const next = new Set(old); next.delete(card.id); return next }) }
   }
-
-  const suitable = result?.cards.filter(card => card.decision === "suitable") ?? []
-  const clarify = result?.cards.filter(card => card.decision === "clarify") ?? []
-  const visible = tab === "suitable" ? suitable : clarify
-
+  function actions(card: PetCard) {
+    return { card, saving: saving.has(card.id) || searching, favorite: () => void mark(card, "favorite", !card.favorite),
+      hide: () => void mark(card, "hidden", !card.hidden) }
+  }
+  if (loading) return <div className="pet-wait" role="status">Загружаем подборку…</div>
+  const empty = bookmarks ? "Здесь будут сохранённые кошки" : tab === "hidden" ? "Нет скрытых объявлений" :
+    tab === "clarify" ? "Нет объявлений для уточнения" : "Пока нет совпадений"
   return <div className="pet-mode">
-    <section className="pet-filters" aria-label="Параметры поиска питомцев">
-      <div className="pet-filter-heading">
-        <PawPrint size={22} aria-hidden="true" />
-        <div>
-          <h2>Бесплатные кошки в Алматы</h2>
-          <p>Проверяем отдачу, приученность к лотку и условия передачи</p>
-        </div>
-      </div>
-      <div className="pet-filter-grid">
-        <label className="field pet-field-city">
-          <span>Город</span>
-          <input value={filters.city} onChange={event => updateFilter("city", event.target.value)} />
-        </label>
-        <label className="field">
-          <span>Пол</span>
-          <select value={filters.sex ?? ""} onChange={event => updateFilter("sex", event.target.value || null)}>
-            <option value="">Любой</option>
-            <option value="female">Девочка</option>
-            <option value="male">Мальчик</option>
-          </select>
-        </label>
-        <label className="field">
-          <span>Возраст</span>
-          <select value={filters.age_group ?? ""} onChange={event => updateFilter("age_group", event.target.value || null)}>
-            <option value="">Любой</option>
-            <option value="kitten">Котёнок до года</option>
-            <option value="adult">Взрослая</option>
-            <option value="senior">Пожилая</option>
-          </select>
-        </label>
-        <label className="field">
-          <span>Порода</span>
-          <input value={filters.breed ?? ""} placeholder="Любая" onChange={event => updateFilter("breed", event.target.value || null)} />
-        </label>
-        <label className="field">
-          <span>Свежесть</span>
-          <select value={filters.max_age_days} onChange={event => updateFilter("max_age_days", Number(event.target.value))}>
-            <option value={7}>За 7 дней</option>
-            <option value={14}>За 14 дней</option>
-            <option value={30}>За 30 дней</option>
-          </select>
-        </label>
-      </div>
-      <div className="pet-checks">
-        <label className="check"><input type="checkbox" checked={filters.include_suburbs} onChange={event => updateFilter("include_suburbs", event.target.checked)} /><span>Показывать пригороды</span></label>
-        <label className="check"><input type="checkbox" checked={filters.require_litter_trained} onChange={event => updateFilter("require_litter_trained", event.target.checked)} /><span>Лоток обязателен</span></label>
-        <label className="check"><input type="checkbox" checked={filters.require_neutered} onChange={event => updateFilter("require_neutered", event.target.checked)} /><span>Стерилизация (не обязательно)</span></label>
-        <label className="check"><input type="checkbox" checked={filters.require_vaccinated} onChange={event => updateFilter("require_vaccinated", event.target.checked)} /><span>Прививки (не обязательно)</span></label>
-      </div>
-      <div className="pet-filter-actions">
-        <span className="pet-default-note">Только бесплатно · Алматы · без Telegram-уведомлений</span>
-        <button type="button" className="btn btn-primary pet-search-btn" onClick={() => void runSearch()} disabled={loading}>
-          <Search size={18} />{loading ? "Ищем объявления..." : "Найти кошек"}
+    {error && <div className="toast toast-error" role="alert">{error}<button className="icon-btn" aria-label="Закрыть ошибку" onClick={() => setError("")}><X size={18}/></button></div>}
+    {!bookmarks && !latest && tab !== "hidden" && <PetStart filters={filters} busy={searching} search={() => search(filters)} edit={() => setOptions(true)} />}
+    {!bookmarks && latest && <div className="pet-results">
+      <div className="pet-query">
+        <button onClick={() => setOptions(true)} disabled={searching}>
+          <SlidersHorizontal size={19}/><span>Фильтры<small>{preferences(filters)}</small></span>
+        </button>
+        <button className="btn btn-primary" disabled={searching || saving.size > 0} onClick={() => search(filters)}>
+          <RefreshCw size={16} className={searching ? "spin" : ""}/>{searching ? "Ищем…" : "Обновить"}
         </button>
       </div>
-    </section>
-
-    {error && <p className="notice notice-error" role="alert">{error}</p>}
-
-    {result && <div className="pet-results">
-      <p className="pet-counts" role="status">
-        Найдено {result.counts.found} · подходят {suitable.length} · уточнить {clarify.length} · исключено {result.counts.excluded}
-        {result.counts.duplicates > 0 ? " · дублей " + result.counts.duplicates : ""}
-      </p>
-      <div className="tabs pet-tabs" role="tablist" aria-label="Результаты поиска питомцев">
-        <button type="button" role="tab" aria-pressed={tab === "suitable"} aria-selected={tab === "suitable"} onClick={() => setTab("suitable")}>
-          Подходят<small>{suitable.length}</small>
-        </button>
-        <button type="button" role="tab" aria-pressed={tab === "clarify"} aria-selected={tab === "clarify"} onClick={() => setTab("clarify")}>
-          Уточнить<small>{clarify.length}</small>
-        </button>
-      </div>
-      {visible.length ? <div className="pet-feed">
-        {visible.map(card => <PetCardView key={card.id} card={card} saving={saving.has(card.id)}
-          onOpen={() => setSelected(card)}
-          onFavorite={() => void toggleFavorite(card)}
-          onHide={() => void hideCard(card)} />)}
-      </div> : <div className="empty pet-empty">
-        <PawPrint size={34} />
-        <h2>{tab === "suitable" ? "Пока нет подтверждённых кошек" : "Нет карточек для уточнения"}</h2>
-        <p>{tab === "suitable" ? "Проверьте вкладку «Уточнить» или измените параметры поиска." : "Попробуйте изменить фильтры или повторить поиск позже."}</p>
-      </div>}
+      <p role="status">{searching ? "Проверяем новые объявления на OLX…" :
+        "Бесплатно в Алматы · Поиск " + date(latest.created_at)}</p>
+      {partial && <p className="form-error">OLX вернул часть объявлений. Обновите подборку позже.</p>}
     </div>}
-
-    {!result && !loading && !error && <div className="empty pet-empty pet-start">
-      <PawPrint size={34} />
-      <h2>Найдём бесплатных кошек</h2>
-      <p>По умолчанию ищем в Алматы без пригородов, за последние 7 дней. Вкладка «Подходят» покажет подтверждённую приученность к лотку, «Уточнить» - объявления, где лоток не указан или описан неоднозначно.</p>
+    {!bookmarks && (latest || tab === "hidden") && <div className="tabs pet-tabs" role="tablist" aria-label="Результаты поиска питомцев">
+      {(["suitable","clarify","hidden"] as const).map(key => {
+        const count = key === "hidden" ? hidden.length : visible.filter(c => c.decision === key).length
+        if (key === "hidden" && !count && key !== tab) return null
+        return <button key={key} role="tab" aria-selected={key === tab} aria-pressed={key === tab} onClick={() => setTab(key)}>
+          {{ suitable: "Подходят", clarify: "Уточнить", hidden: "Скрытые" }[key]}<small>{count}</small>
+        </button>
+      })}
     </div>}
-
-    {loading && !result && <div className="empty pet-loading" role="status"><PawPrint size={34} /><h2>Ищем кошек на OLX</h2><p>Проверяем категории «Кошки» и «Животные даром».</p></div>}
-
-    {selected && <PetDetail key={selected.id + "-" + selected.favorite} card={selected} saving={saving.has(selected.id)}
-      onClose={() => setSelected(null)}
-      onFullscreen={setDetailFullscreen}
-      onFavorite={() => void toggleFavorite(selected)}
-      onHide={() => void hideCard(selected)} />}
+    {tab === "clarify" && !bookmarks && shown.length > 0 && <p className="pet-hint">В объявлении не хватает сведений. Откройте карточку, чтобы скопировать вопросы хозяину.</p>}
+    {!latest && !bookmarks && tab !== "hidden" && hidden.length > 0 && <button className="btn btn-ghost" onClick={() => setTab("hidden")}>Скрытые ({hidden.length})</button>}
+    {shown.map(card => <PetRow key={card.id} {...actions(card)} open={() => select(card.id)} />)}
+    {!shown.length && (bookmarks || latest || tab === "hidden") && <div className="empty">
+      <PawPrint /><h2>{empty}</h2>
+      <p>{bookmarks ? "Нажмите на закладку у объявления, чтобы сохранить его здесь." : "Попробуйте другие условия или вернитесь к подборке."}</p>
+      <button className="btn btn-outline" onClick={() => bookmarks ? findPets() : tab === "suitable" ? setOptions(true) : setTab("suitable")}>
+        {bookmarks ? "К питомцам" : tab === "suitable" ? "Изменить фильтры" : "К подборке"}
+      </button>
+    </div>}
+    {options && <PetFiltersSheet filters={filters} close={() => setOptions(false)} apply={search}/>}
+    {detail && <PetDetail key={detail.id} {...actions(detail)} close={() => select(null)} />}
+    {undo && !detail && !options && <div className="toast" role="status">Объявление скрыто<button className="btn" onClick={() => mark(undo, "hidden", false)}>Отменить</button></div>}
   </div>
 }

@@ -16,7 +16,8 @@ import { priceRange } from "./lib/format"
 import type { Config, Run } from "./types"
 
 const nav = [
-  { id: "listings", name: "Находки", Icon: Radar },
+  { id: "listings", name: "Товары", Icon: Radar },
+  { id: "pets", name: "Питомцы", Icon: PawPrint },
   { id: "favorites", name: "Избранное", Icon: Bookmark },
   { id: "history", name: "История", Icon: HistoryIcon },
 ] as const
@@ -39,12 +40,12 @@ export default function App() {
   const monitor = useMonitor(request, token)
   const { watch, watching, job, latest, runs, busy } = monitor
   const [page, setPage] = useState<Page>("listings")
-  const [mode, setMode] = useState<"goods" | "pet_adoption">("goods")
+  const [petBookmarks, setPetBookmarks] = useState(false)
   const [petDetailOpen, setPetDetailOpen] = useState(false)
   const [historyRun, setHistoryRun] = useState<Run | null>(null)
-  const scope = historyRun ? "run-" + historyRun.id : page
+  const scope = historyRun ? "run-" + historyRun.id : page === "favorites" && petBookmarks ? "pet-saved" : page
   const home = scope === "listings"
-  const petMode = home && mode === "pet_adoption"
+  const petMode = page === "pets" || scope === "pet-saved"
   const run = historyRun ? (job.run?.id === historyRun.id ? job.run : runs.find(r => r.id === historyRun.id) ?? historyRun) : home ? latest : null
   const [panel, setPanel] = useState<Panel>(null)
   const [fullscreen, setFullscreen] = useState(false)
@@ -63,6 +64,7 @@ export default function App() {
 
   const navigate = useCallback((next: Page, historical: Run | null = null) => {
     scroll.current.set(scope, window.scrollY)
+    if (next === "favorites") setPetBookmarks(page === "pets")
     setPage(next)
     setHistoryRun(historical)
     setSelected(null)
@@ -71,7 +73,7 @@ export default function App() {
     setError("")
     setNotice("")
     selectionFeedback()
-  }, [scope, setSelected])
+  }, [scope, setSelected, page])
   useLayoutEffect(() => {
     window.scrollTo(0, scroll.current.get(scope) ?? 0)
   }, [scope])
@@ -94,12 +96,12 @@ export default function App() {
   // Update the callback before paint without detaching it on each poll.
   const backAction = useRef<() => void>(() => {})
   const modalOpen = !!(panel || fullscreen || (selected && !wide) || settingsOpen || petDetailOpen)
-  const canGoBack = !sessionExpired && (modalOpen || !home || mode !== "goods" || searchOpen || hasSearch)
+  const canGoBack = !sessionExpired && (modalOpen || !home || searchOpen || hasSearch)
   useLayoutEffect(() => {
     backAction.current = () => {
       if (modalOpen) document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
       else if (searchOpen || hasSearch) { setSearchOpen(false); catalog.update({ search: "" }) }
-      else if (mode === "pet_adoption") setMode("goods")
+      else if (scope === "pet-saved") navigate("pets")
       else navigate(historyRun ? "history" : "listings")
     }
   })
@@ -186,7 +188,7 @@ export default function App() {
       <div className="nav-inner">
         <div className="wordmark"><Radar />OLX Hunter</div>
         {nav.map(({ id, name, Icon }) => <button key={id} aria-current={(historyRun ? "history" : page) === id ? "page" : undefined}
-          onClick={() => { if (page === id && !historyRun && mode === "goods") window.scrollTo(0, 0); else { setMode("goods"); navigate(id) } }}>
+          onClick={() => { if (page === id && !historyRun) window.scrollTo(0, 0); else navigate(id) }}>
           <Icon size={22} strokeWidth={1.9} /><span>{name}</span>
         </button>)}
       </div>
@@ -196,7 +198,7 @@ export default function App() {
       <div className="catalog">
         <header className="app-header">
           <div className="head-row">
-            {petMode ? <div className="pet-header-title"><h1>Питомцы</h1><span className="subtitle">Бесплатные кошки · Алматы</span></div>
+            {page === "pets" ? <h1>Питомцы</h1>
               : home ? <button className="profile-card" aria-label="Выбрать профиль поиска" onClick={e => open("profiles", e.currentTarget)}>
                 <h1><span>{profile?.query || "Мой поиск"}</span><ChevronDown size={20} /></h1>
                 {profile && <span className="subtitle">{profile.city} · {priceRange(profile.min_price_kzt, profile.max_price_kzt)}</span>}
@@ -205,32 +207,26 @@ export default function App() {
                 <div className="past-title"><h1>{historyRun.profile.query}</h1>
                 <span className="subtitle">{historyRun.profile.city} · {new Date(historyRun.started_at).toLocaleDateString("ru-RU")}</span></div>
               </> : <h1>{page === "favorites" ? "Избранное" : "История"}</h1>}
-            {home && <div className="mode-switch" role="tablist" aria-label="Режим поиска">
-              <button type="button" role="tab" aria-pressed={mode === "goods"} aria-selected={mode === "goods"}
-                onClick={() => { setMode("goods"); setSelected(null); window.scrollTo(0, 0) }}>
-                <Radar size={17} />Товары
-              </button>
-              <button type="button" role="tab" aria-pressed={mode === "pet_adoption"} aria-selected={mode === "pet_adoption"}
-                onClick={() => { setMode("pet_adoption"); setSelected(null); setSearchOpen(false); window.scrollTo(0, 0) }}>
-                <PawPrint size={17} />Питомцы
-              </button>
-            </div>}
             <div className="utilities">
               <button className="icon-btn" onClick={toggleTheme} aria-label={theme === "dark" ? "Светлая тема" : "Тёмная тема"}>
                 {theme === "dark" ? <Sun size={20} /> : <Moon size={20} />}</button>
-              <button className="icon-btn" aria-label="Настройки поиска" onClick={e => open("settings", e.currentTarget)}><Settings2 size={22} /></button>
+              { !petMode && <button className="icon-btn" aria-label="Настройки поиска" onClick={e => open("settings", e.currentTarget)}><Settings2 size={22} /></button>}
             </div>
           </div>
-          {home && mode === "goods" && <WatchBar monitor={monitor} start={observe => void act(observe ? "watch" : "scan")} open={target => open("watch", target)} />}
+          {page === "favorites" && <div className="tabs saved-tabs" role="group" aria-label="Раздел избранного">
+            <button aria-pressed={!petBookmarks} onClick={() => { setPetBookmarks(false); setSelected(null) }}>Товары</button>
+            <button aria-pressed={petBookmarks} onClick={() => { setPetBookmarks(true); setSelected(null) }}>Питомцы</button>
+          </div>}
+          {home && <WatchBar monitor={monitor} start={observe => void act(observe ? "watch" : "scan")} open={target => open("watch", target)} />}
           {historyRun && run && <RunSummary run={run} telegram={telegram} exporting={exporting} send={() => void exportRun(run.id)} />}
         </header>
 
-        {showIssue && <Retry text={monitor.statusIssue ? "Не удалось обновить статус поиска." : "Не удалось загрузить историю."} retry={monitor.refresh} />}
+        {!petMode && showIssue && <Retry text={monitor.statusIssue ? "Не удалось обновить статус поиска." : "Не удалось загрузить историю."} retry={monitor.refresh} />}
         {!petMode && home && !monitor.running && job.error && job.error !== run?.collection_error && job.error !== run?.analysis_error &&
           <p className="notice notice-error" role="alert">{job.error}</p>}
         {!petMode && run && <RunIssues run={run} busy={busy} resume={retry => void act("resume", retry)} />}
         {!petMode && showPast && <p className="previous">Результаты прошлого поиска · {run.profile.query}, {run.profile.city}</p>}
-        {petMode ? <PetMode request={request} token={token} onDetailChange={setPetDetailOpen} />
+        {petMode ? <PetMode request={request} token={token} onDetailChange={setPetDetailOpen} bookmarks={page === "favorites"} findPets={() => navigate("pets")} />
           : page === "history" ?
           <History runs={runs} owner={monitor.owner} loading={monitor.loading} open={id => navigate("listings", runs.find(entry => entry.id === id)!)} />
           : <>
