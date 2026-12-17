@@ -142,3 +142,9 @@ docker cp olx-hunter:/app/data/backups/hunter.sqlite3 ./hunter-backup.sqlite3
 OLX_HUNTER_MODE=local docker compose up -d --build
 # интерфейс: http://127.0.0.1:8765
 ```
+
+## 9. v7: схема 17 и режим питомцев
+
+- Миграция v17 создаёт таблицы `pet_searches`, `pet_cards`, `pet_search_cards`, `pet_marks` одной транзакцией, сохраняет наблюдение #39 и все существующие данные. На копии рабочей БД перед выкладкой проверяются `PRAGMA user_version=17` и `PRAGMA integrity_check=ok`.
+- Эндпоинты `/api/pets/*` не требуют LLM-ключа, работают вне `scan.lock` и не создают записей в `runs`, `watches`, `market_observations`, `market_jobs`, `market_cache` или Telegram outbox.
+- После деплоя проверяются `/healthz` (`schema:17`, `watches:ok`), продвижение наблюдения #39 и отсутствие побочных записей от тестового поиска питомцев; стабильность наблюдается 24 часа.
