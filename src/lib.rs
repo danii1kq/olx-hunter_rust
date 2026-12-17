@@ -3,6 +3,7 @@
 pub mod analysis;
 pub mod api;
 pub mod categories;
+mod chat;
 pub mod config;
 pub mod listing;
 pub mod market;

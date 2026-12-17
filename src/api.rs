@@ -131,6 +131,7 @@ pub struct AppState {
     pub dist: PathBuf,
     jobs: Arc<Mutex<HashMap<Option<i64>, JobHandle>>>,
     scan_slot: Arc<Semaphore>,
+    chat: Arc<crate::chat::Chat>,
     pub collector: Arc<dyn Collector>,
     pub analyser: Arc<dyn Analyser>,
     pub mode: RuntimeMode,
@@ -298,6 +299,7 @@ pub fn create_app_with_state(options: AppOptions) -> (Router, AppState) {
         )),
         jobs: Arc::new(Mutex::new(HashMap::new())),
         scan_slot: Arc::new(Semaphore::new(1)),
+        chat: Arc::new(crate::chat::Chat::new()),
         collector,
         analyser,
         mode,
@@ -341,6 +343,7 @@ pub fn create_app_with_state(options: AppOptions) -> (Router, AppState) {
         .route("/api/profiles/{profile_id}", delete(delete_profile))
         .route("/api/pets/search", post(pet_search))
         .route("/api/pets/library", get(pet_library))
+        .route("/api/chat", post(listing_chat).layer(axum::extract::DefaultBodyLimit::max(4096)))
         .route("/api/pets/search/{search_id}", get(pet_search_status))
         .route("/api/pets/{card_id}", get(pet_card))
         .route("/api/pets/{card_id}/favorite", post(pet_favorite))
@@ -789,6 +792,25 @@ async fn pet_search(
     .await
     .map_err(pet_search_error)?;
     Ok(Json(response))
+}
+
+async fn listing_chat(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+    Json(question): Json<crate::chat::Question>,
+) -> Result<Json<crate::chat::Reply>, ApiError> {
+    use crate::chat::Error;
+    let owner = request_owner(&state, &context);
+    if state.mode == RuntimeMode::Telegram && owner.is_none() {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Войдите через Telegram"));
+    }
+    state.chat.ask(&state.db_path, owner, question).await.map(Json).map_err(|e| match e {
+        Error::Invalid => ApiError::bad_request("Введите вопрос до 500 символов."),
+        Error::Expired => ApiError::conflict("Карточка изменилась или чат устарел. Начните новый чат."),
+        Error::NotFound => ApiError::new(StatusCode::NOT_FOUND, "Объявление недоступно."),
+        Error::Busy => ApiError::new(StatusCode::TOO_MANY_REQUESTS, "Чат занят или исчерпан лимит вопросов. Попробуйте позже."),
+        Error::Unavailable => ApiError::new(StatusCode::BAD_GATEWAY, "Не удалось получить ответ. Попробуйте ещё раз."),
+    })
 }
 
 async fn pet_library(
