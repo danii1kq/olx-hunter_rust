@@ -39,7 +39,7 @@ export async function openHunter(page: Page, options: Options = {}) {
       summary: "Подходит по характеристикам.", pros: ["Хорошая цена"],
       risks: ["Неизвестен износ батареи"], questions_to_seller: ["Сколько держит батарея?"] },
     market: id === 2 ? {
-      version: 4, status: "unreliable", stats: null, found: 8, required: 8,
+      version: 6, status: "unreliable", stats: null, found: 8, required: 8,
       model_key: "laptop:lenovo:thinkpad:t14", model_label: "Lenovo ThinkPad T14 · 16/512 ГБ",
       city: "Алматы", updated_at: "2026-12-01T08:00:00Z", source: "observations",
       samples: [], excluded_count: 2, excluded_reasons: { outlier: 2 },
@@ -47,7 +47,9 @@ export async function openHunter(page: Page, options: Options = {}) {
       country_bucket: { scope: "model_memory_country", label: "Казахстан", status: "unreliable", found: 8, required: 8, stats: null, message: "Выборка распадается на разные ценовые группы." },
       message: "Надёжная медиана пока недоступна. Выборка распадается на разные ценовые группы.",
     } : {
-      version: 4, status: "ok",
+      version: 6, status: "ok",
+      product_type: "laptop",
+      identity: { product_type: "laptop", brand: "lenovo", series: "thinkpad", generation: "t14", model: "thinkpad_t14", variant: "base", condition: "used", identity_confidence: 95, display_name: "Lenovo ThinkPad T14", missing_specs: [], conflicts: [], specs: { storage_gb: 512, ram_gb: 16 } },
       stats: { median: 168000, count: 12, low: 147000, high: 183000, scope: "model_memory_city", comparability: "high" },
       found: 12, required: 8, model_key: "laptop:lenovo:thinkpad:t14", model_label: "Lenovo ThinkPad T14 · 16/512 ГБ",
       city: "Алматы", updated_at: "2026-12-01T08:00:00Z", source: "observations",
@@ -60,6 +62,24 @@ export async function openHunter(page: Page, options: Options = {}) {
       excluded_count: 2, excluded_reasons: { seller_limit: 1, outlier: 1 },
       target_price_kzt: 139000 + id * 1000, delta_kzt: (139000 + id * 1000) - 168000,
       delta_percent: Math.round(((139000 + id * 1000) - 168000) / 168000 * 1000) / 10,
+      similar_products: [{
+        url: "https://www.olx.kz/d/obyavlenie/similar-ID903.html",
+        title: "Lenovo ThinkPad T14 256GB 8GB",
+        price_kzt: 185000, city: "Алматы", published_at: "2026-11-28T08:00:00Z",
+        product_type: "laptop", model_label: "Lenovo ThinkPad T14 · 8/256 ГБ",
+        differences: ["накопитель: 512 ГБ", "ОЗУ: 8 ГБ"],
+      }],
+      component_estimate: {
+        total_known_kzt: 205000,
+        priced: [
+          { component: "cpu", label: "Процессор", median_kzt: 45000, samples: 3 },
+          { component: "gpu", label: "Видеокарта", median_kzt: 110000, samples: 3 },
+          { component: "ram", label: "Оперативная память", median_kzt: 20000, samples: 3 },
+          { component: "storage", label: "Накопитель", median_kzt: 30000, samples: 3 },
+        ],
+        unpriced: [],
+        note: "Справочная сумма известных рыночных ориентиров компонентов. Это не медиана готового компьютера.",
+      },
     },
     price_drop_percent: id % 2 === 1 ? 8 : null,
   })
@@ -145,18 +165,32 @@ export async function openHunter(page: Page, options: Options = {}) {
       if (listFails) { listFails = false; return respond({}, 503) }
       const offset = Number(q.get("offset") ?? 0)
       const limit = Number(q.get("limit") ?? 200)
-      return respond(state.items.filter(item =>
+      const discountMin = q.has("discount_min") ? Number(q.get("discount_min")) : null
+      const filtered = state.items.filter(item =>
         (!q.has("favorites") || item.favorite) && (!q.has("price_drop") || item.price_drop_percent) &&
         (!q.has("q") || item.listing.title.includes(q.get("q")!)) &&
-        (!q.has("verdict") || item.analysis?.verdict === q.get("verdict"))
-      ).slice(offset, offset + limit))
+        (!q.has("verdict") || item.analysis?.verdict === q.get("verdict")) &&
+        (!q.has("has_median") || item.market?.status === "ok") &&
+        (discountMin == null || (item.market?.status === "ok" && item.market.stats != null && item.listing.price_kzt != null &&
+          (item.market.stats.median - item.listing.price_kzt) / item.market.stats.median * 100 >= discountMin))
+      )
+      if (q.get("sort") === "discount") {
+        filtered.sort((a, b) => {
+          const score = (item: Listing) => item.market?.status === "ok" && item.market.stats && item.listing.price_kzt != null
+            ? (item.market.stats.median - item.listing.price_kzt) / item.market.stats.median : -1
+          return score(b) - score(a)
+        })
+      }
+      return respond(filtered.slice(offset, offset + limit))
     }
     if (path.endsWith("/market/refresh")) {
       const id = Number(path.split("/")[1])
       const runId = Number(q.get("run_id") ?? 41)
       const item = state.items.find(entry => entry.id === id && entry.run_id === runId)!
       item.market = {
-        version: 4, status: "ok",
+        version: 6, status: "ok",
+        product_type: "laptop",
+        identity: { product_type: "laptop", brand: "lenovo", series: "thinkpad", generation: "t14", variant: "base", condition: "used", identity_confidence: 95, display_name: "Lenovo ThinkPad T14", missing_specs: [], conflicts: [], specs: { storage_gb: 512, ram_gb: 16 } },
         stats: { median: 165000, count: 15, low: 150000, high: 180000, scope: "model_memory_city", comparability: "high" },
         found: 15, required: 8, model_key: "laptop:lenovo:thinkpad:t14", model_label: "Lenovo ThinkPad T14 · 16/512 ГБ",
         city: "Алматы", updated_at: "2026-12-01T09:00:00Z", source: "olx",

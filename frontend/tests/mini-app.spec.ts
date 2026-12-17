@@ -213,10 +213,19 @@ test("рыночные аналоги, причины исключения и о
   await page.locator(".card-main").first().click()
   await expect(page.getByText("Рыночная стоимость")).toBeVisible()
   await expect(page.locator(".market-labels")).toContainText("168 000 ₸")
-  await page.getByText("Посмотреть аналоги (2)").click()
-  await expect(page.locator(".analogs li")).toHaveCount(2)
-  await page.getByText("Исключено при расчёте: 2").click()
+  await expect(page.locator(".market-recognition")).toContainText("Ноутбук")
+  await expect(page.locator(".market-recognition")).toContainText("достоверность распознавания 95%")
+  await page.getByText("Точные аналоги (2)").click()
+  await expect(page.locator(".market-samples .analogs li")).toHaveCount(2)
+  await page.getByText("Похожие товары (1) - не входят в медиану").click()
+  await expect(page.locator(".market-similar")).toContainText("накопитель: 512 ГБ")
+  await expect(page.locator(".market-similar")).toContainText("185 000 ₸")
+  await page.getByText("Сумма ориентиров по компонентам: 205 000 ₸").click()
+  await expect(page.locator(".market-component-estimate")).toContainText("Процессор")
+  await page.getByText("Исключённые объявления: 2").click()
   await expect(page.getByText("выброс по цене")).toBeVisible()
+  await page.getByText("Как рассчитана цена").click()
+  await expect(page.locator(".market-method")).toContainText("надёжность выборки")
   await page.getByRole("button", { name: "Обновить", exact: true }).click()
   await expect(page.locator(".market-notice")).toContainText("обновлены")
   await expect(page.locator(".market-labels")).toContainText("165 000 ₸")
@@ -274,4 +283,20 @@ test("обычный пользователь и завершение сесси
   await page.locator(".card-main").first().click()
   await expect(page.getByText("Сеанс завершён")).toBeVisible()
   await expect(page.locator(".card-main")).toHaveCount(0)
+})
+
+test("фильтры медианы, скидки и сортировка по скидке передаются в API", async ({ page }) => {
+  const state = await openHunter(page)
+  await page.getByLabel("Фильтры и сортировка").click()
+  await page.getByText("Есть медиана", { exact: true }).click()
+  await page.getByText("Ниже рынка на 10%+", { exact: true }).click()
+  await page.getByText("По скидке к рынку", { exact: true }).click()
+  await page.getByRole("button", { name: "Применить", exact: true }).click()
+  await expect.poll(() => state.requests.some(url =>
+    url.pathname.endsWith("/api/listings") &&
+    url.searchParams.get("has_median") === "true" &&
+    url.searchParams.get("discount_min") === "10" &&
+    url.searchParams.get("sort") === "discount"
+  )).toBe(true)
+  await expect(page.locator(".card").first()).toBeVisible()
 })

@@ -12,7 +12,26 @@ const statusLabels: Record<string, string> = {
   excluded: "Исключено", unknown_model: "Модель не распознана", missing: "Нет расчёта",
   legacy: "Старая база", search: "Обычный поиск", olx: "Доп. поиск", backfill: "Миграция",
   idle: "Ожидает", queued: "В очереди", retrying: "Повтор после ошибки", rate_limited: "Лимит модели",
-  smartphone: "Смартфоны", laptop: "Ноутбуки", gpu: "Видеокарты", other: "Другое",
+  smartphone: "Смартфоны", feature_phone: "Кнопочные телефоны", tablet: "Планшеты", ebook: "Электронные книги",
+  graphics_tablet: "Графические планшеты", laptop: "Ноутбуки", desktop_pc: "Готовые компьютеры", server: "Серверы",
+  gpu: "Видеокарты", cpu: "Процессоры", motherboard: "Материнские платы", ram: "Оперативная память",
+  ssd: "SSD", hdd: "HDD", psu: "Блоки питания", cooling: "Охлаждение", external_storage: "Внешние накопители",
+  peripheral: "Периферия", monitor: "Мониторы", tv: "Телевизоры", projector: "Проекторы", console: "Приставки",
+  game: "Игры", headphones: "Наушники", portable_speaker: "Портативные колонки", speakers: "Акустика",
+  amplifier: "Усилители", turntable: "Проигрыватели", camera: "Фотоаппараты", lens: "Объективы",
+  action_camera: "Экшн-камеры", camcorder: "Видеокамеры", refrigerator: "Холодильники",
+  washing_machine: "Стиральные машины", vacuum_cleaner: "Пылесосы", iron: "Утюги", dishwasher: "Посудомойки",
+  microwave: "Микроволновки", stove: "Плиты", kettle: "Чайники", coffee_machine: "Кофемашины",
+  multicooker: "Мультиварки", air_conditioner: "Кондиционеры", heater: "Обогреватели", fan: "Вентиляторы",
+  air_purifier: "Очистители воздуха", humidifier: "Увлажнители", smartwatch: "Смарт-часы", router: "Роутеры",
+  ups: "ИБП", shaver_trimmer: "Бритвы и триммеры", hair_dryer: "Фены", scales: "Весы",
+  phone_accessory: "Аксессуары для телефонов", phone_part: "Запчасти для телефонов",
+  laptop_accessory: "Аксессуары для ноутбуков", laptop_part: "Запчасти для ноутбуков",
+  tablet_accessory: "Аксессуары для планшетов", tablet_part: "Запчасти для планшетов",
+  tv_accessory: "Аксессуары для ТВ", gaming_accessory: "Игровые аксессуары", camera_accessory: "Аксессуары для фото",
+  climate_part: "Запчасти для климатической техники", electronics_accessory: "Аксессуары и комплектующие",
+  consumable: "Расходники", other_electronics: "Прочая электроника", non_comparable: "Индивидуальные предложения",
+  other: "Другое",
 }
 
 function Breakdown({ title, values, labels }: { title: string; values?: Record<string, number>; labels?: Record<string, string> }) {
@@ -99,7 +118,8 @@ export function AdminStatsPanel({ onLoadStats }: { onLoadStats: () => Promise<Ad
         <h4 className="form-section">Фоновое обновление рынка</h4>
         <dl className="facts">
           <div><dt>Состояние</dt><dd>{statusLabels[stats.market_worker.state] ?? stats.market_worker.state}</dd></div>
-          <div><dt>В очереди / выполнено</dt><dd>{stats.market_worker.pending} / {stats.market_worker.processed}</dd></div>
+          <div><dt>В очереди / готово / ошибок</dt><dd>{stats.market_worker.pending} / {stats.market_worker.done ?? stats.market_worker.processed} / {stats.market_worker.failed ?? 0}</dd></div>
+          <div><dt>Готовы к запуску сейчас</dt><dd>{stats.market_worker.due ?? 0}</dd></div>
           <div><dt>Объединено / отброшено</dt><dd>{stats.market_worker.coalesced} / {stats.market_worker.dropped}</dd></div>
           <div><dt>Повторов / последняя попытка</dt><dd>{stats.market_worker.retries} · {stats.market_worker.last_finished_at ? new Date(stats.market_worker.last_finished_at).toLocaleString("ru-RU") : "нет"}</dd></div>
           {stats.market_worker.next_retry_at && <div><dt>Следующая попытка</dt><dd>{new Date(stats.market_worker.next_retry_at).toLocaleString("ru-RU")}</dd></div>}
@@ -124,6 +144,15 @@ export function AdminStatsPanel({ onLoadStats }: { onLoadStats: () => Promise<Ad
             <dd>{row.recognized} / {row.total} моделей ({row.recognized_share_percent}%), медиан {row.with_median} ({row.median_share_percent}%)</dd>
           </div>)}
         </dl>
+        {stats.recognition.olx_categories && Object.keys(stats.recognition.olx_categories).length > 0 && <details className="advanced-settings">
+          <summary>По категориям OLX и точным аналогам<ChevronDown size={18} /></summary>
+          <dl className="facts">
+            {Object.entries(stats.recognition.olx_categories).map(([key, row]) => <div key={key}>
+              <dt>{row.name}{row.category_id ? ` (ID ${row.category_id})` : ""} · {statusLabels[row.product_type] ?? row.product_type}</dt>
+              <dd>{row.recognized} / {row.total} моделей ({row.recognized_share_percent}%), медиан {row.with_median} ({row.median_share_percent}%), точных аналогов {row.exact_analogs_total}{row.avg_exact_analogs != null ? ` (в среднем ${row.avg_exact_analogs})` : ""}</dd>
+            </div>)}
+          </dl>
+        </details>}
       </section>}
       {stats.market && <>
         <dl className="facts market-admin-facts">
@@ -131,6 +160,7 @@ export function AdminStatsPanel({ onLoadStats }: { onLoadStats: () => Promise<Ad
           <div><dt>Свежие наблюдения рынка</dt><dd>{stats.market.observations_fresh} из {stats.market.observations_total}</dd></div>
           <div><dt>Кэш рыночных запросов</dt><dd>{stats.market.cache_fresh} свежих из {stats.market.cache_total}</dd></div>
           <div><dt>Доп. поиски за час</dt><dd>{stats.market.refresh_used_hour} / {stats.market.refresh_limit_hour}, осталось {stats.market.refresh_remaining_hour}</dd></div>
+          {stats.market.refresh_pages_limit != null && <div><dt>Страниц на поиск / попыток задания</dt><dd>{stats.market.refresh_pages_limit} / {stats.market.max_job_attempts ?? "?"}</dd></div>}
           <div><dt>Ошибки OLX</dt><dd>{stats.market.olx_errors_today} сегодня · {stats.market.olx_errors_total} всего</dd></div>
         </dl>
         <Breakdown title="Статусы рыночной аналитики" values={stats.market.statuses} />

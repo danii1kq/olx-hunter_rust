@@ -28,6 +28,8 @@ function catalogPath(run: Run | null | undefined, favorites: boolean, view: View
   if (values.priceDrop) params.set("price_drop", "true")
   if (values.onlyNew) params.set("new", "true")
   if (values.minScore) params.set("min_score", values.minScore)
+  if (values.hasMedian) params.set("has_median", "true")
+  if (values.discountMin) params.set("discount_min", values.discountMin)
   return "/api/listings?" + params
 }
 

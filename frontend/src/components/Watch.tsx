@@ -71,9 +71,9 @@ export function WatchPanel({ monitor: m, close, stop, edit, returnFocus }: {
             <div><dt>Следующая проверка</dt><dd>{format(state?.next_cycle_at)}</dd></div>
             {state?.interval_seconds && <div><dt>Интервал</dt><dd>{state.interval_seconds % 60 === 0 ? state.interval_seconds / 60 + " мин" : state.interval_seconds + " с"}</dd></div>}
             {state?.last_status && <div><dt>Последний цикл</dt><dd>{phaseLabel(state.last_status)}</dd></div>}
-            {state?.market_worker && <div><dt>Фоновое обновление рынка</dt><dd>{marketStateLabel(state.market_worker.state)} · в очереди {state.market_worker.pending}</dd></div>}
+            {state?.market_worker && <div><dt>Фоновое обновление рынка</dt><dd>{marketStateLabel(state.market_worker.state)} · в очереди {state.market_worker.pending}{state.market_worker.due ? `, готовы ${state.market_worker.due}` : ""}</dd></div>}
             {state?.market_worker?.next_retry_at && <div><dt>Следующая попытка рынка</dt><dd>{format(state.market_worker.next_retry_at)}</dd></div>}
-            {state?.market_worker && <div><dt>Рыночный обработчик</dt><dd>обработано {state.market_worker.processed}, объединено {state.market_worker.coalesced}, отброшено {state.market_worker.dropped}, повторов {state.market_worker.retries}</dd></div>}
+            {state?.market_worker && <div><dt>Рыночный обработчик</dt><dd>готово {state.market_worker.done ?? state.market_worker.processed}, ошибок {state.market_worker.failed ?? 0}, объединено {state.market_worker.coalesced}, повторов {state.market_worker.retries}</dd></div>}
           </dl>
           {state?.last_error && <p role="alert" className="form-error">{state.last_error}</p>}
           {state?.market_worker?.last_error && <p role="alert" className="form-error">{state.market_worker.last_error}</p>}

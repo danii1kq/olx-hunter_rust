@@ -10,11 +10,14 @@ export type ResultFilterValues = {
   priceDrop: boolean
   onlyNew: boolean
   minScore: string
+  hasMedian: boolean
+  discountMin: string
 }
 export const defaultResultFilters: ResultFilterValues = {
   min: "", max: "", sort: "score", condition: "", priceDrop: false, onlyNew: false, minScore: "",
+  hasMedian: false, discountMin: "",
 }
-const sortOptions = [["score", "По оценке"], ["price", "Сначала дешевле"], ["recent", "Сначала новые"]] as const
+const sortOptions = [["score", "По оценке"], ["discount", "По скидке к рынку"], ["price", "Сначала дешевле"], ["recent", "Сначала новые"]] as const
 
 export function ResultFilters({ initial, apply, close, returnFocus }: {
   initial: ResultFilterValues
@@ -60,6 +63,9 @@ export function ResultFilters({ initial, apply, close, returnFocus }: {
                   onChange={(event) => setValues({ ...values, minScore: event.target.value.replace(/\D/g, "") })} placeholder="Любая" /></label>
               </div>
               <div className="sort-options">
+                <label className="sort-option"><input type="checkbox" checked={values.hasMedian} onChange={(event) => setValues({ ...values, hasMedian: event.target.checked })} />Есть медиана</label>
+                <label className="sort-option"><input type="checkbox" checked={values.discountMin === "10"} onChange={(event) => setValues({ ...values, discountMin: event.target.checked ? "10" : "" })} />Ниже рынка на 10%+</label>
+                <label className="sort-option"><input type="checkbox" checked={values.discountMin === "20"} onChange={(event) => setValues({ ...values, discountMin: event.target.checked ? "20" : "" })} />Ниже рынка на 20%+</label>
                 <label className="sort-option"><input type="checkbox" checked={values.priceDrop} onChange={(event) => setValues({ ...values, priceDrop: event.target.checked })} />Цена снижена</label>
                 <label className="sort-option"><input type="checkbox" checked={values.onlyNew} onChange={(event) => setValues({ ...values, onlyNew: event.target.checked })} />Новые за 48 часов</label>
               </div>

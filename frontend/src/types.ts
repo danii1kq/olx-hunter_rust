@@ -47,6 +47,95 @@ export type MarketBucket = {
   message?: string | null
 }
 
+export type ProductSpecs = {
+  storage_gb?: number | null
+  ram_gb?: number | null
+  vram_gb?: number | null
+  cpu?: string | null
+  gpu?: string | null
+  display_inches?: number | null
+  resolution?: string | null
+  refresh_hz?: number | null
+  panel?: string | null
+  storage_type?: string | null
+  interface?: string | null
+  form_factor?: string | null
+  modules?: number | null
+  memory_type?: string | null
+  frequency_mhz?: number | null
+  wattage_w?: number | null
+  load_kg?: number | null
+  volume_l?: number | null
+  power_w?: number | null
+  btu?: number | null
+  area_m2?: number | null
+  inverter?: boolean | null
+  lens_mount?: string | null
+  focal_length_mm?: string | null
+  aperture?: string | null
+  kit?: string | null
+  platform?: string | null
+  revision?: string | null
+  media_type?: string | null
+  connectivity?: string | null
+  network?: string | null
+  socket?: string | null
+  charging_w?: number | null
+  compatibility?: string[]
+  extra?: Record<string, string>
+}
+
+export type ProductIdentity = {
+  category?: string
+  product_type?: string
+  category_id?: number | null
+  olx_category?: string | null
+  brand?: string | null
+  series?: string | null
+  model?: string | null
+  family?: string | null
+  generation?: string | null
+  variant?: string
+  specs?: ProductSpecs
+  storage_gb?: number | null
+  ram_gb?: number | null
+  cpu?: string | null
+  gpu?: string | null
+  format?: string | null
+  board_vendor?: string | null
+  condition?: string | null
+  bundle_type?: string
+  identity_confidence?: number
+  missing_specs?: string[]
+  conflicts?: string[]
+  model_key?: string | null
+  base_model_key?: string | null
+  display_name?: string
+  exclusion?: string | null
+  multiple_models?: boolean
+  recognition_version?: number
+}
+
+export type SimilarSample = MarketSample & {
+  product_type: string
+  model_label: string
+  differences: string[]
+}
+
+export type ComponentPrice = {
+  component: string
+  label: string
+  median_kzt: number
+  samples: number
+}
+
+export type ComponentEstimate = {
+  total_known_kzt: number
+  priced: ComponentPrice[]
+  unpriced: string[]
+  note: string
+}
+
 export type MarketAssessment = {
   version?: number
   status: string
@@ -67,6 +156,11 @@ export type MarketAssessment = {
   delta_percent?: number | null
   city_bucket?: MarketBucket | null
   country_bucket?: MarketBucket | null
+  expires_at?: string | null
+  product_type?: string | null
+  identity?: ProductIdentity | null
+  similar_products?: SimilarSample[]
+  component_estimate?: ComponentEstimate | null
 }
 
 export type ListingAnalysis = {
@@ -107,11 +201,15 @@ export type Listing = {
 export type MarketWorkerStatus = {
   state: string
   pending: number
+  due?: number
   running: string | null
   processed: number
   coalesced: number
   dropped: number
   retries: number
+  done?: number
+  failed?: number
+  by_status?: Record<string, number>
   last_error: string | null
   last_started_at: string | null
   last_finished_at: string | null
@@ -161,6 +259,7 @@ export type AdminStats = {
     recognized_cards: number
     recognized_share_percent: number
     categories: Record<string, { total: number; recognized: number; recognized_share_percent: number; with_median: number; median_share_percent: number }>
+    olx_categories?: Record<string, { category_id?: number | null; name: string; path?: string | null; product_type: string; total: number; recognized: number; recognized_share_percent: number; with_median: number; median_share_percent: number; exact_analogs_total: number; avg_exact_analogs?: number | null }>
   }
   market?: {
     total_cards: number
@@ -176,6 +275,8 @@ export type AdminStats = {
     refresh_used_hour: number
     refresh_remaining_hour: number
     refresh_limit_hour: number
+    refresh_pages_limit?: number
+    max_job_attempts?: number
     olx_errors_total: number
     olx_errors_today: number
   }
