@@ -45,7 +45,12 @@ inspect означает проверить объявление, а не гар
 Без рыночного ориентира не ограничивай оценку сверху искусственно. Если приложены фото, определи по ним \
 предмет, модель и видимые дефекты, сверь с описанием и не придумывай невидимые характеристики. Упоминание \
 майнинга, фермы или использования карты для майнинга считай риском, но сам по себе майнинг не исключает \
-объявление из рынка. Пиши кратко, без повторов и воды.";
+объявление из рынка. \
+Учитывай подтверждённые характеристики и специализированные риски категории: для видеокарт - ремонт, \
+перепайка и использование в майнинге; для ноутбуков - состояние батареи, износ корпуса и петель; для телевизоров \
+и мониторов - дефекты матрицы, битые пиксели и засветы; для фотоаппаратов - пробег затвора и ресурс; для бытовой \
+техники - работоспособность, комплектность, следы ремонта и подключения. Не придумывай отсутствующие данные. \
+Пиши кратко, без повторов и воды.";
 
 /// Model verdict; the string values match the original JSON contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -476,7 +481,7 @@ pub fn fit_payload(mut payload: Value) -> Value {
 
 /// Bump whenever the system prompt or the answer contract changes meaning,
 /// so cached scores from an older contract are not reused.
-pub const ANALYSIS_REVISION: u32 = 9;
+pub const ANALYSIS_REVISION: u32 = 10;
 
 /// Stable SHA-256 over the canonical payload and model id.
 pub fn cache_key(payload: &Value, model: &str) -> String {

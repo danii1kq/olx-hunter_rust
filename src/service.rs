@@ -567,14 +567,24 @@ pub async fn run_scan(
     };
     if use_ai {
         // Fresh findings were enqueued while collecting. Only after them
-        // resume cards paused by temporary provider limits from SQLite;
-        // archived stale history is never reanalysed automatically here.
+        // resume cards paused by temporary provider limits from SQLite.
         let pending = db_call(&db_path, move |connection| {
             Ok(storage::pending_retry_listing_ids(connection, run_id)?)
         })
         .await?;
         for listing_id in pending {
             let _ = queue_tx.send(listing_id);
+        }
+        // In an active watch, new market observations can invalidate the
+        // saved AI conclusion. Rebuild payloads for stale cards and queue
+        // them behind new findings, respecting the same per-run AI budget.
+        if keep_open {
+            market_lookup.indices.clear();
+            let stale_ids =
+                rebuild_stale_items(&db_path, run_id, &config, &mut market_lookup).await?;
+            for listing_id in stale_ids {
+                let _ = queue_tx.send(listing_id);
+            }
         }
     }
 
@@ -832,14 +842,20 @@ async fn store_listing(
             && matches!(assessment.status.as_str(), "insufficient" | "unreliable")
             && let Some(collector) = collector
         {
-            // Supplemental OLX searches run in a bounded background queue
+            // Supplemental OLX searches run in a persistent background queue
             // and never delay collection or block AI evaluation.
-            crate::market::enqueue_market_refresh(
+            if let Err(error) = crate::market::enqueue_market_refresh(
                 db_path.to_path_buf(),
                 (*collector).clone(),
                 listing.clone(),
                 config.city.clone(),
-            );
+                Some(run_id),
+                None,
+            )
+            .await
+            {
+                eprintln!("Не удалось поставить задание рынка: {error}");
+            }
         }
         market_json =
             Some(serde_json::to_string(&assessment).expect("market assessment is serializable"));
@@ -4075,7 +4091,7 @@ mod tests {
         run_scan(request, collector.clone(), analyser.clone(), None)
             .await
             .unwrap();
-        crate::market::wait_market_refresh_queue_idle().await;
+        crate::market::wait_market_refresh_queue_idle(&db_path).await;
         assert_eq!(collector.market_calls.load(Ordering::SeqCst), 1);
         let payload = analyser.last_payload.lock().unwrap().clone().unwrap();
         // Background search never blocks or falsifies the initial AI call.
@@ -4174,6 +4190,10 @@ mod tests {
                             city_bucket: None,
                             country_bucket: None,
                             expires_at: Some("2099-01-01T00:00:00Z".into()),
+                            product_type: Some("smartphone".into()),
+                            identity: None,
+                            similar_products: Vec::new(),
+                            component_estimate: None,
                         };
                         connection.execute(
                             "UPDATE run_items SET market_json=? WHERE run_id=? AND listing_id=?",
@@ -4749,6 +4769,11 @@ mod tests {
                             olx_id: Some(format!("obs-ID{sequence}")),
                             model_key: "smartphone:apple:iphone:14|storage=128".into(),
                             base_model_key: Some("smartphone:apple:iphone:14".into()),
+                            product_type: "smartphone".into(),
+                            category_id: None,
+                            specs_json: "{}".into(),
+                            identity_json: "{}".into(),
+                            recognition_version: 0,
                             city: Some("Алматы".into()),
                             price_kzt: 138_000 + sequence as i64,
                             published_at: Some(now.clone()),

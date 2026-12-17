@@ -24,7 +24,7 @@ use crate::olx::{CollectOptions, Collector};
 use crate::product::{ProductIdentity, recognize};
 use crate::storage::{self, MarketObservationRow, StorageError};
 
-pub const MARKET_VERSION: u32 = 5;
+pub const MARKET_VERSION: u32 = 6;
 pub const MIN_SAMPLES: usize = 8;
 pub const HIGH_CONFIDENCE_SAMPLES: usize = 15;
 pub const MAX_AGE_DAYS: i64 = 30;
@@ -33,6 +33,48 @@ pub const MAX_REFRESH_PER_HOUR: i64 = 10;
 pub const MAX_REFRESH_PAGES: u32 = 3;
 pub const MAX_PER_SELLER: usize = 2;
 pub const IQR_FACTOR: f64 = 1.5;
+
+fn env_i64(name: &str, default: i64, min: i64, max: i64) -> i64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .map(|value| value.clamp(min, max))
+        .unwrap_or(default)
+}
+
+/// Server-configurable hourly limit for background OLX market searches.
+pub fn refresh_limit_per_hour() -> i64 {
+    env_i64(
+        "OLX_MARKET_REFRESH_PER_HOUR",
+        MAX_REFRESH_PER_HOUR,
+        1,
+        10_000,
+    )
+}
+
+/// Server-configurable OLX pages per background market search.
+pub fn refresh_pages_limit() -> u32 {
+    env_i64(
+        "OLX_MARKET_REFRESH_PAGES",
+        i64::from(MAX_REFRESH_PAGES),
+        1,
+        20,
+    ) as u32
+}
+
+pub fn max_job_attempts() -> i64 {
+    env_i64("OLX_MARKET_MAX_ATTEMPTS", 6, 1, 50)
+}
+
+pub fn worker_poll_ms() -> u64 {
+    env_i64("OLX_MARKET_WORKER_POLL_MS", 100, 10, 10_000) as u64
+}
+
+pub fn retry_delay_seconds(attempt: i64) -> i64 {
+    let base = env_i64("OLX_MARKET_RETRY_BASE_SECONDS", 60, 0, 86_400);
+    let multiplier = 1i64 << (attempt.saturating_sub(1).clamp(0, 6) as u32);
+    base.saturating_mul(multiplier).min(3600)
+}
 
 /// Numeric summary of a reliable exact-model sample.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +144,40 @@ pub struct MarketBucket {
     pub message: Option<String>,
 }
 
+/// A nearby product with explicit differences, shown for reference and
+/// never included in the exact median.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimilarSample {
+    pub url: String,
+    pub title: String,
+    pub price_kzt: i64,
+    #[serde(default)]
+    pub city: Option<String>,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub seller_id: Option<String>,
+    pub product_type: String,
+    pub model_label: String,
+    pub differences: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentPrice {
+    pub component: String,
+    pub label: String,
+    pub median_kzt: i64,
+    pub samples: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentEstimate {
+    pub total_known_kzt: i64,
+    pub priced: Vec<ComponentPrice>,
+    pub unpriced: Vec<String>,
+    pub note: String,
+}
+
 /// Complete persisted market result for one listing. The same document is
 /// returned by the API, passed to the model and used in Telegram captions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -143,6 +219,14 @@ pub struct MarketAssessment {
     /// End of the validity window of a saved median.
     #[serde(default)]
     pub expires_at: Option<String>,
+    #[serde(default)]
+    pub product_type: Option<String>,
+    #[serde(default)]
+    pub identity: Option<ProductIdentity>,
+    #[serde(default)]
+    pub similar_products: Vec<SimilarSample>,
+    #[serde(default)]
+    pub component_estimate: Option<ComponentEstimate>,
 }
 
 impl MarketAssessment {
@@ -451,13 +535,18 @@ impl MarketIndex {
             city_bucket: None,
             country_bucket: None,
             expires_at: expiry_after(&updated_at),
+            product_type: Some(identity.product_type.clone()),
+            identity: Some(identity.clone()),
+            similar_products: Vec::new(),
+            component_estimate: None,
         };
         if let Some(exclusion) = &identity.exclusion {
             let mut assessment = base;
-            assessment.status = if exclusion == "unknown_storage" {
-                "insufficient".into()
-            } else {
-                "excluded".into()
+            assessment.status = match exclusion.as_str() {
+                "non_comparable" => "non_comparable".into(),
+                "unknown_storage" | "missing_specs" => "insufficient".into(),
+                "missing_model" => "unknown_model".into(),
+                _ => "excluded".into(),
             };
             assessment.message = Some(exclusion_message(exclusion));
             return assessment;
@@ -523,32 +612,10 @@ impl MarketIndex {
                         "excluded"
                     }
                 });
-            } else if candidate_identity.variant != target_identity.variant {
-                excluded_reason = Some("variant_mismatch");
-            } else if target_identity.format != candidate_identity.format {
-                excluded_reason = Some("format_mismatch");
-            } else if candidate_identity.storage_gb != target_identity.storage_gb {
-                excluded_reason = Some("storage_mismatch");
-            } else if target_identity.condition != candidate_identity.condition {
-                excluded_reason = Some("condition_mismatch");
-            } else if target_identity.category != "laptop"
-                && target_identity.ram_gb.is_some()
-                && candidate_identity.ram_gb.is_some()
-                && target_identity.ram_gb != candidate_identity.ram_gb
+            } else if let Err(reason) =
+                crate::product::compatibility::exact_match(target_identity, candidate_identity)
             {
-                excluded_reason = Some("ram_mismatch");
-            } else if target_identity.category == "laptop"
-                && target_identity.cpu != candidate_identity.cpu
-            {
-                excluded_reason = Some("cpu_mismatch");
-            } else if target_identity.category == "laptop"
-                && target_identity.gpu != candidate_identity.gpu
-            {
-                excluded_reason = Some("gpu_mismatch");
-            } else if target_identity.category == "laptop"
-                && target_identity.ram_gb != candidate_identity.ram_gb
-            {
-                excluded_reason = Some("ram_mismatch");
+                excluded_reason = Some(reason);
             } else if entry.listing.price_kzt.unwrap_or(0) <= 0 {
                 excluded_reason = Some("invalid_price");
             }
@@ -688,7 +755,233 @@ impl MarketIndex {
                 .or_default() += count;
         }
         assessment.excluded_count = assessment.excluded_reasons.values().sum();
+        assessment.similar_products = self.similar_products(target_identity, &target_id, now);
+        if target_identity.product_type == "desktop_pc" {
+            assessment.component_estimate = self.component_estimate(target_identity, now).ok();
+        }
         assessment
+    }
+
+    fn similar_products(
+        &self,
+        target: &ProductIdentity,
+        target_id: &str,
+        now: i64,
+    ) -> Vec<SimilarSample> {
+        let freshness_cutoff = now - MAX_AGE_DAYS * 24 * 3600;
+        let mut similar = Vec::new();
+        for entry in &self.entries {
+            if similar.len() >= 20 {
+                break;
+            }
+            if olx_id(&entry.listing.url).as_deref() == Some(target_id) {
+                continue;
+            }
+            if entry.published_ts.is_none()
+                || entry.published_ts.is_some_and(|ts| ts < freshness_cutoff)
+                || entry
+                    .listing
+                    .seller_id
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .is_empty()
+                || entry.identity.exclusion.is_some()
+                || entry.listing.price_kzt.unwrap_or(0) <= 0
+            {
+                continue;
+            }
+            if crate::product::compatibility::exact_match(target, &entry.identity).is_ok() {
+                continue;
+            }
+            let Some(differences) =
+                crate::product::compatibility::similarity_differences(target, &entry.identity)
+            else {
+                continue;
+            };
+            if differences.is_empty() || differences.len() > 4 {
+                continue;
+            }
+            similar.push(SimilarSample {
+                url: entry.listing.url.clone(),
+                title: entry.listing.title.clone(),
+                price_kzt: entry.listing.price_kzt.unwrap_or(0),
+                city: entry.listing.city.clone(),
+                published_at: entry
+                    .listing
+                    .published_at
+                    .map(|date| date.to_rfc3339_opts(SecondsFormat::Secs, true)),
+                seller_id: entry.listing.seller_id.clone(),
+                product_type: entry.identity.product_type.clone(),
+                model_label: entry.identity.display_label(),
+                differences,
+            });
+        }
+        similar
+    }
+
+    fn component_estimate(
+        &self,
+        target: &ProductIdentity,
+        now: i64,
+    ) -> Result<ComponentEstimate, ()> {
+        let freshness_cutoff = now - MAX_AGE_DAYS * 24 * 3600;
+        let eligible = |entry: &&BookEntry| {
+            entry.published_ts.is_some_and(|ts| ts >= freshness_cutoff)
+                && entry
+                    .listing
+                    .seller_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|seller| !seller.is_empty())
+                && entry.identity.exclusion.is_none()
+                && entry.listing.price_kzt.unwrap_or(0) > 0
+        };
+        let median = |prices: &mut Vec<i64>| -> Option<(i64, usize)> {
+            if prices.len() < 3 {
+                return None;
+            }
+            prices.sort_unstable();
+            let mid = prices.len() / 2;
+            let value = if prices.len().is_multiple_of(2) {
+                (prices[mid - 1] + prices[mid]) / 2
+            } else {
+                prices[mid]
+            };
+            Some((value, prices.len()))
+        };
+        let mut priced = Vec::new();
+        let mut unpriced = Vec::new();
+        let mut total = 0i64;
+        let specs = &target.specs;
+        if let Some(cpu) = specs.cpu.as_deref() {
+            let mut prices: Vec<i64> = self
+                .entries
+                .iter()
+                .filter(eligible)
+                .filter(|entry| entry.identity.product_type == "cpu")
+                .filter(|entry| {
+                    entry.identity.specs.cpu.as_deref() == Some(cpu)
+                        || entry.identity.generation.as_deref() == Some(cpu)
+                })
+                .filter_map(|entry| entry.listing.price_kzt)
+                .collect();
+            if let Some((value, samples)) = median(&mut prices) {
+                total += value;
+                priced.push(ComponentPrice {
+                    component: "cpu".into(),
+                    label: "Процессор".into(),
+                    median_kzt: value,
+                    samples,
+                });
+            } else {
+                unpriced.push("процессор".into());
+            }
+        } else {
+            unpriced.push("процессор".into());
+        }
+        if let Some(gpu) = specs.gpu.as_deref() {
+            let mut prices: Vec<i64> = self
+                .entries
+                .iter()
+                .filter(eligible)
+                .filter(|entry| entry.identity.product_type == "gpu")
+                .filter(|entry| {
+                    entry.identity.gpu.as_deref() == Some(gpu)
+                        || entry
+                            .identity
+                            .model
+                            .as_deref()
+                            .is_some_and(|model| model.eq_ignore_ascii_case(gpu))
+                })
+                .filter_map(|entry| entry.listing.price_kzt)
+                .collect();
+            if let Some((value, samples)) = median(&mut prices) {
+                total += value;
+                priced.push(ComponentPrice {
+                    component: "gpu".into(),
+                    label: "Видеокарта".into(),
+                    median_kzt: value,
+                    samples,
+                });
+            } else {
+                unpriced.push("видеокарта".into());
+            }
+        } else {
+            unpriced.push("накопитель".into());
+        }
+        if let (Some(ram), Some(ram_type)) = (specs.ram_gb, specs.memory_type.as_deref()) {
+            let mut prices: Vec<i64> = self
+                .entries
+                .iter()
+                .filter(eligible)
+                .filter(|entry| entry.identity.product_type == "ram")
+                .filter(|entry| {
+                    entry
+                        .identity
+                        .specs
+                        .ram_gb
+                        .or(entry.identity.specs.storage_gb)
+                        == Some(ram)
+                        && entry.identity.specs.memory_type.as_deref() == Some(ram_type)
+                })
+                .filter_map(|entry| entry.listing.price_kzt)
+                .collect();
+            if let Some((value, samples)) = median(&mut prices) {
+                total += value;
+                priced.push(ComponentPrice {
+                    component: "ram".into(),
+                    label: "Оперативная память".into(),
+                    median_kzt: value,
+                    samples,
+                });
+            } else {
+                unpriced.push("оперативная память".into());
+            }
+        } else {
+            unpriced.push("оперативная память".into());
+        }
+        if let Some(storage) = specs.storage_gb {
+            let mut prices: Vec<i64> = self
+                .entries
+                .iter()
+                .filter(eligible)
+                .filter(|entry| {
+                    matches!(
+                        entry.identity.product_type.as_str(),
+                        "ssd" | "hdd" | "storage"
+                    )
+                })
+                .filter(|entry| {
+                    entry.identity.specs.storage_gb == Some(storage)
+                        && (specs.storage_type.is_none()
+                            || entry.identity.specs.storage_type == specs.storage_type)
+                })
+                .filter_map(|entry| entry.listing.price_kzt)
+                .collect();
+            if let Some((value, samples)) = median(&mut prices) {
+                total += value;
+                priced.push(ComponentPrice {
+                    component: "storage".into(),
+                    label: "Накопитель".into(),
+                    median_kzt: value,
+                    samples,
+                });
+            } else {
+                unpriced.push("накопитель".into());
+            }
+        } else {
+            unpriced.push("накопитель".into());
+        }
+        if priced.is_empty() {
+            return Err(());
+        }
+        Ok(ComponentEstimate {
+            total_known_kzt: total,
+            priced,
+            unpriced,
+            note: "Справочная сумма известных рыночных ориентиров компонентов. Это не медиана готового компьютера.".into(),
+        })
     }
 
     /// Legacy helper for callers that only need the numeric stats.
@@ -944,6 +1237,8 @@ pub enum MarketRefreshError {
     RateLimited,
     #[error("Не удалось получить рыночные данные: {0}")]
     Collector(String),
+    #[error("OLX вернул неполный ответ, повтор будет выполнен позже: {0}")]
+    Partial(String),
     #[error("Ошибка локальной базы данных: {0}")]
     Storage(String),
 }
@@ -978,11 +1273,14 @@ pub fn observation_row_from_listing(
 ) -> Option<MarketObservationRow> {
     let price = listing.price_kzt.filter(|price| *price > 0)?;
     let identity = recognize(listing);
-    let base_model_key = identity.base_model_key.clone()?;
-    let model_key = identity
-        .model_key
-        .clone()
-        .unwrap_or_else(|| base_model_key.clone());
+    let base_model_key = identity.base_model_key.clone();
+    let model_key = identity.model_key.clone().unwrap_or_else(|| {
+        if identity.product_type.trim().is_empty() || identity.product_type == "other" {
+            "unrecognized:other".into()
+        } else {
+            format!("unrecognized:{}", identity.product_type)
+        }
+    });
     let now = Utc::now();
     let mut stored = listing.clone();
     // Never invent a publication date: listings without a known date stay
@@ -1005,7 +1303,12 @@ pub fn observation_row_from_listing(
         url: listing.url.clone(),
         olx_id: olx_id(&listing.url),
         model_key,
-        base_model_key: Some(base_model_key),
+        base_model_key,
+        product_type: identity.product_type.clone(),
+        category_id: identity.category_id,
+        specs_json: serde_json::to_string(&identity.specs).unwrap_or_else(|_| "{}".into()),
+        identity_json: serde_json::to_string(&identity).unwrap_or_else(|_| "{}".into()),
+        recognition_version: i64::from(identity.recognition_version),
         city: listing.city.clone(),
         price_kzt: price,
         published_at,
@@ -1110,14 +1413,7 @@ pub fn recompute_all_run_markets(
             continue;
         };
         let identity = recognize(&listing);
-        storage::update_run_item_identity_columns(
-            connection,
-            run_id,
-            listing_id,
-            identity.base_model_key.as_deref(),
-            identity.model_key.as_deref(),
-            &identity.category,
-        )?;
+        storage::update_run_item_identity_columns(connection, run_id, listing_id, &identity)?;
         let Ok(config) = Config::from_profile_json(&profile) else {
             continue;
         };
@@ -1157,6 +1453,8 @@ pub fn recompute_models_market(
             let Ok(config) = Config::from_profile_json(&profile) else {
                 continue;
             };
+            let identity = recognize(&listing);
+            storage::update_run_item_identity_columns(&transaction, run_id, listing_id, &identity)?;
             let assessment = index.assess(&listing, &config.city, listing.price_kzt, source);
             let json = serde_json::to_string(&assessment)?;
             storage::update_run_item_market(&transaction, run_id, listing_id, &json)?;
@@ -1181,14 +1479,19 @@ fn reindex_stored_observations(connection: &Connection) -> storage::StorageResul
                 .is_none(),
         );
         let identity = recognize(&listing);
-        let Some(base_model_key) = identity.base_model_key.clone() else {
-            continue;
-        };
-        row.model_key = identity
-            .model_key
-            .clone()
-            .unwrap_or_else(|| base_model_key.clone());
-        row.base_model_key = Some(base_model_key);
+        row.model_key = identity.model_key.clone().unwrap_or_else(|| {
+            if identity.product_type.trim().is_empty() || identity.product_type == "other" {
+                "unrecognized:other".into()
+            } else {
+                format!("unrecognized:{}", identity.product_type)
+            }
+        });
+        row.base_model_key = identity.base_model_key.clone();
+        row.product_type = identity.product_type.clone();
+        row.category_id = identity.category_id;
+        row.specs_json = serde_json::to_string(&identity.specs).unwrap_or_else(|_| "{}".into());
+        row.identity_json = serde_json::to_string(&identity).unwrap_or_else(|_| "{}".into());
+        row.recognition_version = i64::from(identity.recognition_version);
         row.city = listing.city.clone();
         row.price_kzt = listing.price_kzt.unwrap_or(row.price_kzt);
         row.published_at = listing
@@ -1399,26 +1702,18 @@ pub async fn refresh_market_for_listing(
             &model_key_for_log,
             &base_key_for_log,
             &city_key_for_log,
-            MAX_REFRESH_PER_HOUR,
+            refresh_limit_per_hour(),
         )
     })
     .await?;
     if !allowed {
-        if force {
-            return Err(MarketRefreshError::RateLimited);
-        }
-        return compute_assessment(
-            &db_path,
-            &target,
-            &base_key,
-            &city_text,
-            "observations",
-            None,
-        )
-        .await;
+        return Err(MarketRefreshError::RateLimited);
     }
 
-    let config = Config::market_search(&identity.search_query(), &city_text);
+    let category_id = identity
+        .category_id
+        .or_else(|| crate::product::registry::default_category_id(&identity.product_type));
+    let config = Config::market_search_for(&identity.search_query(), &city_text, category_id);
     let (sink_tx, mut sink_rx) = mpsc::unbounded_channel();
     let collect_result = collector
         .collect(
@@ -1438,21 +1733,12 @@ pub async fn refresh_market_for_listing(
     while let Ok(collected) = sink_rx.try_recv() {
         listings.push(collected.listing);
     }
+    let collect_error = collect_result.error.clone();
     if listings.is_empty()
         && let Some(error) = collect_result.error
     {
-        if force {
-            return Err(MarketRefreshError::Collector(error));
-        }
-        return compute_assessment(
-            &db_path,
-            &target,
-            &base_key,
-            &city_text,
-            "observations",
-            None,
-        )
-        .await;
+        // A failed search is never silently treated as a completed job.
+        return Err(MarketRefreshError::Collector(error));
     }
     let rows: Vec<MarketObservationRow> = listings
         .iter()
@@ -1514,233 +1800,415 @@ pub async fn refresh_market_for_listing(
     })
     .await?;
     bump_refresh_epoch(&lock_key);
+    if let Some(error) = collect_error {
+        return Err(MarketRefreshError::Partial(error));
+    }
     Ok(assessment)
 }
 
-enum MarketQueueJob {
-    Refresh {
-        key: String,
-        db_path: PathBuf,
-        collector: Arc<dyn Collector>,
-        listing: Box<Listing>,
-        city: String,
-    },
-    Flush(tokio::sync::oneshot::Sender<()>),
+#[derive(Clone)]
+struct WorkerHandle {
+    collector: Arc<tokio::sync::RwLock<Arc<dyn Collector>>>,
+    notify: Arc<tokio::sync::Notify>,
 }
 
+static MARKET_WORKERS: Lazy<tokio::sync::Mutex<HashMap<PathBuf, WorkerHandle>>> =
+    Lazy::new(|| tokio::sync::Mutex::new(HashMap::new()));
+
 #[derive(Default)]
-struct MarketQueueState {
-    pending_keys: HashSet<String>,
+struct QueueRuntime {
     running: Option<String>,
     last_error: Option<String>,
     last_started_at: Option<String>,
     last_finished_at: Option<String>,
-    next_retry_at: Option<String>,
     processed: u64,
-    coalesced: u64,
     dropped: u64,
-    retries: u64,
 }
 
-static MARKET_QUEUE_STATE: Lazy<std::sync::Mutex<MarketQueueState>> =
-    Lazy::new(|| std::sync::Mutex::new(MarketQueueState::default()));
-
-const MARKET_QUEUE_CAPACITY: usize = 64;
-const MARKET_RETRY_DELAY_SECONDS: i64 = 300;
-
-fn queue_key(db_path: &Path, base_model_key: &str, city: &str) -> String {
-    format!(
-        "{}|{}|{}",
-        db_path.display(),
-        base_model_key,
-        city.trim().to_lowercase()
-    )
-}
+static MARKET_RUNTIME: Lazy<std::sync::Mutex<QueueRuntime>> =
+    Lazy::new(|| std::sync::Mutex::new(QueueRuntime::default()));
 
 fn now_text() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false)
 }
 
-/// Background market worker diagnostics for admin/health UI.
+/// In-memory worker diagnostics. Persistent queue counters are merged from
+/// `market_jobs` by the admin endpoint.
 pub fn queue_status() -> Value {
-    let state = MARKET_QUEUE_STATE.lock().expect("market queue state mutex");
-    let next_retry_at = state.next_retry_at.clone();
-    let state_name = if state.running.is_some() {
+    let runtime = MARKET_RUNTIME.lock().expect("market runtime mutex");
+    let state = if runtime.running.is_some() {
         "running"
-    } else if !state.pending_keys.is_empty() {
-        "queued"
-    } else if next_retry_at
-        .as_deref()
-        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
-        .is_some_and(|until| until.with_timezone(&Utc) > Utc::now())
-    {
+    } else if runtime.last_error.is_some() {
         "retrying"
     } else {
         "idle"
     };
     serde_json::json!({
-        "state": state_name,
-        "pending": state.pending_keys.len(),
-        "running": state.running,
-        "processed": state.processed,
-        "coalesced": state.coalesced,
-        "dropped": state.dropped,
-        "retries": state.retries,
-        "last_error": state.last_error,
-        "last_started_at": state.last_started_at,
-        "last_finished_at": state.last_finished_at,
-        "next_retry_at": state.next_retry_at,
-        "capacity": MARKET_QUEUE_CAPACITY,
+        "state": state,
+        "pending": 0,
+        "running": runtime.running,
+        "processed": runtime.processed,
+        "coalesced": 0,
+        "dropped": runtime.dropped,
+        "retries": 0,
+        "last_error": runtime.last_error,
+        "last_started_at": runtime.last_started_at,
+        "last_finished_at": runtime.last_finished_at,
+        "next_retry_at": null,
+        "capacity": 0,
     })
 }
 
-static MARKET_QUEUE: Lazy<mpsc::Sender<MarketQueueJob>> = Lazy::new(|| {
-    let (sender, mut receiver) = mpsc::channel::<MarketQueueJob>(MARKET_QUEUE_CAPACITY);
-    std::thread::Builder::new()
-        .name("olx-market-refresh".into())
-        .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .enable_all()
-                .build()
-                .expect("market refresh runtime is valid");
-            let handle = runtime.handle().clone();
-            runtime.block_on(async move {
-                while let Some(job) = receiver.recv().await {
-                    match job {
-                        MarketQueueJob::Refresh {
-                            key,
-                            db_path,
-                            collector,
-                            listing,
-                            city,
-                        } => {
-                            {
-                                let mut state =
-                                    MARKET_QUEUE_STATE.lock().expect("market queue state mutex");
-                                state.running = Some(key.clone());
-                                state.last_started_at = Some(now_text());
-                                state.next_retry_at = None;
-                            }
-                            let result = refresh_market_for_listing(
-                                db_path.clone(),
-                                collector.clone(),
-                                (*listing).clone(),
-                                city.clone(),
-                                false,
-                            )
-                            .await;
-                            let mut retry_job = None;
-                            {
-                                let mut state =
-                                    MARKET_QUEUE_STATE.lock().expect("market queue state mutex");
-                                state.running = None;
-                                state.pending_keys.remove(&key);
-                                state.processed += 1;
-                                state.last_finished_at = Some(now_text());
-                                match result {
-                                    Ok(_) => {
-                                        state.last_error = None;
-                                        state.next_retry_at = None;
-                                    }
-                                    Err(error) => {
-                                        let message =
-                                            format!("Не удалось обновить рыночные данные: {error}");
-                                        eprintln!("{message}");
-                                        let retry_at = (Utc::now()
-                                            + chrono::Duration::seconds(
-                                                MARKET_RETRY_DELAY_SECONDS,
-                                            ))
-                                        .to_rfc3339_opts(SecondsFormat::Micros, false);
-                                        state.last_error = Some(message);
-                                        state.next_retry_at = Some(retry_at);
-                                        state.retries += 1;
-                                        retry_job = Some((db_path, collector, listing, city));
-                                    }
-                                }
-                            }
-                            if let Some((db_path, collector, listing, city)) = retry_job {
-                                handle.spawn(async move {
-                                    tokio::time::sleep(std::time::Duration::from_secs(
-                                        MARKET_RETRY_DELAY_SECONDS as u64,
-                                    ))
-                                    .await;
-                                    enqueue_market_refresh(db_path, collector, *listing, city);
-                                });
-                            }
-                        }
-                        MarketQueueJob::Flush(done) => {
-                            let _ = done.send(());
-                        }
-                    }
-                }
-            });
-        })
-        .expect("market refresh worker thread starts");
-    sender
-});
+fn normalized_db_key(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
 
-/// Schedules a bounded background OLX market refresh. Normal scanning never
-/// waits for these searches; duplicate model/city jobs are coalesced before
-/// they enter the queue and a full queue is reported honestly in stats.
-pub fn enqueue_market_refresh(
+/// Starts (or refreshes the collector of) the persistent market worker for
+/// one database path. The worker reads jobs from SQLite, so a server restart
+/// never loses queued refreshes.
+pub async fn ensure_market_worker(
+    db_path: PathBuf,
+    collector: Arc<dyn Collector>,
+) -> Arc<tokio::sync::Notify> {
+    let key = normalized_db_key(&db_path);
+    let mut workers = MARKET_WORKERS.lock().await;
+    if let Some(handle) = workers.get(&key) {
+        *handle.collector.write().await = collector;
+        let notify = handle.notify.clone();
+        drop(workers);
+        notify.notify_waiters();
+        return notify;
+    }
+    let collector_slot = Arc::new(tokio::sync::RwLock::new(collector));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    workers.insert(
+        key,
+        WorkerHandle {
+            collector: collector_slot.clone(),
+            notify: notify.clone(),
+        },
+    );
+    drop(workers);
+    let loop_db = db_path.clone();
+    let loop_notify = notify.clone();
+    tokio::spawn(async move {
+        market_worker_loop(loop_db, collector_slot, loop_notify).await;
+    });
+    notify.notify_one();
+    notify
+}
+
+pub async fn start_market_worker(db_path: PathBuf, collector: Arc<dyn Collector>) {
+    let _ = ensure_market_worker(db_path, collector).await;
+}
+
+// Keep the handle alive without exposing its internals.
+#[allow(dead_code)]
+fn _handle_is_send_sync(_: &WorkerHandle) {}
+
+async fn market_worker_loop(
+    db_path: PathBuf,
+    collector: Arc<tokio::sync::RwLock<Arc<dyn Collector>>>,
+    notify: Arc<tokio::sync::Notify>,
+) {
+    let worker_id = format!(
+        "worker-{}-{}",
+        std::process::id(),
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    if let Err(error) = market_db(&db_path, move |connection| {
+        storage::recover_market_jobs(connection)
+    })
+    .await
+    {
+        eprintln!("Не удалось восстановить очередь рынка: {error}");
+    }
+    let poll = std::time::Duration::from_millis(worker_poll_ms());
+    loop {
+        if !db_path.exists() {
+            break;
+        }
+        let claim_db = db_path.clone();
+        let claim_worker = worker_id.clone();
+        let claimed = market_db(&claim_db, move |connection| {
+            storage::claim_next_market_job(connection, &claim_worker)
+        })
+        .await;
+        match claimed {
+            Ok(Some(job)) => {
+                process_market_job(&db_path, &collector, job).await;
+            }
+            Ok(None) => {
+                tokio::select! {
+                    _ = notify.notified() => {}
+                    _ = tokio::time::sleep(poll) => {}
+                }
+            }
+            Err(error) => {
+                if let Ok(mut runtime) = MARKET_RUNTIME.lock() {
+                    runtime.last_error = Some(format!("Очередь рынка: {error}"));
+                }
+                tokio::time::sleep(poll).await;
+            }
+        }
+    }
+}
+
+fn http_status_from_error(message: &str) -> Option<i64> {
+    regex::Regex::new(r"(?i)(?:http|статус|status)\s*(\d{3})")
+        .ok()
+        .and_then(|regex| regex.captures(message))
+        .and_then(|captures| captures[1].parse::<i64>().ok())
+        .or_else(|| {
+            if message.contains("429") {
+                Some(429)
+            } else if message.contains("503") {
+                Some(503)
+            } else {
+                None
+            }
+        })
+}
+
+async fn schedule_market_job_retry(
+    db_path: &Path,
+    job_id: i64,
+    next_attempt_at: String,
+    error: String,
+    http_status: Option<i64>,
+    charge_attempt: bool,
+) {
+    let error_for_db = error.clone();
+    let next_for_db = next_attempt_at.clone();
+    let result = market_db(db_path, move |connection| {
+        storage::retry_market_job(
+            connection,
+            job_id,
+            &next_for_db,
+            &error_for_db,
+            http_status,
+            charge_attempt,
+        )
+    })
+    .await;
+    if let Ok(mut runtime) = MARKET_RUNTIME.lock() {
+        runtime.last_error = Some(error);
+    }
+    if let Err(db_error) = result {
+        eprintln!("Не удалось сохранить повтор задания рынка: {db_error}");
+    }
+}
+
+async fn process_market_job(
+    db_path: &Path,
+    collector_slot: &Arc<tokio::sync::RwLock<Arc<dyn Collector>>>,
+    job: storage::MarketJob,
+) {
+    {
+        let mut runtime = MARKET_RUNTIME.lock().expect("market runtime mutex");
+        runtime.running = Some(format!("{}|{}", job.base_model_key, job.city));
+        runtime.last_started_at = Some(now_text());
+    }
+    let target = match serde_json::from_str::<Listing>(&job.target_snapshot) {
+        Ok(listing) => listing,
+        Err(error) => {
+            let next = now_text();
+            schedule_market_job_retry(
+                db_path,
+                job.id,
+                next,
+                format!("Повреждён снимок задания рынка: {error}"),
+                None,
+                true,
+            )
+            .await;
+            if let Ok(mut runtime) = MARKET_RUNTIME.lock() {
+                runtime.running = None;
+                runtime.last_finished_at = Some(now_text());
+            }
+            return;
+        }
+    };
+    let collector = collector_slot.read().await.clone();
+    let outcome = refresh_market_for_listing(
+        db_path.to_path_buf(),
+        collector,
+        target,
+        job.city.clone(),
+        false,
+    )
+    .await;
+    match outcome {
+        Ok(_) => {
+            let complete = market_db(db_path, move |connection| {
+                storage::complete_market_job(connection, job.id)
+            })
+            .await;
+            if let Err(error) = complete {
+                schedule_market_job_retry(
+                    db_path,
+                    job.id,
+                    now_text(),
+                    format!("Не удалось завершить задание рынка: {error}"),
+                    None,
+                    false,
+                )
+                .await;
+            }
+            if let Ok(mut runtime) = MARKET_RUNTIME.lock() {
+                runtime.processed += 1;
+                runtime.last_error = None;
+            }
+        }
+        Err(MarketRefreshError::RateLimited) => {
+            let next = market_db(db_path, |connection| {
+                storage::market_refresh_next_window(connection)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                (Utc::now() + chrono::Duration::minutes(5))
+                    .to_rfc3339_opts(SecondsFormat::Micros, false)
+            });
+            schedule_market_job_retry(
+                db_path,
+                job.id,
+                next,
+                "Достигнут часовой лимит дополнительных поисков OLX; задание перенесено".into(),
+                Some(429),
+                false,
+            )
+            .await;
+        }
+        Err(error) => {
+            let http_status = http_status_from_error(&error.to_string());
+            let delay = retry_delay_seconds(job.attempts.max(1));
+            let next = (Utc::now() + chrono::Duration::seconds(delay))
+                .to_rfc3339_opts(SecondsFormat::Micros, false);
+            schedule_market_job_retry(
+                db_path,
+                job.id,
+                next,
+                format!("Не удалось обновить рыночные данные: {error}"),
+                http_status,
+                true,
+            )
+            .await;
+            if let Ok(mut runtime) = MARKET_RUNTIME.lock() {
+                runtime.dropped += 0;
+            }
+        }
+    }
+    if let Ok(mut runtime) = MARKET_RUNTIME.lock() {
+        runtime.running = None;
+        runtime.last_finished_at = Some(now_text());
+    }
+}
+
+/// Persists a background OLX market refresh into SQLite and wakes the worker.
+/// Duplicate base model/city/category/query jobs coalesce in the database.
+pub async fn enqueue_market_refresh(
     db_path: PathBuf,
     collector: Arc<dyn Collector>,
     listing: Listing,
     city: String,
-) {
+    run_id: Option<i64>,
+    owner_user_id: Option<i64>,
+) -> Result<(), MarketRefreshError> {
     let identity = recognize(&listing);
-    if !identity.comparable() {
-        return;
+    if matches!(
+        identity.exclusion.as_deref(),
+        Some(
+            "non_comparable"
+                | "damaged_or_bait"
+                | "installment_or_service"
+                | "replica"
+                | "multiple_models"
+                | "accessory_or_parts"
+                | "legacy_ineligible"
+        )
+    ) {
+        return Ok(());
     }
+    let Some(base_model_key) = identity.base_model_key.clone() else {
+        return Ok(());
+    };
     let model_key = identity
         .model_key
         .clone()
-        .expect("comparable identity has model_key");
-    let base_key = identity
-        .base_model_key
-        .clone()
-        .unwrap_or_else(|| model_key.clone());
-    let key = queue_key(&db_path, &base_key, &city);
-    {
-        let mut state = MARKET_QUEUE_STATE.lock().expect("market queue state mutex");
-        if !state.pending_keys.insert(key.clone()) {
-            state.coalesced += 1;
+        .unwrap_or_else(|| base_model_key.clone());
+    let query = identity.search_query();
+    let category_id = identity
+        .category_id
+        .or_else(|| crate::product::registry::default_category_id(&identity.product_type));
+    let query_key = query
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let dedupe_key = format!(
+        "{}|{}|{}|{}",
+        base_model_key,
+        city.trim().to_lowercase(),
+        category_id.map(|id| id.to_string()).unwrap_or_default(),
+        query_key
+    );
+    let target_snapshot = serde_json::to_string(&listing)
+        .map_err(|error| MarketRefreshError::Storage(error.to_string()))?;
+    let olx_id = olx_id(&listing.url);
+    let listing_url = listing.url.clone();
+    let notify = ensure_market_worker(db_path.clone(), collector).await;
+    let job = storage::NewMarketJob {
+        dedupe_key,
+        base_model_key,
+        model_key,
+        product_type: identity.product_type.clone(),
+        category_id,
+        query,
+        city: city.trim().to_string(),
+        listing_id: None,
+        run_id,
+        owner_user_id,
+        priority: 50,
+        max_attempts: max_job_attempts(),
+        target_snapshot,
+        olx_id,
+        listing_url,
+    };
+    let db = db_path.clone();
+    market_db(&db, move |connection| {
+        storage::enqueue_market_job(connection, job.clone()).map(|_| ())
+    })
+    .await?;
+    notify.notify_one();
+    Ok(())
+}
+
+/// Waits until the persistent queue has no active jobs (used by tests and
+/// graceful checks). Bounded to avoid hanging diagnostics.
+pub async fn wait_market_refresh_queue_idle(db_path: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let active = market_db(db_path, |connection| {
+            connection
+                .query_row(
+                    "SELECT count(*) FROM market_jobs WHERE status IN ('pending','running','retry')",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(storage::StorageError::from)
+        })
+        .await
+        .unwrap_or(0);
+        if active == 0 || std::time::Instant::now() >= deadline {
             return;
         }
-    }
-    let job = MarketQueueJob::Refresh {
-        key: key.clone(),
-        db_path,
-        collector,
-        listing: Box::new(listing),
-        city,
-    };
-    if let Err(error) = MARKET_QUEUE.try_send(job) {
-        match error {
-            mpsc::error::TrySendError::Full(_) => {
-                let mut state = MARKET_QUEUE_STATE.lock().expect("market queue state mutex");
-                state.pending_keys.remove(&key);
-                state.dropped += 1;
-                state.last_error = Some("Очередь фонового обновления рынка заполнена".into());
-            }
-            mpsc::error::TrySendError::Closed(_) => {
-                let mut state = MARKET_QUEUE_STATE.lock().expect("market queue state mutex");
-                state.pending_keys.remove(&key);
-                state.dropped += 1;
-                state.last_error = Some("Фоновый обработчик рынка недоступен".into());
-            }
-        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
     }
 }
 
-/// Waits until all previously queued background market refreshes finish.
-pub async fn wait_market_refresh_queue_idle() {
-    let (done, wait) = tokio::sync::oneshot::channel();
-    if MARKET_QUEUE.send(MarketQueueJob::Flush(done)).await.is_ok() {
-        let _ = wait.await;
-    }
-}
+#[cfg(test)]
+#[path = "market/v6_tests.rs"]
+mod v6_tests;
 
 #[cfg(test)]
 mod tests {

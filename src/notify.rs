@@ -784,6 +784,10 @@ mod tests {
             city_bucket: None,
             country_bucket: None,
             expires_at: None,
+            product_type: Some("smartphone".into()),
+            identity: None,
+            similar_products: Vec::new(),
+            component_estimate: None,
         }
     }
 

@@ -263,6 +263,9 @@ struct ListingsQuery {
     #[serde(default)]
     new: bool,
     min_score: Option<u8>,
+    #[serde(default)]
+    has_median: bool,
+    discount_min: Option<f64>,
 }
 
 /// Builds the router with all API and static routes.
@@ -965,7 +968,7 @@ async fn admin_stats(
         let cache_total: i64 =
             connection.query_row("SELECT count(*) FROM market_cache", [], |row| row.get(0))?;
         let refresh_used = storage::market_refreshes_last_hour(connection)?;
-        let refresh_remaining = (crate::market::MAX_REFRESH_PER_HOUR - refresh_used).max(0);
+        let refresh_remaining = (crate::market::refresh_limit_per_hour() - refresh_used).max(0);
         let olx_errors_total: i64 = connection.query_row(
             "SELECT count(*) FROM runs WHERE collection_error IS NOT NULL",
             [],
@@ -1034,6 +1037,123 @@ async fn admin_stats(
         } else {
             0.0
         };
+        let mut olx_categories = serde_json::Map::new();
+        {
+            let mut statement = connection.prepare(
+                "SELECT COALESCE(NULLIF(category_id, 0), 0),
+                        COALESCE(NULLIF(product_type, ''), NULLIF(category, ''), 'other'),
+                        count(*),
+                        COALESCE(sum(CASE WHEN model_key IS NOT NULL AND base_model_key IS NOT NULL
+                            THEN 1 ELSE 0 END), 0),
+                        COALESCE(sum(CASE WHEN market_json IS NOT NULL
+                            AND json_extract(market_json, '$.status')='ok'
+                            AND (json_extract(market_json, '$.expires_at') IS NULL
+                                 OR json_extract(market_json, '$.expires_at') > ?)
+                            THEN 1 ELSE 0 END), 0),
+                        COALESCE(sum(CASE WHEN market_json IS NOT NULL
+                            AND json_extract(market_json, '$.status')='ok'
+                            AND (json_extract(market_json, '$.expires_at') IS NULL
+                                 OR json_extract(market_json, '$.expires_at') > ?)
+                            THEN COALESCE(json_extract(market_json, '$.stats.count'), 0)
+                            ELSE 0 END), 0),
+                        avg(CASE WHEN market_json IS NOT NULL
+                            AND json_extract(market_json, '$.status')='ok'
+                            AND (json_extract(market_json, '$.expires_at') IS NULL
+                                 OR json_extract(market_json, '$.expires_at') > ?)
+                            THEN json_extract(market_json, '$.stats.count') END)
+                 FROM run_items GROUP BY 1, 2 ORDER BY count(*) DESC",
+            )?;
+            let rows = statement.query_map([&now_text, &now_text, &now_text], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<f64>>(6)?,
+                ))
+            })?;
+            for row in rows {
+                let (
+                    category_id,
+                    product_type,
+                    total,
+                    recognized,
+                    with_median,
+                    exact_total,
+                    avg_exact,
+                ) = row?;
+                let percent = |part: i64| {
+                    if total > 0 {
+                        (part as f64 / total as f64 * 1000.0).round() / 10.0
+                    } else {
+                        0.0
+                    }
+                };
+                let (name, path) = if category_id > 0 {
+                    crate::categories::by_id(category_id)
+                        .map(|category| (category.name.clone(), Some(category.path.clone())))
+                        .unwrap_or_else(|| (product_type.clone(), None))
+                } else {
+                    (product_type.clone(), None)
+                };
+                let key = if category_id > 0 {
+                    format!("{category_id}:{product_type}")
+                } else {
+                    format!("uncategorized:{product_type}")
+                };
+                olx_categories.insert(
+                    key,
+                    json!({
+                        "category_id": if category_id > 0 { Some(category_id) } else { None },
+                        "name": name,
+                        "path": path,
+                        "product_type": product_type,
+                        "total": total,
+                        "recognized": recognized,
+                        "recognized_share_percent": percent(recognized),
+                        "with_median": with_median,
+                        "median_share_percent": percent(with_median),
+                        "exact_analogs_total": exact_total,
+                        "avg_exact_analogs": avg_exact.map(|value| (value * 10.0).round() / 10.0),
+                    }),
+                );
+            }
+        }
+        let persistent_worker = storage::market_job_stats(connection, &now_text)?;
+        let mut market_worker = crate::market::queue_status();
+        if let Some(worker) = market_worker.as_object_mut() {
+            let runtime_error = worker.get("last_error").cloned().unwrap_or(Value::Null);
+            let runtime_state = worker
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("idle")
+                .to_string();
+            if let Some(jobs) = persistent_worker.as_object() {
+                for (key, value) in jobs {
+                    if key == "last_error" && value.is_null() {
+                        continue;
+                    }
+                    worker.insert(key.clone(), value.clone());
+                }
+            }
+            if worker.get("last_error").is_none_or(Value::is_null) && !runtime_error.is_null() {
+                worker.insert("last_error".into(), runtime_error);
+            }
+            let pending = worker.get("pending").and_then(Value::as_i64).unwrap_or(0);
+            let due = worker.get("due").and_then(Value::as_i64).unwrap_or(0);
+            if worker.get("running").is_none_or(Value::is_null) && runtime_state != "running" {
+                let state = if pending > 0 {
+                    if due > 0 { "queued" } else { "retrying" }
+                } else if worker.get("last_error").is_none_or(Value::is_null) {
+                    "idle"
+                } else {
+                    "retrying"
+                };
+                worker.insert("state".into(), Value::String(state.into()));
+            }
+        }
         let watches: Vec<Value> = storage::active_watches(connection)?
             .into_iter()
             .map(|watch| {
@@ -1093,13 +1213,14 @@ async fn admin_stats(
                 "outbox": outbox,
                 "webhook_outbox": webhook_outbox,
             },
-            "market_worker": crate::market::queue_status(),
+            "market_worker": market_worker,
             "sqlite": sqlite_diagnostics,
             "recognition": {
                 "total_cards": recognition_total,
                 "recognized_cards": recognized_total,
                 "recognized_share_percent": recognized_share,
                 "categories": recognition_categories,
+                "olx_categories": olx_categories,
             },
             "market": {
                 "total_cards": total_cards,
@@ -1114,7 +1235,9 @@ async fn admin_stats(
                 "cache_total": cache_total,
                 "refresh_used_hour": refresh_used,
                 "refresh_remaining_hour": refresh_remaining,
-                "refresh_limit_hour": crate::market::MAX_REFRESH_PER_HOUR,
+                "refresh_limit_hour": crate::market::refresh_limit_per_hour(),
+                "refresh_pages_limit": crate::market::refresh_pages_limit(),
+                "max_job_attempts": crate::market::max_job_attempts(),
                 "olx_errors_total": olx_errors_total,
                 "olx_errors_today": olx_errors_today,
             },
@@ -1743,6 +1866,14 @@ async fn listings(
     {
         return Err(ApiError::bad_request("Порог оценки должен быть от 1 до 10"));
     }
+    if query
+        .discount_min
+        .is_some_and(|value| !value.is_finite() || !(0.0..=100.0).contains(&value))
+    {
+        return Err(ApiError::bad_request(
+            "Скидка к рынку должна быть от 0 до 100 процентов",
+        ));
+    }
     let requested_limit = query.limit.unwrap_or(200).clamp(1, 500);
     let requested_offset = query.offset.unwrap_or(0).max(0);
     let request = storage::ListingQuery {
@@ -1765,6 +1896,8 @@ async fn listings(
         clarify_only: query.verdict.is_some(),
         condition: query.condition.clone(),
         min_score: query.min_score,
+        has_median: query.has_median,
+        min_discount_percent: query.discount_min,
     };
     let rows = service::db_call(&state.db_path, move |connection| {
         Ok(storage::listing_feed(connection, &request)?)
@@ -1969,7 +2102,8 @@ async fn refresh_listing_market(
         crate::market::MarketRefreshError::RateLimited => {
             ApiError::new(StatusCode::TOO_MANY_REQUESTS, error.to_string())
         }
-        crate::market::MarketRefreshError::Collector(_) => {
+        crate::market::MarketRefreshError::Collector(_)
+        | crate::market::MarketRefreshError::Partial(_) => {
             ApiError::new(StatusCode::BAD_GATEWAY, error.to_string())
         }
         crate::market::MarketRefreshError::Storage(_) => {
@@ -2322,6 +2456,7 @@ pub async fn serve(root: PathBuf, bind: &str) -> anyhow::Result<()> {
         mode,
         telegram,
     });
+    crate::market::start_market_worker(db_path.clone(), state.collector.clone()).await;
     restore_watches(&state).await;
     // Daily SQLite backups with a 7-day retention window.
     let backup_db = db_path.clone();
@@ -2755,5 +2890,105 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn admin_stats_reports_olx_categories_and_persistent_market_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data").join("hunter.sqlite3");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        storage::initialize(&db_path).unwrap();
+        service::db_call(&db_path, |connection| {
+            let config =
+                Config::from_toml("query = \"Samsung Galaxy S24\"\ncity = \"Алматы\"\n").unwrap();
+            let run_id = storage::start_run(connection, &config, None)?;
+            let attributes = serde_json::json!({
+                "state": "Б/у",
+                "capacity": "128 Гб",
+                "mobile_phone_manufacturer": "Samsung"
+            });
+            let listing = crate::listing::Listing {
+                url: "https://www.olx.kz/d/obyavlenie/stats-ID1.html".into(),
+                title: "Samsung Galaxy S24 128GB".into(),
+                price_kzt: Some(150_000),
+                city: Some("Алматы".into()),
+                published_at: Some(chrono::Utc::now()),
+                attributes: attributes
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+                category_id: Some(85),
+                seller_id: Some("seller-1".into()),
+                ..Default::default()
+            };
+            let listing_id =
+                storage::save_item(connection, run_id, &listing, None, None, None, false)?.unwrap();
+            let market = serde_json::json!({
+                "version": crate::market::MARKET_VERSION,
+                "status": "ok",
+                "stats": {
+                    "median": 150000, "low": 140000, "high": 160000, "count": 9,
+                    "scope": "model_memory_city", "comparability": "medium"
+                },
+                "found": 9, "required": 8, "city": "Алматы",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "product_type": "smartphone"
+            })
+            .to_string();
+            connection.execute(
+                "UPDATE run_items SET market_json=?, category_id=85, product_type='smartphone'
+                 WHERE run_id=? AND listing_id=?",
+                rusqlite::params![market, run_id, listing_id],
+            )?;
+            storage::enqueue_market_job(
+                connection,
+                storage::NewMarketJob {
+                    dedupe_key: "smartphone:samsung:galaxy_s:24|алматы|85|samsung galaxy s24"
+                        .into(),
+                    base_model_key: "smartphone:samsung:galaxy_s:24".into(),
+                    model_key: "smartphone:samsung:galaxy_s:24|storage=128".into(),
+                    product_type: "smartphone".into(),
+                    category_id: Some(85),
+                    query: "Samsung Galaxy S24".into(),
+                    city: "Алматы".into(),
+                    listing_id: Some(listing_id),
+                    run_id: Some(run_id),
+                    owner_user_id: None,
+                    priority: 50,
+                    max_attempts: 6,
+                    target_snapshot: serde_json::to_string(&listing).unwrap(),
+                    olx_id: Some("1".into()),
+                    listing_url: listing.url.clone(),
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let app = test_app(dir.path());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/stats")
+                    .header("Host", "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        let category = &body["recognition"]["olx_categories"]["85:smartphone"];
+        assert_eq!(category["total"], 1);
+        assert_eq!(category["with_median"], 1);
+        assert_eq!(category["exact_analogs_total"], 9);
+        assert_eq!(category["avg_exact_analogs"], 9.0);
+        assert_eq!(body["market_worker"]["pending"], 1);
+        assert_eq!(body["market_worker"]["by_status"]["pending"], 1);
+        assert!(body["market"]["refresh_limit_hour"].as_i64().unwrap() >= 1);
+        assert!(body["market"]["refresh_pages_limit"].as_i64().unwrap() >= 1);
     }
 }
