@@ -274,6 +274,12 @@ async fn pet_search_is_independent_owner_scoped_and_never_touches_watch_or_marke
     let after_hide = get_pet_search(&db, 39, response.id).await.unwrap().unwrap();
     assert!(after_hide.cards.iter().all(|card| card.id != hidden_id));
     assert!(get_pet_card(&db, 39, hidden_id).await.unwrap().is_some());
+    let library = olx_hunter::pet_search::pet_library(&db, 39).await.unwrap();
+    assert_eq!(library.latest.unwrap().id, response.id);
+    assert_eq!(library.marked.len(), 1);
+    assert_eq!(library.marked[0].id, hidden_id);
+    let other = olx_hunter::pet_search::pet_library(&db, 7).await.unwrap();
+    assert!(other.marked.is_empty() && other.latest.is_none());
     assert_eq!(
         set_pet_mark(&db, 39, hidden_id, PetMarkKind::Hidden, Some(false))
             .await
@@ -308,6 +314,9 @@ async fn pet_search_is_independent_owner_scoped_and_never_touches_watch_or_marke
     assert!(get_pet_search(&db, 39, response.id).await.unwrap().is_none());
     let favorite_card = get_pet_card(&db, 39, card_id).await.unwrap().unwrap();
     assert!(favorite_card.favorite);
+    let library = olx_hunter::pet_search::pet_library(&db, 39).await.unwrap();
+    assert!(library.latest.is_none());
+    assert_eq!(library.marked[0].id, card_id);
     assert_eq!(
         set_pet_mark(&db, 39, card_id, PetMarkKind::Favorite, Some(false))
             .await

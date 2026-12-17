@@ -605,6 +605,43 @@ pub async fn search_pets(
     Ok(response)
 }
 
+#[derive(Serialize)]
+pub struct PetLibrary {
+    pub latest: Option<PetSearchResponse>,
+    pub marked: Vec<PetCardResponse>,
+}
+
+/// Restore the feed without making an OLX request. Bookmarks can outlive a search.
+pub async fn pet_library(db_path: &Path, owner: i64) -> Result<PetLibrary, PetSearchError> {
+    Ok(service::db_call(db_path, move |connection| {
+        cleanup_pet_data(connection, &timestamp())?;
+        let latest_id = connection
+            .query_row(
+                "SELECT id FROM pet_searches WHERE owner_user_id=? ORDER BY created_at DESC,id DESC LIMIT 1",
+                [owner],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        let latest = if let Some(id) = latest_id {
+            search_response(connection, owner, id)?
+        } else {
+            None
+        };
+        let mut statement = connection.prepare(
+            "SELECT card_id FROM pet_marks WHERE owner_user_id=? AND (favorite=1 OR hidden=1)
+             ORDER BY updated_at DESC, card_id DESC",
+        )?;
+        let mut marked = Vec::new();
+        for id in statement.query_map([owner], |row| row.get(0))? {
+            if let Some(card) = row_to_card(connection, owner, id?)? {
+                marked.push(card);
+            }
+        }
+        Ok(PetLibrary { latest, marked })
+    })
+    .await?)
+}
+
 pub async fn get_pet_search(
     db_path: &Path,
     owner_user_id: i64,

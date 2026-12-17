@@ -1577,7 +1577,9 @@ pub fn analyze_listing(listing: &Listing, filters: &PetFilters) -> (PetProfile, 
     let litter = match profile.litter_trained.state {
         FactState::Confirmed => "trained",
         FactState::Denied => {
-            reasons.push("not_litter_trained".into());
+            if filters.require_litter_trained {
+                reasons.push("not_litter_trained".into());
+            }
             "not_trained"
         }
         FactState::Unknown => {
@@ -1634,6 +1636,33 @@ pub fn analyze_listing(listing: &Listing, filters: &PetFilters) -> (PetProfile, 
     if filters.require_vaccinated && profile.vaccinated.state != FactState::Confirmed {
         reasons.push("vaccinated_required".into());
     }
+    let mut missing_preference = false;
+    if let Some(wanted) = filters.normalized_sex() {
+        match profile.sex.value.as_deref() {
+            Some(actual @ ("male" | "female")) if actual == wanted => {}
+            Some("male" | "female") => reasons.push("wrong_sex".into()),
+            _ => {
+                missing_preference = true;
+                reasons.push("unknown_sex".into());
+            }
+        }
+    }
+    if let Some(group) = filters.normalized_age_group()
+        && !age_matches(&profile, &group)
+    {
+        if profile.age_months.is_some() {
+            reasons.push("wrong_age".into());
+        } else {
+            missing_preference = true;
+            reasons.push("unknown_age".into());
+        }
+    }
+    if let Some(breed) = filters.normalized_breed()
+        && !lowered.contains(&breed)
+        && !profile.breed.value.as_deref().unwrap_or_default().to_lowercase().contains(&breed)
+    {
+        reasons.push("wrong_breed".into());
+    }
     reasons.sort();
     reasons.dedup();
     let excluded = reasons.iter().any(|reason| {
@@ -1653,6 +1682,9 @@ pub fn analyze_listing(listing: &Listing, filters: &PetFilters) -> (PetProfile, 
                 | "suburb"
                 | "unknown_city"
                 | "not_litter_trained"
+                | "wrong_age"
+                | "wrong_sex"
+                | "wrong_breed"
                 | "not_free_adoption"
                 | "no_adoption_intent"
                 | "neutered_required"
@@ -1661,7 +1693,7 @@ pub fn analyze_listing(listing: &Listing, filters: &PetFilters) -> (PetProfile, 
     });
     let decision = if excluded {
         "excluded"
-    } else if litter == "trained" {
+    } else if !missing_preference && (litter == "trained" || !filters.require_litter_trained) {
         "suitable"
     } else {
         "clarify"
@@ -1843,6 +1875,25 @@ mod tests {
         assert_eq!(filters.max_age_days, 7);
         assert!(!filters.notifications);
         assert!(filters.validate().is_ok());
+    }
+
+    #[test]
+    fn optional_preferences_change_admission_not_just_sort_order() {
+        let cat = listing("Кошечка ищет дом", "Отдам в добрые руки, девочка, 2 года");
+        let mut filters = PetFilters {
+            require_litter_trained: false,
+            sex: Some("female".into()),
+            ..PetFilters::default()
+        };
+        assert_eq!(analyze_listing(&cat, &filters).1.decision, "suitable");
+        filters.sex = Some("male".into());
+        assert!(analyze_listing(&cat, &filters).1.excluded());
+        filters.sex = None;
+        filters.age_group = Some("kitten".into());
+        assert!(analyze_listing(&cat, &filters).1.excluded());
+        filters.age_group = None;
+        filters.breed = Some("сфинкс".into());
+        assert!(analyze_listing(&cat, &filters).1.excluded());
     }
 
     #[test]

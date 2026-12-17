@@ -340,6 +340,7 @@ pub fn create_app_with_state(options: AppOptions) -> (Router, AppState) {
         .route("/api/profiles", get(list_profiles).post(save_profile))
         .route("/api/profiles/{profile_id}", delete(delete_profile))
         .route("/api/pets/search", post(pet_search))
+        .route("/api/pets/library", get(pet_library))
         .route("/api/pets/search/{search_id}", get(pet_search_status))
         .route("/api/pets/{card_id}", get(pet_card))
         .route("/api/pets/{card_id}/favorite", post(pet_favorite))
@@ -788,6 +789,16 @@ async fn pet_search(
     .await
     .map_err(pet_search_error)?;
     Ok(Json(response))
+}
+
+async fn pet_library(
+    State(state): State<AppState>,
+    context: Option<axum::Extension<TelegramContext>>,
+) -> Result<Json<crate::pet_search::PetLibrary>, ApiError> {
+    crate::pet_search::pet_library(&state.db_path, pet_search_owner(&state, &context))
+        .await
+        .map(Json)
+        .map_err(pet_search_error)
 }
 
 async fn pet_search_status(
