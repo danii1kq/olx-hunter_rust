@@ -827,6 +827,30 @@ async fn store_listing(
             if record.result.is_none() && record.reason.as_deref() == Some("analysis_pending") {
                 let _ = queue_tx.send(listing_id);
             }
+            if reason.is_none()
+                && auto_market_refresh
+                && let Some(collector) = collector
+            {
+                let needs_refresh = record
+                    .market_json
+                    .as_deref()
+                    .and_then(|json| serde_json::from_str::<crate::market::MarketAssessment>(json).ok())
+                    .map(|assessment| assessment.needs_refresh_at(Utc::now()))
+                    .unwrap_or(true);
+                if needs_refresh
+                    && let Err(error) = crate::market::enqueue_market_refresh(
+                        db_path.to_path_buf(),
+                        (*collector).clone(),
+                        listing.clone(),
+                        config.city.clone(),
+                        Some(run_id),
+                        None,
+                    )
+                    .await
+                {
+                    eprintln!("Не удалось поставить задание рынка: {error}");
+                }
+            }
             return Ok(None);
         }
         changed_listing_id = Some(listing_id);
@@ -4119,6 +4143,66 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stale, 1, "market change must mark the AI answer stale");
+    }
+
+    #[tokio::test]
+    async fn unchanged_watch_card_enqueues_market_refresh_for_insufficient_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data/hunter.sqlite3");
+        prepare_database(db_path.clone(), false).await.unwrap();
+        let attrs = serde_json::json!({
+            "state": "Б/у",
+            "capacity": "128 Гб",
+            "mobile_phone_manufacturer": "Samsung"
+        });
+        let attributes: std::collections::BTreeMap<String, Value> = attrs
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let listing = Listing {
+            url: "https://www.olx.kz/d/obyavlenie/target-ID997.html".into(),
+            title: "Samsung Galaxy S24 128GB".into(),
+            price_kzt: Some(138_000),
+            city: Some("Алматы".into()),
+            published_at: Some(Utc::now()),
+            description: "Телефон в хорошем состоянии".into(),
+            attributes,
+            seller_id: Some("seller-997".into()),
+            ..Default::default()
+        };
+        let collector = Arc::new(MarketModeCollector {
+            normal: listing,
+            market: Vec::new(),
+            market_calls: AtomicUsize::new(0),
+        });
+        let config = Config::from_toml(
+            "query = \"Samsung Galaxy S24\"\ncity = \"Алматы\"\n[ai]\nworkers = 1\n",
+        )
+        .unwrap();
+        let analyser = analyser();
+        let mut first = ScanRequest::new(config.clone(), db_path.clone());
+        first.use_ai = false;
+        let first_run = run_scan(first, collector.clone(), analyser.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(collector.market_calls.load(Ordering::SeqCst), 0);
+
+        let mut second = ScanRequest::new(config, db_path.clone());
+        second.use_ai = false;
+        second.skip_known = true;
+        second.run_id = Some(first_run.run_id);
+        second.auto_market_refresh = true;
+        run_scan(second, collector.clone(), analyser, None)
+            .await
+            .unwrap();
+        crate::market::wait_market_refresh_queue_idle(&db_path).await;
+        assert_eq!(
+            collector.market_calls.load(Ordering::SeqCst),
+            1,
+            "unchanged insufficient card must enqueue a market refresh"
+        );
     }
 
     fn mock_analysis() -> Analysis {

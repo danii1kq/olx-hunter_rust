@@ -509,3 +509,48 @@ fn all_88_categories_have_twenty_verified_examples_each() {
     assert_eq!(total, 1760);
     assert_eq!(false_cross_category, 0);
 }
+
+#[test]
+fn airpods_pro_two_connector_revisions_are_distinct() {
+    let usb_c = recognize(&bound_listing(404, "Apple AirPods Pro 2 USB-C"));
+    let lightning = recognize(&bound_listing(404, "Apple AirPods Pro 2 Lightning"));
+    let unknown = recognize(&bound_listing(404, "Apple AirPods Pro 2"));
+    assert_eq!(usb_c.product_type, "headphones");
+    assert_eq!(lightning.product_type, "headphones");
+    assert!(usb_c.comparable(), "{:?}", usb_c.exclusion);
+    assert!(lightning.comparable(), "{:?}", lightning.exclusion);
+    assert_ne!(usb_c.variant, lightning.variant);
+    assert_ne!(usb_c.model_key, lightning.model_key);
+    assert!(exact_match(&usb_c, &lightning).is_err());
+    assert!(exact_match(&usb_c, &usb_c).is_ok());
+    assert!(exact_match(&lightning, &lightning).is_ok());
+    assert_ne!(unknown.variant, usb_c.variant);
+    assert_ne!(unknown.variant, lightning.variant);
+    assert!(exact_match(&unknown, &usb_c).is_err());
+}
+
+#[test]
+fn ipad_pro_m1_m2_and_ipad_10_are_recognized_and_distinct() {
+    let pro_m1_11 = recognize(&bound_listing(81, "Apple iPad Pro 11 M1 128GB Wi-Fi"));
+    let pro_m2_11 = recognize(&bound_listing(81, "Apple iPad Pro 11 M2 128GB Wi-Fi"));
+    let pro_m1_129 = recognize(&bound_listing(81, "Apple iPad Pro 12.9 M1 128GB Wi-Fi"));
+    let ipad_10 = recognize(&bound_listing(81, "Apple iPad 10 64GB Wi-Fi"));
+    let ipad_10_9 = recognize(&bound_listing(81, "iPad 10.9 64GB Wi-Fi"));
+    for (name, identity) in [
+        ("pro m1 11", &pro_m1_11),
+        ("pro m2 11", &pro_m2_11),
+        ("pro m1 12.9", &pro_m1_129),
+        ("ipad 10", &ipad_10),
+        ("ipad 10.9", &ipad_10_9),
+    ] {
+        assert_eq!(identity.product_type, "tablet", "{name}: {:?}", identity);
+        assert!(identity.comparable(), "{name}: {:?}", identity.exclusion);
+        assert!(identity.model_key.is_some(), "{name}: {:?}", identity);
+    }
+    assert_ne!(pro_m1_11.model_key, pro_m2_11.model_key);
+    assert_ne!(pro_m1_11.model_key, pro_m1_129.model_key);
+    assert_eq!(ipad_10.model_key, ipad_10_9.model_key);
+    assert!(exact_match(&pro_m1_11, &pro_m2_11).is_err());
+    assert!(exact_match(&pro_m1_11, &pro_m1_129).is_err());
+    assert!(exact_match(&pro_m1_11, &pro_m1_11).is_ok());
+}

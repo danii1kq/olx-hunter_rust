@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use once_cell::sync::Lazy;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -1624,6 +1624,47 @@ async fn compute_assessment(
 /// observation query; each listing gets its own assessment with its own
 /// exclusion of self, delta and percentages. Concurrent refreshes of one
 /// model are coalesced, including manual forced refreshes.
+fn normalized_query_key(query: &str) -> String {
+    query
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Shared market refresh cache and lock scope: same base model in different
+/// categories or with different search phrases (for example S24 vs S24 FE)
+/// must never reuse each other's observation request.
+fn market_scope_key(base_key: &str, category_id: Option<i64>, query: &str) -> String {
+    format!(
+        "{}|cat={}|query={}",
+        base_key,
+        category_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "none".into()),
+        normalized_query_key(query)
+    )
+}
+
+impl MarketAssessment {
+    /// Whether a background refresh should be requested for this assessment.
+    /// Reliable medians are refreshed only after their expiry; insufficient
+    /// and unreliable samples need another OLX query when a new card version
+    /// is observed or a watch cycle revisits the card.
+    pub fn needs_refresh_at(&self, now: DateTime<Utc>) -> bool {
+        match self.status.as_str() {
+            "ok" => {
+                if self.expires_at.is_none() {
+                    return true;
+                }
+                self.expired(now)
+            }
+            "insufficient" | "unreliable" => true,
+            _ => false,
+        }
+    }
+}
+
 pub async fn refresh_market_for_listing(
     db_path: PathBuf,
     collector: Arc<dyn Collector>,
@@ -1649,11 +1690,18 @@ pub async fn refresh_market_for_listing(
         .base_model_key
         .clone()
         .unwrap_or_else(|| model_key.clone());
+    let query = identity.search_query();
+    let category_id = identity
+        .category_id
+        .or_else(|| crate::product::registry::default_category_id(&identity.product_type));
+    let scope_key = market_scope_key(&base_key, category_id, &query);
     let city_key = city_text.to_lowercase();
-    let lock_key = format!("{}|{base_key}|{city_key}", db_path.display());
+    let lock_key = format!("{}|{scope_key}|{city_key}", db_path.display());
     let start_epoch = refresh_epoch(&lock_key);
 
-    if !force && let Some(cache) = fresh_refresh_cache(&db_path, &base_key, &city_key).await? {
+    if !force
+        && let Some(cache) = fresh_refresh_cache(&db_path, &scope_key, &city_key).await?
+    {
         return compute_assessment(
             &db_path,
             &target,
@@ -1667,7 +1715,9 @@ pub async fn refresh_market_for_listing(
 
     let lock = refresh_lock(&lock_key).await;
     let _guard = lock.lock().await;
-    if !force && let Some(cache) = fresh_refresh_cache(&db_path, &base_key, &city_key).await? {
+    if !force
+        && let Some(cache) = fresh_refresh_cache(&db_path, &scope_key, &city_key).await?
+    {
         return compute_assessment(
             &db_path,
             &target,
@@ -1681,7 +1731,7 @@ pub async fn refresh_market_for_listing(
     if force && refresh_epoch(&lock_key) != start_epoch {
         // Another manual refresh of this model completed while this request
         // was waiting on the per-model lock; reuse its fresh observations.
-        let cache = fresh_refresh_cache(&db_path, &base_key, &city_key).await?;
+        let cache = fresh_refresh_cache(&db_path, &scope_key, &city_key).await?;
         return compute_assessment(
             &db_path,
             &target,
@@ -1710,10 +1760,7 @@ pub async fn refresh_market_for_listing(
         return Err(MarketRefreshError::RateLimited);
     }
 
-    let category_id = identity
-        .category_id
-        .or_else(|| crate::product::registry::default_category_id(&identity.product_type));
-    let config = Config::market_search_for(&identity.search_query(), &city_text, category_id);
+    let config = Config::market_search_for(&query, &city_text, category_id);
     let (sink_tx, mut sink_rx) = mpsc::unbounded_channel();
     let collect_result = collector
         .collect(
@@ -1749,6 +1796,8 @@ pub async fn refresh_market_for_listing(
     let city_for_db = city_text.clone();
     let city_key_for_db = city_key.clone();
     let base_key_for_db = base_key.clone();
+    let scope_key_for_db = scope_key.clone();
+    let complete = collect_error.is_none();
     let (refreshed_at, expires_at) = cache_times();
     let refreshed_for_db = refreshed_at.clone();
     let expires_for_db = expires_at.clone();
@@ -1758,15 +1807,20 @@ pub async fn refresh_market_for_listing(
         }
         let now_text = timestamp();
         storage::prune_expired_market_observations(connection, &now_text)?;
-        storage::clear_market_cache(connection, &base_key_for_db)?;
-        storage::save_market_refresh_cache(
-            connection,
-            &base_key_for_db,
-            &city_key_for_db,
-            &refreshed_for_db,
-            &expires_for_db,
-            "olx",
-        )?;
+        // A partial response may contribute observed listings, but it must
+        // never become a fresh cache marker or make a queued retry skip the
+        // next OLX request.
+        storage::clear_market_cache(connection, &scope_key_for_db)?;
+        if complete {
+            storage::save_market_refresh_cache(
+                connection,
+                &scope_key_for_db,
+                &city_key_for_db,
+                &refreshed_for_db,
+                &expires_for_db,
+                "olx",
+            )?;
+        }
         let snapshots = storage::market_observation_snapshots_for_model(
             connection,
             &base_key_for_db,
@@ -1799,8 +1853,9 @@ pub async fn refresh_market_for_listing(
         Ok(target_assessment)
     })
     .await?;
-    bump_refresh_epoch(&lock_key);
-    if let Some(error) = collect_error {
+    if complete {
+        bump_refresh_epoch(&lock_key);
+    } else if let Some(error) = collect_error {
         return Err(MarketRefreshError::Partial(error));
     }
     Ok(assessment)

@@ -601,9 +601,131 @@ const MARKET_EXCLUSIONS: &[&str] = &[
     "реальные цены",
 ];
 
+/// Account-lock markers: a locked iPhone is not a usable phone and must not
+/// shape the market median. Negations such as "без iCloud" or
+/// "iCloud отключен" describe an unlocked device and are allowed.
+const ACCOUNT_LOCK_PHRASES: &[&str] = &[
+    "activation lock",
+    "icloud lock",
+    "icloud заблокирован",
+    "заблокирован icloud",
+    "заблокирован по icloud",
+    "привязан к icloud",
+    "не отвязан от icloud",
+    "icloud не отвязан",
+    "не снят с icloud",
+    "icloud не снят",
+    "icloud пароль",
+    "пароль icloud",
+];
+
+const ACCOUNT_LOCK_GENERIC: &[&str] = &[
+    "заблокирован",
+    "заблокированн",
+    "блокировк",
+    "не активирован",
+    "не разблокирован",
+    "passcode",
+    "код доступа",
+    "пароль на вход",
+    "забыт пароль",
+    "забыли пароль",
+];
+
+fn unnegated_lock_phrase(lowered: &str, marker: &str) -> bool {
+    lowered.match_indices(marker).any(|(index, matched)| {
+        let end = index + matched.len();
+        if is_negated(lowered, index, end) {
+            return false;
+        }
+        let (prefix, suffix) = context_window(lowered, index, end, 24, 24);
+        // "не снят с iCloud" is still locked, while "снят с iCloud" is not.
+        const DOUBLE_NEGATIONS: &[&str] = &["не снят", "не отвязан", "не отключ", "не удал"];
+        if DOUBLE_NEGATIONS
+            .iter()
+            .any(|double| prefix.contains(double) || suffix.contains(double))
+        {
+            return true;
+        }
+        let negated_prefix = ["без ", "снят", "отвязан", "отключ", "удал", "разблок"]
+            .iter()
+            .any(|negation| prefix.contains(negation));
+        let negated_suffix = [" снят", " отключ", " отвязан", " удал", " разблок", " нет"]
+            .iter()
+            .any(|negation| suffix.contains(negation));
+        !(negated_prefix || negated_suffix)
+    })
+}
+
+fn unnegated_icloud_word(lowered: &str) -> bool {
+    for marker in ["icloud", "айклауд"] {
+        for (index, matched) in lowered.match_indices(marker) {
+            let end = index + matched.len();
+            let (prefix, suffix) = context_window(lowered, index, end, 32, 32);
+            const DOUBLE_NEGATIONS: &[&str] = &["не снят", "не отвязан", "не отключ", "не удал"];
+            if DOUBLE_NEGATIONS
+                .iter()
+                .any(|double| prefix.contains(double) || suffix.contains(double))
+            {
+                return true;
+            }
+            const REMOVED_PREFIX: &[&str] =
+                &["без ", "нет ", "снят", "отвязан", "отключ", "удал", "не привязан"];
+            const REMOVED_SUFFIX: &[&str] = &[
+                " снят",
+                " отключ",
+                " отвязан",
+                " удал",
+                " не привязан",
+                " разблок",
+                " нет",
+            ];
+            if REMOVED_PREFIX
+                .iter()
+                .any(|negation| prefix.contains(negation))
+                || REMOVED_SUFFIX
+                    .iter()
+                    .any(|negation| suffix.contains(negation))
+            {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn account_lock_marker(lowered: &str) -> bool {
+    for phrase in ACCOUNT_LOCK_PHRASES {
+        if unnegated_lock_phrase(lowered, phrase) {
+            return true;
+        }
+    }
+    for marker in ACCOUNT_LOCK_GENERIC {
+        if lowered.match_indices(marker).any(|(index, matched)| {
+            let end = index + matched.len();
+            if is_negated(lowered, index, end) {
+                return false;
+            }
+            let (prefix, suffix) = context_window(lowered, index, end, 24, 24);
+            const REMOVED: &[&str] = &["без ", "снят", "отвязан", "разблок", "нет "];
+            !(REMOVED.iter().any(|negation| prefix.contains(negation))
+                || [" снят", " разблок", " нет"]
+                    .iter()
+                    .any(|negation| suffix.contains(negation)))
+        }) {
+            return true;
+        }
+    }
+    unnegated_icloud_word(lowered)
+}
+
 /// Returns the first exclusion marker found in a listing text.
 pub fn market_exclusion(text: &str) -> Option<&'static str> {
     let lowered = text.to_lowercase();
+    if account_lock_marker(&lowered) {
+        return Some("locked_account");
+    }
     MARKET_EXCLUSIONS.iter().copied().find(|marker| {
         lowered
             .match_indices(marker)
@@ -1402,5 +1524,37 @@ mod tests {
             .is_err()
         );
         assert!(Listing::from_value(&serde_json::json!({"url": "https://www.olx.kz/d/x", "title": "x", "published_at": "2026-12-01T10:00:00"})).is_err());
+    }
+
+    #[test]
+    fn account_locks_are_excluded_but_negations_are_honored() {
+        for locked in [
+            "iPhone 13 128GB iCloud",
+            "iPhone 13 iCloud locked 128GB",
+            "Айфон 13 128 ГБ айклауд",
+            "iPhone 13 128GB заблокирован iCloud",
+            "iPhone 13 Activation Lock 128GB",
+            "iPhone 13 iCloud не отвязан 128GB",
+            "iPhone 13 не снят с iCloud 128GB",
+            "iPhone 13 passcode lock",
+        ] {
+            assert_eq!(
+                market_exclusion(locked),
+                Some("locked_account"),
+                "{locked}"
+            );
+        }
+        for unlocked in [
+            "iPhone 13 128GB iCloud отключен",
+            "iPhone 13 128GB без iCloud",
+            "iPhone 13 снят с iCloud 128GB",
+            "iPhone 13 отвязан от iCloud 128GB",
+            "iPhone 13 iCloud не привязан",
+            "iPhone 13 не заблокирован",
+            "iPhone 13 без блокировки",
+            "Samsung Galaxy S24 128GB",
+        ] {
+            assert_eq!(market_exclusion(unlocked), None, "{unlocked}");
+        }
     }
 }

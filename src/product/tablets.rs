@@ -244,7 +244,7 @@ fn parse_ipad(
     title: &str,
     attributes: &BTreeMap<String, Value>,
     text: &str,
-    normalized: &str,
+    _normalized: &str,
     tokens: &[String],
 ) -> Option<ParsedProduct> {
     let branch = IPAD_RE.captures(text).and_then(|captures| {
@@ -259,7 +259,33 @@ fn parse_ipad(
         "mini" => "ipad_mini",
         _ => "ipad",
     };
+    // Keep the original spelling (with spaces intact) for chip codes: the
+    // generic model_text splits "M1" into "m 1", which used to lose iPad
+    // Pro M1/M2 generations. `latin_text` transliterates without splitting.
+    let chip_text = super::normalize::latin_text(title);
+    let mut display = parse_display_inches(title).or_else(|| display_from_attributes(attributes));
+    if display.is_none()
+        && branch == "base"
+        && let Some(captures) = Regex::new(r"(?i)\bipad\s+(\d{1,2}[.,]\d)\b")
+            .ok()
+            .and_then(|regex| regex.captures(text))
+        && let Ok(value) = captures[1].replace(',', ".").parse::<f32>()
+        && (8.0..=15.0).contains(&value)
+    {
+        display = Some((value * 10.0).round() / 10.0);
+    }
+    if display.is_none() && matches!(branch.as_str(), "pro" | "air")
+        && let Some(captures) = Regex::new(r#"(?i)\b(?:pro|air)\s+(\d{1,2}(?:[.,]\d)?)(?:\s|"|»|$)"#)
+            .ok()
+            .and_then(|regex| regex.captures(&chip_text))
+        && let Ok(value) = captures[1].replace(',', ".").parse::<f32>()
+        && (8.0..=15.0).contains(&value)
+    {
+        display = Some((value * 10.0).round() / 10.0);
+    }
+    let display_key = display.map(|value| format!("{value}").replace('.', "_"));
     let mut generation: Option<String> = None;
+    let mut chip_based = false;
     if (branch == "air" || branch == "mini")
         && let Some(captures) = Regex::new(r"(?i)\b(?:air|mini)\s*(\d)\b")
             .ok()
@@ -268,12 +294,20 @@ fn parse_ipad(
         generation = Some(captures[1].to_string());
     }
     if generation.is_none()
-        && let Some(captures) =
-            Regex::new(r"(?i)\b(?:m[1-4](?:\s+(?:pro|max))?|a1[0-9]x?|a[0-9]{2})\b")
-                .ok()
-                .and_then(|regex| regex.captures(normalized))
+        && let Some(captures) = Regex::new(r"(?i)\bm\s*([1-4])\b")
+            .ok()
+            .and_then(|regex| regex.captures(&chip_text))
     {
-        generation = Some(captures[0].replace(' ', ""));
+        generation = Some(format!("m{}", &captures[1]));
+        chip_based = true;
+    }
+    if generation.is_none()
+        && let Some(captures) = Regex::new(r"(?i)\b(a1[0-9]x?|a[0-9]{2})\b")
+            .ok()
+            .and_then(|regex| regex.captures(&chip_text))
+    {
+        generation = Some(captures[0].to_lowercase());
+        chip_based = true;
     }
     if generation.is_none()
         && let Some(captures) = Regex::new(r"(?i)\b(?:ipad\s+)?(20\d{2})\b")
@@ -282,30 +316,53 @@ fn parse_ipad(
     {
         generation = Some(captures[1].to_string());
     }
-    if generation.is_none()
-        && branch == "base"
-        && let Some(captures) =
-            Regex::new(r"(?i)\bipad\s*(?:\(?)(\d{1,2})(?:th|nd|rd|st| gen| generation|\b)")
+    if generation.is_none() && branch == "base" {
+        // Explicit ordinals such as "iPad 10th Gen" / "iPad 10 gen" are
+        // unambiguous even for two-digit generations.
+        if let Some(captures) = Regex::new(
+            r"(?i)\bipad\s*(?:\(?)(\d{1,2})(?:th|nd|rd|st|\s*(?:gen|generation))\b",
+        )
+        .ok()
+        .and_then(|regex| regex.captures(text))
+        {
+            generation = Some(captures[1].to_string());
+        } else if let Some(captures) =
+            Regex::new(r"(?i)\bipad\s*(?:\(?)(\d{1,2})")
                 .ok()
                 .and_then(|regex| regex.captures(text))
-    {
-        let value = captures[1].to_string();
-        // 10.9/11/12.9 are display inches, not a generation number.
-        if !matches!(
-            value.as_str(),
-            "10" | "11" | "12" | "13" | "14" | "15" | "16"
-        ) {
-            generation = Some(value);
+        {
+            let end = captures.get(1).expect("digit capture exists").end();
+            let rest = &text[end..];
+            let mut chars = rest.chars();
+            let next = chars.next();
+            let decimal = matches!(next, Some('.' | ','))
+                && chars.next().is_some_and(|character| character.is_ascii_digit());
+            let value = captures[1].to_string();
+            // A bare "iPad 10" is the 10th generation; larger bare numbers
+            // (11, 12.9) are ambiguous screen sizes of other iPad lines.
+            if !decimal
+                && !next.is_some_and(|character| character.is_ascii_digit())
+                && !matches!(value.as_str(), "11" | "12" | "13" | "14" | "15" | "16")
+            {
+                generation = Some(value);
+            }
         }
     }
-    let display = parse_display_inches(title).or_else(|| display_from_attributes(attributes));
     if generation.is_none() {
         // Distinguish Wi-Fi/Cellular and screen sizes via specs, but a bare
         // "iPad 64GB" without generation/size is not a reliable model.
-        let display_key = display.map(|value| format!("{value}").replace('.', "_"));
-        generation = display_key;
+        generation = match (branch.as_str(), display_key.as_deref()) {
+            // Base iPad with a 10.9" display is the 10th generation.
+            ("base", Some("10_9")) => Some("10".into()),
+            (_, Some(key)) => Some(key.to_string()),
+            _ => None,
+        };
     }
-    let generation = generation?;
+    let mut generation = generation?;
+    if chip_based && let Some(size) = &display_key {
+        generation.push('_');
+        generation.push_str(size);
+    }
     let mut parsed = ParsedProduct::new("tablet");
     parsed.brand = Some("apple".into());
     parsed.series = Some(series.into());
@@ -327,7 +384,7 @@ fn parse_ipad(
             "mini" => " mini",
             _ => "",
         },
-        generation.to_uppercase()
+        generation.replace('_', " ").to_uppercase()
     ));
     parsed.specs.display_inches = display;
     Some(parsed)

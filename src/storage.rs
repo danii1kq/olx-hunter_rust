@@ -892,6 +892,7 @@ pub struct RunItemRecord {
     pub result: Option<String>,
     pub included: bool,
     pub notified: bool,
+    pub market_json: Option<String>,
 }
 
 /// Finds the stored listing id and its run item state for `listing`.
@@ -924,7 +925,7 @@ pub fn existing_run_item(
     };
     let record = connection
         .query_row(
-            "SELECT snapshot, reason, result, included, notified
+            "SELECT snapshot, reason, result, included, notified, market_json
              FROM run_items WHERE run_id=? AND listing_id=?",
             params![run_id, listing_id],
             |row| {
@@ -934,6 +935,7 @@ pub fn existing_run_item(
                     result: row.get(2)?,
                     included: row.get::<_, i64>(3)? != 0,
                     notified: row.get::<_, i64>(4)? != 0,
+                    market_json: row.get(5)?,
                 })
             },
         )

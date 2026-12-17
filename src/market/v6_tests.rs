@@ -426,6 +426,138 @@ async fn partial_olx_response_saves_observations_but_still_requests_retry() {
     .await
     .unwrap();
     assert_eq!(count, 1, "partial results are still persisted");
+    let cache_count: i64 = crate::service::db_call(&db, |connection| {
+        Ok(connection.query_row("SELECT count(*) FROM market_cache", [], |row| row.get(0))?)
+    })
+    .await
+    .unwrap();
+    assert_eq!(cache_count, 0, "partial response must not be cached as success");
+}
+
+struct FlakyPartialCollector {
+    listing: Listing,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Collector for FlakyPartialCollector {
+    fn collect(
+        &self,
+        _config: Config,
+        _options: CollectOptions,
+        sink: mpsc::UnboundedSender<crate::olx::Collected>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::olx::SearchResult> + Send>> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let _ = sink.send(crate::olx::Collected {
+            listing: self.listing.clone(),
+            reason: None,
+        });
+        let partial = call == 0;
+        Box::pin(async move {
+            if partial {
+                crate::olx::SearchResult {
+                    errors: 1,
+                    error: Some("OLX вернул HTTP 503.".into()),
+                    ..Default::default()
+                }
+            } else {
+                crate::olx::SearchResult::default()
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn retry_after_partial_or_503_issues_a_fresh_olx_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("data/hunter.sqlite3");
+    storage::initialize(&db).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let collector = Arc::new(FlakyPartialCollector {
+        listing: s24(930, 140_000),
+        calls: calls.clone(),
+    });
+    let target = s24(931, 145_000);
+    let first = refresh_market_for_listing(
+        db.clone(),
+        collector.clone(),
+        target.clone(),
+        "Алматы".into(),
+        false,
+    )
+    .await;
+    assert!(matches!(first, Err(MarketRefreshError::Partial(_))), "{first:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let second = refresh_market_for_listing(
+        db.clone(),
+        collector.clone(),
+        target,
+        "Алматы".into(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "retry must not skip the request");
+    assert_eq!(second.status, "insufficient");
+}
+
+struct ScopeCollector {
+    configs: Mutex<Vec<Config>>,
+}
+
+impl Collector for ScopeCollector {
+    fn collect(
+        &self,
+        config: Config,
+        _options: CollectOptions,
+        _sink: mpsc::UnboundedSender<crate::olx::Collected>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::olx::SearchResult> + Send>> {
+        self.configs.lock().unwrap().push(config);
+        Box::pin(async { crate::olx::SearchResult::default() })
+    }
+}
+
+#[tokio::test]
+async fn base_model_siblings_with_different_queries_do_not_share_cache_or_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("data/hunter.sqlite3");
+    storage::initialize(&db).unwrap();
+    let s24_target = s24(940, 140_000);
+    let mut fe = s24(941, 120_000);
+    fe.title = "Samsung Galaxy S24 FE 128GB".into();
+    let s24_identity = recognize(&s24_target);
+    let fe_identity = recognize(&fe);
+    assert_eq!(s24_identity.base_model_key, fe_identity.base_model_key);
+    assert_ne!(s24_identity.model_key, fe_identity.model_key);
+    let collector = Arc::new(ScopeCollector {
+        configs: Mutex::new(Vec::new()),
+    });
+    refresh_market_for_listing(
+        db.clone(),
+        collector.clone(),
+        s24_target,
+        "Алматы".into(),
+        false,
+    )
+    .await
+    .unwrap();
+    refresh_market_for_listing(
+        db.clone(),
+        collector.clone(),
+        fe,
+        "Алматы".into(),
+        false,
+    )
+    .await
+    .unwrap();
+    let configs = collector.configs.lock().unwrap();
+    assert_eq!(configs.len(), 2, "both queries must reach OLX");
+    assert_ne!(configs[0].query, configs[1].query);
+    let cache_count: i64 = crate::service::db_call(&db, |connection| {
+        Ok(connection.query_row("SELECT count(*) FROM market_cache", [], |row| row.get(0))?)
+    })
+    .await
+    .unwrap();
+    assert_eq!(cache_count, 2);
 }
 
 #[test]

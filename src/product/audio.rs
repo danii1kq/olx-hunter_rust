@@ -88,10 +88,18 @@ fn parse_apple_audio(title: &str, attributes: &BTreeMap<String, Value>) -> Optio
     parsed.series = Some(series);
     parsed.generation = Some(generation);
     parsed.model = Some(model.clone());
-    parsed.variant = variant_token_list(&model_tokens(title), AUDIO_VARIANTS).join("_");
-    if parsed.variant.is_empty() {
-        parsed.variant = "base".into();
+    let words = variant_token_list(&model_tokens(title), AUDIO_VARIANTS);
+    let mut words = words;
+    let compact: String = text.chars().filter(|character| character.is_alphanumeric()).collect();
+    if compact.contains("usbc") || compact.contains("typec") || compact.contains("usbtypec") {
+        words.push("usb_c".into());
     }
+    if compact.contains("lightning") {
+        words.push("lightning".into());
+    }
+    words.sort();
+    words.dedup();
+    parsed.variant = join_variant(&words);
     parsed.display_name = Some(format!("Apple {}", model.replace('_', " ")));
     Some(parsed)
 }
