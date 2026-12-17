@@ -2,6 +2,7 @@
 @import "./sheets.css";
 @import "./detail.css";
 @import "./pets.css";
+@import "./chat.css";
 
 :root {
   color-scheme: light;

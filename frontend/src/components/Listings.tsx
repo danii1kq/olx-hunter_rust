@@ -1,3 +1,4 @@
+import { ListingChat } from "./ListingChat"
 import * as Dialog from "@radix-ui/react-dialog"
 import { useState } from "react"
 import { ArrowUpRight, Bookmark, ChevronDown, Copy, Check, ImageOff, RefreshCw, TrendingDown, X } from "lucide-react"
@@ -211,8 +212,9 @@ export function ListingDetail({ item, close, toggle, saving, returnFocus, token,
         </dl></Block>}
       </div>
     </div>
-    <div className="sheet-footer detail-actions">
+    <div className="sheet-footer detail-actions with-chat">
       <Favorite item={item} saving={saving} toggle={toggle} />
+      <ListingChat item={item} token={token} request={request} onOpen={onFullscreen} />
       {url ? <a className="btn btn-primary" href={url} target="_blank" rel="noopener noreferrer" onClick={event => {
         const webApp = telegramWebApp()
         if (webApp?.initData && webApp.openLink) { event.preventDefault(); webApp.openLink(url) }

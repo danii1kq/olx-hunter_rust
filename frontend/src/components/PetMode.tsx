@@ -1,3 +1,4 @@
+import { ListingChat } from "./ListingChat"
 import * as Dialog from "@radix-ui/react-dialog"
 import { useEffect, useState } from "react"
 import {
@@ -108,7 +109,7 @@ function PetRow({ open, ...props }: Actions & { open: () => void }) {
   </article>
 }
 
-function PetDetail({ close, ...props }: Actions & { close: () => void }) {
+function PetDetail({ close, request, token, ...props }: Actions & { close: () => void; request: Request; token: string }) {
   const { card, saving, hide } = props
   const { profile, listing } = card
   const [copy, setCopy] = useState<"ready"|"ok"|"manual">("ready")
@@ -164,8 +165,9 @@ function PetDetail({ close, ...props }: Actions & { close: () => void }) {
           {error && <p role="alert">{error}</p>}
         </div>
       </div>
-      <div className="sheet-footer detail-actions">
+      <div className="sheet-footer detail-actions with-chat">
         <Save {...props} />
+        <ListingChat item={card} token={token} request={request} />
         {url ? <a className="btn btn-primary" href={url} target="_blank" rel="noopener noreferrer" onClick={e => {
           const tg = telegramWebApp()
           if (tg?.initData && tg.openLink) {
@@ -301,7 +303,7 @@ export function PetMode({ request, token, bookmarks, findPets, onDetailChange }:
       </button>
     </div>}
     {options && <PetFiltersSheet filters={filters} close={() => setOptions(false)} apply={search}/>}
-    {detail && <PetDetail key={detail.id} {...actions(detail)} close={() => select(null)} />}
+    {detail && <PetDetail request={request} token={token} key={detail.id} {...actions(detail)} close={() => select(null)} />}
     {undo && !detail && !options && <div className="toast" role="status">Объявление скрыто<button className="btn" onClick={() => mark(undo, "hidden", false)}>Отменить</button></div>}
   </div>
 }
