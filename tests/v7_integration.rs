@@ -345,7 +345,7 @@ fn schema_v17_migration_preserves_v16_user_data_and_watch() {
     storage::initialize(&db).unwrap();
     assert_eq!(
         storage::schema_version(&storage::connect(&db).unwrap()).unwrap(),
-        17
+        storage::SCHEMA_VERSION
     );
     {
         let connection = storage::connect(&db).unwrap();
@@ -377,7 +377,10 @@ fn schema_v17_migration_preserves_v16_user_data_and_watch() {
     }
     storage::initialize(&db).unwrap();
     let connection = storage::connect(&db).unwrap();
-    assert_eq!(storage::schema_version(&connection).unwrap(), 17);
+    assert_eq!(
+        storage::schema_version(&connection).unwrap(),
+        storage::SCHEMA_VERSION
+    );
     for table in [
         "runs",
         "listings",

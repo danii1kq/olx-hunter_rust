@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::listing::{Listing, olx_id};
 use sha2::{Digest, Sha256};
 
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 18;
 
 #[derive(Debug, Clone, Default)]
 struct ProductColumns {
@@ -279,6 +279,48 @@ fn column_exists(connection: &Connection, table: &str, column: &str) -> StorageR
         }
     }
     Ok(false)
+}
+
+/// Update only live profiles. Completed runs remain an audit trail and are
+/// normalized by Config::from_profile_json if explicitly resumed later.
+fn migrate_model_profiles(connection: &Connection) -> StorageResult<()> {
+    for (table, scope) in [
+        ("user_configs", "1"),
+        ("saved_profiles", "1"),
+        ("watches", "1"),
+        ("runs", "id IN (SELECT run_id FROM watches WHERE active=1)"),
+    ] {
+        let mut read =
+            connection.prepare(&format!("SELECT rowid, profile FROM {table} WHERE {scope}"))?;
+        let mut update = connection.prepare(&format!(
+            "UPDATE {table} SET profile=json_set(profile,
+                '$.ai.model', ?1, '$.ai.fallback_model', ?2) WHERE rowid=?3"
+        ))?;
+        let profiles = read
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (id, raw) in profiles {
+            // Do not reserialize unrelated settings or drop unknown fields.
+            let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let Some(ai) = value.get("ai").and_then(Value::as_object) else {
+                continue;
+            };
+            let primary = ai
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or(crate::config::DEFAULT_MODEL);
+            let fallback = ai.get("fallback_model").and_then(Value::as_str);
+            let normalized = crate::config::model_names(primary, fallback);
+            if normalized != (primary, fallback) {
+                update.execute(params![normalized.0, normalized.1, id])?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Creates or migrates the database. Call under the scan lock.
@@ -558,41 +600,43 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
                 )?;
             }
         }
-        // v8 -> v9 data migration: backfill version history from existing
-        // run snapshots and last delivered prices from confirmed sends.
-        // NOT EXISTS / OR IGNORE keep a repeated migration duplicate-free.
-        transaction.execute(
-            "INSERT INTO listing_history(listing_id,run_id,recorded_at,price_kzt,snapshot,result,included,reason)
-             SELECT i.listing_id, i.run_id,
-                    COALESCE(r.started_at, strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-                    json_extract(i.snapshot, '$.price_kzt'),
-                    i.snapshot, i.result, i.included, i.reason
-             FROM run_items i LEFT JOIN runs r ON r.id=i.run_id
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM listing_history h
-                 WHERE h.listing_id=i.listing_id
-                   AND h.run_id=i.run_id
-                   AND h.snapshot=i.snapshot
-             )
-             ORDER BY i.run_id, i.rowid",
-            [],
-        )?;
-        transaction.execute(
-            "INSERT OR IGNORE INTO delivered_listings(recipient_user_id, listing_id, price_kzt, delivered_at)
-             SELECT o.recipient_user_id, o.listing_id,
-                    COALESCE(o.price_kzt, json_extract(i.snapshot, '$.price_kzt')),
-                    o.updated_at
-             FROM telegram_outbox o
-             JOIN run_items i ON i.run_id=o.run_id AND i.listing_id=o.listing_id
-             WHERE o.status='sent' AND o.listing_id IS NOT NULL
-               AND o.id=(
-                   SELECT max(o2.id) FROM telegram_outbox o2
-                   WHERE o2.recipient_user_id=o.recipient_user_id
-                     AND o2.listing_id=o.listing_id
-                     AND o2.status='sent'
-               )",
-            [],
-        )?;
+        if version < 9 {
+            // v8 -> v9 data migration: backfill version history from existing
+            // run snapshots and last delivered prices from confirmed sends.
+            // NOT EXISTS / OR IGNORE keep a repeated migration duplicate-free.
+            transaction.execute(
+                "INSERT INTO listing_history(listing_id,run_id,recorded_at,price_kzt,snapshot,result,included,reason)
+                 SELECT i.listing_id, i.run_id,
+                        COALESCE(r.started_at, strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                        json_extract(i.snapshot, '$.price_kzt'),
+                        i.snapshot, i.result, i.included, i.reason
+                 FROM run_items i LEFT JOIN runs r ON r.id=i.run_id
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM listing_history h
+                     WHERE h.listing_id=i.listing_id
+                       AND h.run_id=i.run_id
+                       AND h.snapshot=i.snapshot
+                 )
+                 ORDER BY i.run_id, i.rowid",
+                [],
+            )?;
+            transaction.execute(
+                "INSERT OR IGNORE INTO delivered_listings(recipient_user_id, listing_id, price_kzt, delivered_at)
+                 SELECT o.recipient_user_id, o.listing_id,
+                        COALESCE(o.price_kzt, json_extract(i.snapshot, '$.price_kzt')),
+                        o.updated_at
+                 FROM telegram_outbox o
+                 JOIN run_items i ON i.run_id=o.run_id AND i.listing_id=o.listing_id
+                 WHERE o.status='sent' AND o.listing_id IS NOT NULL
+                   AND o.id=(
+                       SELECT max(o2.id) FROM telegram_outbox o2
+                       WHERE o2.recipient_user_id=o.recipient_user_id
+                         AND o2.listing_id=o.listing_id
+                         AND o2.status='sent'
+                   )",
+                [],
+            )?;
+        }
         transaction.execute(
             "CREATE INDEX IF NOT EXISTS market_jobs_due ON market_jobs(status, priority, next_attempt_at)",
             [],
@@ -684,6 +728,9 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
                 )",
                 [],
             )?;
+        }
+        if version < 18 {
+            migrate_model_profiles(&transaction)?;
         }
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         transaction.commit()?;
