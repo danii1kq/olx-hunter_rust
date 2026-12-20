@@ -527,6 +527,61 @@ impl Collector for ScopeCollector {
 }
 
 #[tokio::test]
+async fn fresh_market_search_skips_queue_until_expiry_and_keeps_other_cities() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("hunter.sqlite3");
+    storage::initialize(&db).unwrap();
+    let collector = Arc::new(ScopeCollector {
+        configs: Mutex::new(Vec::new()),
+    });
+    let target = s24(1200, 140_000);
+    for city in ["Алматы", "Астана"] {
+        refresh_market_for_listing(
+            db.clone(),
+            collector.clone(),
+            target.clone(),
+            city.into(),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    let enqueue = |city: &str| {
+        enqueue_market_refresh(
+            db.clone(),
+            collector.clone(),
+            target.clone(),
+            city.into(),
+            None,
+            None,
+        )
+    };
+    for city in ["Алматы", " АЛМАТЫ ", "Астана"] {
+        enqueue(city).await.unwrap();
+    }
+    let conn = storage::connect(&db).unwrap();
+    let jobs = || {
+        conn.query_row("SELECT count(*) FROM market_jobs", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(jobs(), 0);
+    assert_eq!(collector.configs.lock().unwrap().len(), 2);
+    conn.execute(
+        "UPDATE market_cache SET expires_at='2000-01-01' WHERE city='алматы'",
+        [],
+    )
+    .unwrap();
+    enqueue("Алматы").await.unwrap();
+    wait_market_refresh_queue_idle(&db).await;
+    enqueue("Астана").await.unwrap();
+    enqueue("Алматы").await.unwrap();
+    assert_eq!(jobs(), 1);
+    assert_eq!(collector.configs.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn base_model_siblings_with_different_queries_do_not_share_cache_or_lock() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("data/hunter.sqlite3");

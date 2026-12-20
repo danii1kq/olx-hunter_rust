@@ -3215,10 +3215,14 @@ pub fn fresh_market_observation_count(connection: &Connection, now: &str) -> Sto
     )?)
 }
 
-pub fn clear_market_cache(connection: &Connection, base_model_key: &str) -> StorageResult<()> {
+pub fn clear_market_cache(
+    connection: &Connection,
+    base_model_key: &str,
+    city: &str,
+) -> StorageResult<()> {
     connection.execute(
-        "DELETE FROM market_cache WHERE base_model_key=?",
-        [base_model_key],
+        "DELETE FROM market_cache WHERE base_model_key=? AND city=?",
+        params![base_model_key, city.to_lowercase()],
     )?;
     Ok(())
 }

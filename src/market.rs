@@ -1806,7 +1806,6 @@ pub async fn refresh_market_for_listing(
         // A partial response may contribute observed listings, but it must
         // never become a fresh cache marker or make a queued retry skip the
         // next OLX request.
-        storage::clear_market_cache(connection, &scope_key_for_db)?;
         if complete {
             storage::save_market_refresh_cache(
                 connection,
@@ -1816,6 +1815,8 @@ pub async fn refresh_market_for_listing(
                 &expires_for_db,
                 "olx",
             )?;
+        } else {
+            storage::clear_market_cache(connection, &scope_key_for_db, &city_key_for_db)?;
         }
         let snapshots = storage::market_observation_snapshots_for_model(
             connection,
@@ -2166,18 +2167,7 @@ pub async fn enqueue_market_refresh(
     owner_user_id: Option<i64>,
 ) -> Result<(), MarketRefreshError> {
     let identity = recognize(&listing);
-    if matches!(
-        identity.exclusion.as_deref(),
-        Some(
-            "non_comparable"
-                | "damaged_or_bait"
-                | "installment_or_service"
-                | "replica"
-                | "multiple_models"
-                | "accessory_or_parts"
-                | "legacy_ineligible"
-        )
-    ) {
+    if !identity.comparable() {
         return Ok(());
     }
     let Some(base_model_key) = identity.base_model_key.clone() else {
@@ -2191,11 +2181,8 @@ pub async fn enqueue_market_refresh(
     let category_id = identity
         .category_id
         .or_else(|| crate::product::registry::default_category_id(&identity.product_type));
-    let query_key = query
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
+    let query_key = normalized_query_key(&query);
+    let scope_key = market_scope_key(&base_model_key, category_id, &query);
     let dedupe_key = format!(
         "{}|{}|{}|{}",
         base_model_key,
@@ -2207,7 +2194,6 @@ pub async fn enqueue_market_refresh(
         .map_err(|error| MarketRefreshError::Storage(error.to_string()))?;
     let olx_id = olx_id(&listing.url);
     let listing_url = listing.url.clone();
-    let notify = ensure_market_worker(db_path.clone(), collector).await;
     let job = storage::NewMarketJob {
         dedupe_key,
         base_model_key,
@@ -2225,12 +2211,19 @@ pub async fn enqueue_market_refresh(
         olx_id,
         listing_url,
     };
-    let db = db_path.clone();
-    market_db(&db, move |connection| {
-        storage::enqueue_market_job(connection, job.clone()).map(|_| ())
+    // A small sample is common. Until the successful search expires, another
+    // job would only read its marker, compute a result and discard it.
+    let queued = market_db(&db_path, move |connection| {
+        if storage::market_refresh_cache(connection, &scope_key, &job.city, &timestamp())?.is_some()
+        {
+            return Ok(false);
+        }
+        storage::enqueue_market_job(connection, job.clone()).map(|_| true)
     })
     .await?;
-    notify.notify_one();
+    if queued {
+        ensure_market_worker(db_path, collector).await.notify_one();
+    }
     Ok(())
 }
 
