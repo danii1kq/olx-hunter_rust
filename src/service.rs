@@ -1367,7 +1367,7 @@ async fn process_one(
         DailyLimit,
         Reserved {
             payload: Value,
-            key: String,
+            candidates: Vec<(String, String)>,
             attempt: i64,
             total: i64,
             market_hash: String,
@@ -1381,7 +1381,6 @@ async fn process_one(
             ..Default::default()
         };
     }
-    let model = config.ai.model.clone();
     let config_for_db = config.clone();
     let budget_for_db = budget.clone();
     let prepared = match db_call(db_path, move |connection| {
@@ -1390,30 +1389,15 @@ async fn process_one(
         else {
             return Ok(Prepared::Skip("Нет данных для анализа."));
         };
-        let key = cache_key(&payload, &config_for_db.ai.model);
-        if let Some(result) = storage::cached_analysis(connection, &key)? {
-            let included = result_included(&result, &config_for_db).unwrap_or(false);
-            let fresh = storage::set_item(
-                connection,
-                run_id,
-                listing_id,
-                None,
-                Some(&result),
-                included,
-                false,
-                &market_hash,
-                &snapshot_hash,
-            )?;
-            return Ok(Prepared::Cached { fresh });
-        }
-        if let Some(fallback) = config_for_db
-            .ai
-            .fallback_model
-            .as_deref()
-            .filter(|name| *name != config_for_db.ai.model)
-        {
-            let fallback_key = cache_key(&payload, fallback);
-            if let Some(result) = storage::cached_analysis(connection, &fallback_key)? {
+        // Compute one key per candidate for lookup, reservation and storage.
+        let models = crate::analysis::model_candidates(
+            &config_for_db.ai.model,
+            config_for_db.ai.fallback_model.as_deref(),
+        );
+        let mut candidates = Vec::with_capacity(models.len());
+        for model in models {
+            let key = cache_key(&payload, &model);
+            if let Some(result) = storage::cached_analysis(connection, &key)? {
                 let included = result_included(&result, &config_for_db).unwrap_or(false);
                 let fresh = storage::set_item(
                     connection,
@@ -1428,8 +1412,10 @@ async fn process_one(
                 )?;
                 return Ok(Prepared::Cached { fresh });
             }
+            candidates.push((model, key));
         }
-        let (total, legacy) = storage::attempt_counts(connection, &key)?;
+        let key = &candidates[0].1;
+        let (total, legacy) = storage::attempt_counts(connection, key)?;
         if total >= 2 && total != legacy {
             storage::set_item(
                 connection,
@@ -1465,12 +1451,12 @@ async fn process_one(
             connection,
             run_id,
             listing_id,
-            &key,
+            key,
             config_for_db.ai.max_per_day,
         ) {
             Ok(Some(attempt)) => Ok(Prepared::Reserved {
                 payload,
-                key,
+                candidates,
                 attempt,
                 total,
                 market_hash,
@@ -1499,15 +1485,22 @@ async fn process_one(
             };
         }
     };
-    let (payload, key, attempt, total, market_hash, snapshot_hash) = match prepared {
+    let (payload, mut candidates, attempt, total, market_hash, snapshot_hash) = match prepared {
         Prepared::Reserved {
             payload,
-            key,
+            candidates,
             attempt,
             total,
             market_hash,
             snapshot_hash,
-        } => (payload, key, attempt, total, market_hash, snapshot_hash),
+        } => (
+            payload,
+            candidates,
+            attempt,
+            total,
+            market_hash,
+            snapshot_hash,
+        ),
         Prepared::Cached { fresh } => {
             return ProcessOutcome {
                 fresh,
@@ -1549,21 +1542,21 @@ async fn process_one(
     // One HTTP request per reservation: the primary call already holds
     // `attempt`; a text-only retry and every fallback-model call reserve
     // both the per-run budget and the daily attempt row before going out.
-    let candidates = crate::analysis::model_candidates(&model, config.ai.fallback_model.as_deref());
+    let mut extras = Vec::new();
     let has_photos = !crate::analysis::payload_photos(&payload).is_empty();
     let mut last_error: Option<AnalysisError> = None;
-    let mut success: Option<(Analysis, String)> = None;
+    let mut success: Option<(Analysis, usize)> = None;
     let mut primary_duration_ms: i64 = 0;
-    'candidates: for (candidate_index, candidate) in candidates.iter().enumerate() {
+    'candidates: for (candidate_index, (candidate, candidate_key)) in candidates.iter().enumerate()
+    {
         let is_fallback = candidate_index > 0;
-        let candidate_key = cache_key(&payload, candidate);
         let mut with_images = has_photos;
         let mut attempt_id: Option<i64> = (!is_fallback).then_some(attempt);
         loop {
             let reservation = match attempt_id {
                 Some(id) => id,
                 None => {
-                    match reserve_extra_model_call(db_path, run_id, &candidate_key, config, budget)
+                    match reserve_extra_model_call(db_path, run_id, candidate_key, config, budget)
                         .await
                     {
                         ExtraReservation::Reserved(id) => {
@@ -1602,51 +1595,24 @@ async fn process_one(
             if is_primary_row {
                 primary_duration_ms = elapsed_ms;
             }
+            if !is_primary_row {
+                extras.push(storage::ExtraAttempt {
+                    id: reservation,
+                    outcome: match (&response, is_fallback) {
+                        (Ok(_), true) => "fallback_success",
+                        (Ok(_), false) => "image_retry_success",
+                        (Err(_), _) => "extra_failed",
+                    },
+                    answered_model: response.is_ok().then(|| candidate.clone()),
+                    duration_ms: elapsed_ms,
+                });
+            }
             match response {
                 Ok(analysis) => {
-                    if !is_primary_row {
-                        let extra_outcome = if is_fallback {
-                            "fallback_success"
-                        } else {
-                            "image_retry_success"
-                        };
-                        let extra_db = db_path.to_path_buf();
-                        let extra_model = candidate.clone();
-                        if let Err(error) = db_call(&extra_db, move |connection| {
-                            storage::finish_extra_attempt(
-                                connection,
-                                reservation,
-                                extra_outcome,
-                                Some(&extra_model),
-                                None,
-                                elapsed_ms,
-                            )?;
-                            Ok(())
-                        })
-                        .await
-                        {
-                            eprintln!("Не удалось записать попытку модели: {error}");
-                        }
-                    }
-                    success = Some((analysis, candidate.clone()));
+                    success = Some((analysis, candidate_index));
                     break 'candidates;
                 }
                 Err(error) => {
-                    if !is_primary_row {
-                        let extra_db = db_path.to_path_buf();
-                        let _ = db_call(&extra_db, move |connection| {
-                            storage::finish_extra_attempt(
-                                connection,
-                                reservation,
-                                "extra_failed",
-                                None,
-                                None,
-                                elapsed_ms,
-                            )?;
-                            Ok(())
-                        })
-                        .await;
-                    }
                     let retry_text_only = with_images && crate::analysis::image_shape_error(&error);
                     let fallback_allowed = crate::analysis::fallback_eligible(&error);
                     last_error = Some(error);
@@ -1666,19 +1632,26 @@ async fn process_one(
         }
     }
 
-    let mut store_key = key.clone();
-    let mut answered_model: Option<String> = None;
-    let mut fallback_reason: Option<String> = None;
+    let used_index = success.as_ref().map_or(0, |(_, index)| *index);
+    let (model, store_key) = candidates.swap_remove(used_index);
+    let mut answered_model = None;
+    let mut fallback_reason = None;
     let (outcome, mut reason, result): (&str, Option<&str>, Option<String>) = match success {
-        Some((analysis, used_model)) => {
-            store_key = cache_key(&payload, &used_model);
-            answered_model = Some(used_model.clone());
-            if used_model != model {
-                fallback_reason = Some("primary_failed".into());
-                eprintln!("Fallback model used: primary={model} answered={used_model}");
-            }
+        Some((analysis, _)) => {
+            // Only the request that actually returned the answer is a success.
+            let primary_outcome = if extras.is_empty() {
+                answered_model = Some(model);
+                "success"
+            } else {
+                fallback_reason = Some(if used_index == 0 {
+                    "image_rejected"
+                } else {
+                    "primary_failed"
+                });
+                "primary_failed"
+            };
             (
-                "success",
+                primary_outcome,
                 None,
                 Some(serde_json::to_string(&analysis).expect("analysis is serializable")),
             )
@@ -1731,6 +1704,7 @@ async fn process_one(
         let fresh = storage::finish_attempt(
             connection,
             attempt,
+            &extras,
             outcome_code,
             &store_key,
             result.as_deref(),
@@ -1742,7 +1716,7 @@ async fn process_one(
             message.as_deref(),
             until.as_deref(),
             answered_model.as_deref(),
-            fallback_reason.as_deref(),
+            fallback_reason,
             primary_duration_ms,
             &market_hash,
             &snapshot_hash,
@@ -2851,6 +2825,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn successful_fallback_counts_one_answer_and_caches_the_actual_model() {
+        struct FallBack;
+        impl Analyser for FallBack {
+            fn analyse(&self, _: Value, model: String, _: bool) -> AnalyseFuture {
+                Box::pin(async move {
+                    match model.as_str() {
+                        "offline" => Err(AnalysisError::Provider { status: 503 }),
+                        "hy4-flash" => Ok(mock_analysis()),
+                        _ => panic!("unexpected model {model}"),
+                    }
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("data/hunter.sqlite3");
+        let mut profile = config();
+        profile.ai.model = "offline".into();
+        profile.ai.fallback_model = Some("hy4-flash".into());
+        let mut request = ScanRequest::new(profile, db.clone());
+        request.use_ai = true;
+        let collector = Arc::new(MockCollector {
+            calls: AtomicUsize::new(0),
+            seen_known: Mutex::new(Vec::new()),
+        });
+        let first = run_scan(request, collector, Arc::new(FallBack), None)
+            .await
+            .unwrap();
+        assert!(!first.partial);
+        let conn = storage::connect(&db).unwrap();
+        let mut query = conn
+            .prepare("SELECT outcome, answered_model, cache_key FROM attempts ORDER BY id")
+            .unwrap();
+        let rows = query
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "primary_failed");
+        assert!(rows[0].1.is_none());
+        assert_eq!(rows[1].0, "fallback_success");
+        assert_eq!(rows[1].1.as_deref(), Some("hy4-flash"));
+        assert!(
+            storage::cached_analysis(&conn, &rows[0].2)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            storage::cached_analysis(&conn, &rows[1].2)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
     async fn fallback_request_requires_its_own_budget() {
         for (budget_line, per_run, per_day) in [
             ("max_per_run = 1\nmax_per_day = 0", 1, 0),
@@ -3352,6 +3387,16 @@ mod tests {
                 rows, expected_rows,
                 "attempt rows for max_per_run={max_per_run}"
             );
+            if expected_calls == 2 {
+                let conn = storage::connect(&db_path).unwrap();
+                let (answers, first, last): (i64, String, String) = conn.query_row(
+                    "SELECT count(answered_model), (SELECT outcome FROM attempts ORDER BY id LIMIT 1),
+                     (SELECT outcome FROM attempts ORDER BY id DESC LIMIT 1) FROM attempts",
+                    [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+                assert_eq!(answers, 1);
+                assert_eq!(first, "primary_failed");
+                assert_eq!(last, "image_retry_success");
+            }
         }
     }
 

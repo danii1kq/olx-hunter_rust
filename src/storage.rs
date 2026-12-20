@@ -779,7 +779,8 @@ fn recover_open_runs(
 /// against the daily budget, matching the original behaviour.
 pub fn recover_reserved_attempts(connection: &Connection) -> StorageResult<()> {
     connection.execute(
-        "UPDATE attempts SET outcome='ambiguous' WHERE outcome='reserved'",
+        "UPDATE attempts SET outcome=CASE WHEN outcome='reserved' THEN 'ambiguous'
+            ELSE 'extra_interrupted' END WHERE outcome IN ('reserved','extra_reserved')",
         [],
     )?;
     Ok(())
@@ -1534,7 +1535,51 @@ pub fn recent_watches(connection: &Connection) -> StorageResult<Vec<WatchRow>> {
     Ok(rows)
 }
 
-/// Reserves one model attempt inside the daily budget.
+/// A budget of zero is unlimited. Still record the call but skip counting
+/// all of the owner's requests for the day when no ceiling is enforced.
+fn reserve_model_call(
+    connection: &mut Connection,
+    run_id: i64,
+    listing_id: Option<i64>,
+    cache_key: &str,
+    per_day: u32,
+) -> StorageResult<Option<i64>> {
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let now = Utc::now();
+    if per_day != 0 {
+        let day = now.date_naive();
+        let today = day.to_string();
+        let tomorrow = (day + chrono::Duration::days(1)).to_string();
+        if daily_attempt_count(&transaction, run_id, &today, &tomorrow)? >= i64::from(per_day) {
+            return Ok(None);
+        }
+    }
+    let outcome = if listing_id.is_some() {
+        "reserved"
+    } else {
+        "extra_reserved"
+    };
+    transaction.execute(
+        "INSERT INTO attempts(run_id,cache_key,started_at,outcome) VALUES (?,?,?,?)",
+        params![
+            run_id,
+            cache_key,
+            now.to_rfc3339_opts(SecondsFormat::Micros, false),
+            outcome
+        ],
+    )?;
+    let id = transaction.last_insert_rowid();
+    if let Some(listing_id) = listing_id {
+        transaction.execute(
+            "UPDATE run_items SET reason='retry_requires_confirmation' WHERE run_id=? AND listing_id=?",
+            params![run_id, listing_id],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(Some(id))
+}
+
 pub fn reserve_attempt(
     connection: &mut Connection,
     run_id: i64,
@@ -1542,35 +1587,16 @@ pub fn reserve_attempt(
     cache_key: &str,
     per_day: u32,
 ) -> StorageResult<Option<i64>> {
-    let now = Utc::now();
-    let day = now.date_naive();
-    let today = day.format("%Y-%m-%d").to_string();
-    let tomorrow = (day + chrono::Duration::days(1))
-        .format("%Y-%m-%d")
-        .to_string();
-    let transaction =
-        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let daily = daily_attempt_count(&transaction, run_id, &today, &tomorrow)?;
-    // A per-day budget of 0 means unlimited: attempts are still recorded.
-    if per_day != 0 && daily >= i64::from(per_day) {
-        transaction.commit()?;
-        return Ok(None);
-    }
-    transaction.execute(
-        "INSERT INTO attempts(run_id,cache_key,started_at,outcome) VALUES (?,?,?,'reserved')",
-        params![
-            run_id,
-            cache_key,
-            now.to_rfc3339_opts(SecondsFormat::Micros, false)
-        ],
-    )?;
-    let id = transaction.last_insert_rowid();
-    transaction.execute(
-        "UPDATE run_items SET reason='retry_requires_confirmation' WHERE run_id=? AND listing_id=?",
-        params![run_id, listing_id],
-    )?;
-    transaction.commit()?;
-    Ok(Some(id))
+    reserve_model_call(connection, run_id, Some(listing_id), cache_key, per_day)
+}
+
+pub fn reserve_extra_attempt(
+    connection: &mut Connection,
+    run_id: i64,
+    cache_key: &str,
+    per_day: u32,
+) -> StorageResult<Option<i64>> {
+    reserve_model_call(connection, run_id, None, cache_key, per_day)
 }
 
 fn daily_attempt_count(
@@ -1589,55 +1615,12 @@ fn daily_attempt_count(
     )?)
 }
 
-/// Reserves one additional model request (text-only retry or fallback
-/// model) inside the daily budget. Unlike the primary reservation it does
-/// not mark the card as requiring explicit retry confirmation.
-pub fn reserve_extra_attempt(
-    connection: &mut Connection,
-    run_id: i64,
-    cache_key: &str,
-    per_day: u32,
-) -> StorageResult<Option<i64>> {
-    let now = Utc::now();
-    let day = now.date_naive();
-    let today = day.format("%Y-%m-%d").to_string();
-    let tomorrow = (day + chrono::Duration::days(1))
-        .format("%Y-%m-%d")
-        .to_string();
-    let transaction =
-        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let daily = daily_attempt_count(&transaction, run_id, &today, &tomorrow)?;
-    if per_day != 0 && daily >= i64::from(per_day) {
-        transaction.commit()?;
-        return Ok(None);
-    }
-    transaction.execute(
-        "INSERT INTO attempts(run_id,cache_key,started_at,outcome) VALUES (?,?,?,'extra_reserved')",
-        params![
-            run_id,
-            cache_key,
-            now.to_rfc3339_opts(SecondsFormat::Micros, false)
-        ],
-    )?;
-    let id = transaction.last_insert_rowid();
-    transaction.commit()?;
-    Ok(Some(id))
-}
-
-/// Records the outcome of an additional model request.
-pub fn finish_extra_attempt(
-    connection: &Connection,
-    attempt_id: i64,
-    outcome: &str,
-    answered_model: Option<&str>,
-    fallback_reason: Option<&str>,
-    duration_ms: i64,
-) -> StorageResult<()> {
-    connection.execute(
-        "UPDATE attempts SET outcome=?, answered_model=?, fallback_reason=?, duration_ms=? WHERE id=?",
-        params![outcome, answered_model, fallback_reason, duration_ms, attempt_id],
-    )?;
-    Ok(())
+/// A fallback or text retry has its own timing and its own reservation.
+pub struct ExtraAttempt {
+    pub id: i64,
+    pub outcome: &'static str,
+    pub answered_model: Option<String>,
+    pub duration_ms: i64,
 }
 
 /// One run with aggregate counters, shaped exactly like the frontend expects.
@@ -2004,6 +1987,7 @@ pub fn set_item(
 pub fn finish_attempt(
     connection: &mut Connection,
     attempt_id: i64,
+    extras: &[ExtraAttempt],
     outcome: &str,
     cache_key: &str,
     result: Option<&str>,
@@ -2026,6 +2010,12 @@ pub fn finish_attempt(
         "UPDATE attempts SET outcome=?, answered_model=?, fallback_reason=?, duration_ms=? WHERE id=?",
         params![outcome, answered_model, fallback_reason, duration_ms, attempt_id],
     )?;
+    for extra in extras {
+        transaction.execute(
+            "UPDATE attempts SET outcome=?, answered_model=?, duration_ms=? WHERE id=? AND run_id=?",
+            params![extra.outcome, extra.answered_model, extra.duration_ms, extra.id, run_id],
+        )?;
+    }
     let mut fresh_result = false;
     if let Some(result) = result {
         transaction.execute(
