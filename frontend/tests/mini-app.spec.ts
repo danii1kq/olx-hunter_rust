@@ -96,6 +96,24 @@ test("избранное, фильтры и позиция после возвр
   expect(state.errors).toEqual([])
 })
 
+test("первая настройка использует hy4-flash и не допускает повтор той же модели", async ({ page }) => {
+  const state = await openHunter(page, { setup: false, active: false })
+  await page.getByLabel("Что ищем?").fill("ThinkPad T14")
+  await page.getByLabel("Город", { exact: true }).fill("Алматы")
+  await page.getByText("Расширенные", { exact: true }).click()
+  await expect(page.getByLabel("Основная модель")).toHaveValue("hy4-flash")
+  const fallback = page.getByLabel("Запасная модель")
+  await expect(fallback).toHaveValue("")
+  await fallback.fill(" hy4-flash ")
+  await page.getByText("Настроить поиск").click()
+  await expect(page.getByRole("alert")).toContainText("должна отличаться")
+  expect(state.commands).toEqual([])
+  await fallback.fill("")
+  await page.getByText("Настроить поиск").click()
+  await expect(page.locator(".setup-sheet")).toHaveCount(0)
+  expect(state.saved.ai).toMatchObject({ model: "hy4-flash", fallback_model: null })
+})
+
 test("первый вход, валидация, разовый поиск и наблюдение", async ({ page }) => {
   const state = await openHunter(page, { setup: false, active: false })
   await page.getByText("Настроить поиск").click()

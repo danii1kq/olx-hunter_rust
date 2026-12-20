@@ -21,8 +21,9 @@ max_navigations = 500
 watch_interval_seconds = 120
 
 [ai]
-model = "muse-ember-1.1-free"
-fallback_model = "hy4-flash"
+model = "hy4-flash"
+# Запасная модель по умолчанию выключена. При необходимости укажите другую доступную модель.
+# fallback_model = "..."
 # Лимиты запросов к модели; 0 означает безлимит.
 max_per_run = 20
 max_per_day = 50

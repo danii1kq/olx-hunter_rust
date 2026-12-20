@@ -313,9 +313,8 @@ impl Chat {
     async fn answer(&self, input: &Value) -> Result<Answer, Error> {
         let key = analysis::llm_api_key().ok_or(Error::Unavailable)?;
         // Text-only chat is independent of the user's photo analysis profile.
-        // Do not send the retired muse-ember-1.1-free as a first attempt.
         let body = json!({
-            "model":"hy4-flash", "max_tokens":950, "reasoning_effort":"none",
+            "model":crate::config::DEFAULT_MODEL, "max_tokens":950, "reasoning_effort":"none",
             "messages":[{"role":"system","content":POLICY},{"role":"user","content":input.to_string()}]
         });
         for attempt in 0..2 {

@@ -2826,7 +2826,9 @@ mod tests {
         });
         let analyser = analyser();
         analyser.fail_always.store(true, Ordering::SeqCst);
-        let mut request = ScanRequest::new(config(), db_path.clone());
+        let mut profile = config();
+        profile.ai.fallback_model = Some("test-backup".into());
+        let mut request = ScanRequest::new(profile, db_path.clone());
         request.use_ai = true;
         let first = run_scan(request.clone(), collector.clone(), analyser.clone(), None)
             .await
@@ -2864,7 +2866,7 @@ mod tests {
             let mock = analyser();
             mock.fail_always.store(true, Ordering::SeqCst);
             let mut limited = Config::from_toml(&format!(
-                "query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n[ai]\nworkers = 1\nfallback_model = \"hy4-flash\"\n{budget_line}\n"
+                "query = \"ThinkPad\"\ncity = \"Алматы\"\nmax_price_kzt = 200000\n[ai]\nworkers = 1\nfallback_model = \"test-backup\"\n{budget_line}\n"
             ))
             .unwrap();
             limited.ai.max_per_run = per_run;

@@ -4,6 +4,25 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+pub const DEFAULT_MODEL: &str = "hy4-flash";
+const RETIRED_MODEL: &str = "muse-ember-1.1-free";
+
+/// Legacy TOML, old clients and resumed runs can still send the former pair.
+/// Preserve explicit custom choices, including a distinct fallback.
+pub(crate) fn model_names<'a>(
+    primary: &'a str,
+    fallback: Option<&'a str>,
+) -> (&'a str, Option<&'a str>) {
+    let primary = match primary.trim() {
+        RETIRED_MODEL => DEFAULT_MODEL,
+        name => name,
+    };
+    let fallback = fallback.map(str::trim).filter(|&name| {
+        !name.is_empty() && name != RETIRED_MODEL && !(primary == DEFAULT_MODEL && name == primary)
+    });
+    (primary, fallback)
+}
+
 /// Settings for the language model analysis stage.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -11,7 +30,7 @@ pub struct AiConfig {
     #[serde(default = "default_model")]
     pub model: String,
     /// Used once when the primary model fails; `None` disables fallback.
-    #[serde(default = "default_fallback_model")]
+    #[serde(default)]
     pub fallback_model: Option<String>,
     /// Analysis budget per run; `0` means unlimited.
     #[serde(default = "default_max_per_run")]
@@ -27,7 +46,7 @@ impl Default for AiConfig {
     fn default() -> Self {
         Self {
             model: default_model(),
-            fallback_model: default_fallback_model(),
+            fallback_model: None,
             max_per_run: default_max_per_run(),
             max_per_day: default_max_per_day(),
             workers: default_workers(),
@@ -61,10 +80,7 @@ impl AiConfig {
 }
 
 fn default_model() -> String {
-    "muse-ember-1.1-free".into()
-}
-fn default_fallback_model() -> Option<String> {
-    Some("hy4-flash".into())
+    DEFAULT_MODEL.into()
 }
 fn default_max_per_run() -> u32 {
     20
@@ -247,6 +263,10 @@ impl Config {
         if !(15..=3600).contains(&self.watch_interval_seconds) {
             return Err("watch_interval_seconds должен быть от 15 до 3600".into());
         }
+        let (model, fallback) = model_names(&self.ai.model, self.ai.fallback_model.as_deref());
+        if model != self.ai.model || fallback != self.ai.fallback_model.as_deref() {
+            (self.ai.model, self.ai.fallback_model) = (model.into(), fallback.map(String::from));
+        }
         self.ai.validate()
     }
 
@@ -355,9 +375,39 @@ mod tests {
         assert_eq!(config.max_age_hours, 72);
         assert_eq!(config.min_score, 8);
         assert_eq!(config.max_pages, 50);
-        assert_eq!(config.ai.model, "muse-ember-1.1-free");
-        assert_eq!(config.ai.fallback_model.as_deref(), Some("hy4-flash"));
+        assert_eq!(config.ai.model, "hy4-flash");
+        assert_eq!(config.ai.fallback_model, None);
         assert_eq!(config.ai.workers, 8);
+    }
+
+    #[test]
+    fn retired_model_is_replaced_without_reenabling_fallback() {
+        let old =
+            format!("{MINIMAL}\n[ai]\nmodel=' muse-ember-1.1-free '\nfallback_model='hy4-flash'\n");
+        let config = Config::from_toml(&old).unwrap();
+        assert_eq!(config.ai, AiConfig::default());
+        let toml = toml::to_string(&config).unwrap();
+        assert!(!toml.contains("fallback_model"));
+        assert_eq!(Config::from_toml(&toml).unwrap().ai.fallback_model, None);
+        let archived = config
+            .to_profile_json()
+            .replace(DEFAULT_MODEL, RETIRED_MODEL);
+        assert_eq!(Config::from_profile_json(&archived).unwrap(), config);
+        assert_eq!(
+            model_names(RETIRED_MODEL, Some(" second ")),
+            (DEFAULT_MODEL, Some("second"))
+        );
+        assert_eq!(
+            model_names(" custom ", Some(RETIRED_MODEL)),
+            ("custom", None)
+        );
+        assert_eq!(
+            model_names("custom", Some(DEFAULT_MODEL)),
+            ("custom", Some(DEFAULT_MODEL))
+        );
+        assert!(
+            Config::from_toml(&format!("{MINIMAL}\n[ai]\nmodel='a'\nfallback_model='a'")).is_err()
+        );
     }
 
     #[test]

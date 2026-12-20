@@ -130,6 +130,10 @@ export function Settings({ activeConfig, profileIssue, startWithProfiles, open, 
     const parsedWatchInterval = Number.parseInt(watchInterval, 10)
     if (!query.trim()) return "Укажите, что хотите найти."
     if (!city.trim()) return "Укажите город."
+    const primary = model.trim() || defaultConfig.ai.model
+    const fallback = fallbackModel.trim() || null
+    if (primary === fallback) return "Запасная модель должна отличаться от основной. Можно оставить поле пустым."
+    if ([primary, fallback].includes("muse-ember-1.1-free")) return "Эта модель отключена. Выберите hy4-flash или другую доступную модель."
     if (parsedMinPrice !== null && (!Number.isFinite(parsedMinPrice) || parsedMinPrice <= 0)) return "Укажите положительную минимальную цену или оставьте поле пустым."
     if (parsedMaxPrice !== null && (!Number.isFinite(parsedMaxPrice) || parsedMaxPrice <= 0)) return "Укажите положительную максимальную цену или оставьте поле пустым."
     if (parsedMinPrice !== null && parsedMaxPrice !== null && parsedMinPrice > parsedMaxPrice) return "Минимальная цена больше максимальной."
@@ -163,8 +167,8 @@ export function Settings({ activeConfig, profileIssue, startWithProfiles, open, 
       condition: condition || null,
       ai: {
         ...initial.ai,
-        model: model.trim() || initial.ai.model,
-        fallback_model: fallbackModel.trim() ? fallbackModel.trim() : null,
+        model: primary,
+        fallback_model: fallback,
         workers: parsedWorkers,
       },
     }
@@ -413,10 +417,11 @@ export function Settings({ activeConfig, profileIssue, startWithProfiles, open, 
 
           <h3 className="form-section">Модель</h3>
           <div className="field-grid">
-            <label className="field"><span>Основная модель</span><input className="input" value={model} onChange={(e) => setModel(e.target.value)} /></label>
-            <label className="field"><span>Запасная модель</span><small>Если основная не ответит. Пусто - без повторной попытки</small><input className="input" value={fallbackModel} onChange={(e) => setFallbackModel(e.target.value)} placeholder="hy4-flash" /></label>
+            <label className="field"><span>Основная модель</span><input className="input" value={model} onChange={(e) => setModel(e.target.value)} placeholder={defaultConfig.ai.model} /></label>
+            <label className="field"><span>Запасная модель</span><input className="input" value={fallbackModel} onChange={(e) => setFallbackModel(e.target.value)} placeholder="Отключена" /></label>
             {!telegram && <label className="field field-wide"><span>Ключ API {hasKey && <span className="key-status"><Check size={14} /> ключ сохранён</span>}</span><input className="input" type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)} placeholder={hasKey ? "Оставьте пустым, чтобы сохранить текущий" : "Вставьте ключ"} /></label>}
           </div>
+          <p className="form-hint">Если основная модель не справится, запрос к запасной тоже расходует лимит.</p>
           {telegram && <p className="form-hint with-icon"><LockKeyhole size={15} />Ключ модели задаётся на сервере.</p>}
           </details>
           {!required && isAdmin && <button className="settings-link" type="button" onClick={() => setScreen("admin")}>
