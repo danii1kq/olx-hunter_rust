@@ -784,21 +784,29 @@ async fn flush_market_observations(db_path: &Path, batch: &mut Vec<Listing>) {
     if rows.is_empty() {
         return;
     }
-    let affected: Vec<String> = rows
-        .iter()
-        .filter_map(|row| row.base_model_key.clone())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let db = db_path.to_path_buf();
-    if let Err(error) = db_call(&db, move |connection| {
+    if let Err(error) = db_call(db_path, move |connection| {
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut affected = HashSet::new();
+        let mut previous = transaction.prepare_cached(
+            "SELECT base_model_key FROM market_observations
+             WHERE url=? AND base_model_key IS NOT NULL AND base_model_key IS NOT ?",
+        )?;
         for row in &rows {
-            storage::upsert_market_observation(&transaction, row)?;
+            // A corrected title can move an offer out of its old comparison group.
+            let old_key = previous
+                .query_row(rusqlite::params![row.url, row.base_model_key], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?;
+            if storage::upsert_market_observation(&transaction, row)? {
+                affected.extend(old_key);
+                affected.extend(row.base_model_key.clone());
+            }
         }
+        drop(previous);
+        crate::market::recompute_models_market(&transaction, &affected, "search")?;
         transaction.commit()?;
-        crate::market::recompute_models_market(connection, &affected, "search")?;
         Ok(())
     })
     .await
@@ -4074,6 +4082,63 @@ mod tests {
             });
             Box::pin(async { SearchResult::default() })
         }
+    }
+
+    #[tokio::test]
+    async fn market_batch_skips_unchanged_rows_and_refreshes_both_models_on_correction() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hunter.sqlite3");
+        prepare_database(db.clone(), false).await.unwrap();
+        let gpu = |id, title: &str| Listing {
+            url: format!("https://www.olx.kz/d/obyavlenie/card-ID{id}.html"),
+            title: title.into(),
+            price_kzt: Some(170_000),
+            city: Some("Алматы".into()),
+            published_at: Some(Utc::now()),
+            ..Default::default()
+        };
+        let targets = [gpu(1, "RTX 4060 8GB"), gpu(2, "RTX 3060 8GB")];
+        db_call(&db, move |c| {
+            let run = storage::start_run(c, &config(), None)?;
+            for listing in &targets {
+                storage::save_item(c, run, listing, None, None, None, false)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let mut offer = gpu(3, "RTX 4060 8GB");
+        flush_market_observations(&db, &mut vec![offer.clone()]).await;
+        let changes = db_call(&db, |c| {
+            assert_eq!(
+                c.query_row("SELECT count(market_json) FROM run_items", [], |r| r
+                    .get::<_, i64>(0))?,
+                1
+            );
+            Ok(c.total_changes())
+        })
+        .await
+        .unwrap();
+        flush_market_observations(&db, &mut vec![offer.clone()]).await;
+        db_call(&db, move |c| {
+            assert_eq!(c.total_changes(), changes);
+            c.execute("UPDATE run_items SET market_json=NULL", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        offer.title = "RTX 3060 8GB".into();
+        flush_market_observations(&db, &mut vec![offer]).await;
+        db_call(&db, |c| {
+            assert_eq!(
+                c.query_row("SELECT count(market_json) FROM run_items", [], |r| r
+                    .get::<_, i64>(0))?,
+                2
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

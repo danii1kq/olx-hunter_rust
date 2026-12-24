@@ -1429,8 +1429,8 @@ pub fn recompute_all_run_markets(
 /// the indexed run_items.base_model_key column. Used after normal search
 /// observations arrive.
 pub fn recompute_models_market(
-    connection: &mut Connection,
-    base_model_keys: &[String],
+    transaction: &rusqlite::Transaction<'_>,
+    base_model_keys: &HashSet<String>,
     source: &str,
 ) -> storage::StorageResult<usize> {
     if base_model_keys.is_empty() {
@@ -1438,30 +1438,27 @@ pub fn recompute_models_market(
     }
     let now = timestamp();
     let mut updated = 0usize;
-    let transaction =
-        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     for base_key in base_model_keys {
+        let contexts = storage::run_items_market_context_for_model(transaction, base_key)?;
+        if contexts.is_empty() {
+            continue;
+        }
         let snapshots =
-            storage::market_observation_snapshots_for_model(&transaction, base_key, &now)?;
+            storage::market_observation_snapshots_for_model(transaction, base_key, &now)?;
         let index = MarketIndex::from_snapshots(&snapshots);
-        for (run_id, listing_id, snapshot, profile, _) in
-            storage::run_items_market_context_for_model(&transaction, base_key)?
-        {
+        for (run_id, listing_id, snapshot, profile, _) in contexts {
             let Ok(listing) = serde_json::from_str::<Listing>(&snapshot) else {
                 continue;
             };
             let Ok(config) = Config::from_profile_json(&profile) else {
                 continue;
             };
-            let identity = recognize(&listing);
-            storage::update_run_item_identity_columns(&transaction, run_id, listing_id, &identity)?;
             let assessment = index.assess(&listing, &config.city, listing.price_kzt, source);
             let json = serde_json::to_string(&assessment)?;
-            storage::update_run_item_market(&transaction, run_id, listing_id, &json)?;
+            storage::update_run_item_market(transaction, run_id, listing_id, &json)?;
             updated += 1;
         }
     }
-    transaction.commit()?;
     Ok(updated)
 }
 
@@ -1798,6 +1795,10 @@ pub async fn refresh_market_for_listing(
     let refreshed_for_db = refreshed_at.clone();
     let expires_for_db = expires_at.clone();
     let assessment = market_db(&db_path, move |connection| {
+        // Commit the sample, freshness marker and affected cards together.
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let connection = &transaction;
         for row in &rows {
             storage::upsert_market_observation(connection, row)?;
         }
@@ -1847,6 +1848,7 @@ pub async fn refresh_market_for_listing(
             index.assess(&target_for_db, &city_for_db, target_for_db.price_kzt, "olx");
         target_assessment.expires_at = expiry_after(&refreshed_for_db);
         target_assessment.updated_at = refreshed_for_db.clone();
+        transaction.commit()?;
         Ok(target_assessment)
     })
     .await?;

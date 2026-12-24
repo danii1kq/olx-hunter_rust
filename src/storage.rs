@@ -3094,20 +3094,15 @@ pub fn update_market_observation_identity(
     Ok(())
 }
 
+/// Returns true only when the row was inserted or refreshed.
 pub fn upsert_market_observation(
     connection: &Connection,
     row: &MarketObservationRow,
-) -> StorageResult<()> {
+) -> StorageResult<bool> {
     // Watch cycles re-read the same listings every interval. Rewriting an
     // unchanged observation only to bump `last_seen_at` wastes WAL bandwidth,
     // so refresh the row at most once an hour unless its content changed.
-    let reseen_cutoff = chrono::DateTime::parse_from_rfc3339(&row.last_seen_at)
-        .ok()
-        .map(|date| {
-            (date - chrono::Duration::hours(1)).to_rfc3339_opts(SecondsFormat::Micros, false)
-        })
-        .unwrap_or_default();
-    connection.execute(
+    let mut statement = connection.prepare_cached(
         "INSERT INTO market_observations(
              model_key, base_model_key, url, olx_id, city, price_kzt, published_at,
              seller_id, snapshot, source, observed_at, last_seen_at, expires_at,
@@ -3136,30 +3131,36 @@ pub fn upsert_market_observation(
             OR excluded.price_kzt IS NOT market_observations.price_kzt
             OR excluded.model_key IS NOT market_observations.model_key
             OR excluded.base_model_key IS NOT market_observations.base_model_key
-            OR market_observations.last_seen_at < ?",
-        params![
-            row.model_key,
-            row.base_model_key,
-            row.url,
-            row.olx_id,
-            row.city,
-            row.price_kzt,
-            row.published_at,
-            row.seller_id,
-            row.snapshot,
-            row.source,
-            row.observed_at,
-            row.last_seen_at,
-            row.expires_at,
-            row.product_type,
-            row.category_id,
-            row.specs_json,
-            row.identity_json,
-            row.recognition_version,
-            reseen_cutoff
-        ],
+            OR excluded.published_at IS NOT market_observations.published_at
+            OR excluded.seller_id IS NOT market_observations.seller_id
+            OR excluded.category_id IS NOT market_observations.category_id
+            OR excluded.product_type IS NOT market_observations.product_type
+            OR excluded.recognition_version IS NOT market_observations.recognition_version
+            OR excluded.specs_json IS NOT market_observations.specs_json
+            OR excluded.identity_json IS NOT market_observations.identity_json
+            OR unixepoch(excluded.last_seen_at) >= unixepoch(market_observations.last_seen_at) + 3600",
     )?;
-    Ok(())
+    let written = statement.execute(params![
+        row.model_key,
+        row.base_model_key,
+        row.url,
+        row.olx_id,
+        row.city,
+        row.price_kzt,
+        row.published_at,
+        row.seller_id,
+        row.snapshot,
+        row.source,
+        row.observed_at,
+        row.last_seen_at,
+        row.expires_at,
+        row.product_type,
+        row.category_id,
+        row.specs_json,
+        row.identity_json,
+        row.recognition_version
+    ])?;
+    Ok(written != 0)
 }
 
 pub fn market_observation_snapshots(connection: &Connection) -> StorageResult<Vec<String>> {
@@ -4756,10 +4757,10 @@ mod tests {
             last_seen_at: "2026-12-24T10:00:00.000000+00:00".into(),
             expires_at: "2027-01-23T10:00:00.000000+00:00".into(),
         };
-        upsert_market_observation(&connection, &row).unwrap();
+        assert!(upsert_market_observation(&connection, &row).unwrap());
         row.last_seen_at = "2026-12-24T10:01:00.000000+00:00".into();
         row.expires_at = "2027-01-23T10:01:00.000000+00:00".into();
-        upsert_market_observation(&connection, &row).unwrap();
+        assert!(!upsert_market_observation(&connection, &row).unwrap());
         assert_eq!(
             all_market_observations(&connection).unwrap()[0].last_seen_at,
             "2026-12-24T10:00:00.000000+00:00"
@@ -4773,10 +4774,16 @@ mod tests {
         );
         row.snapshot = "{\"title\":\"RTX 4070 Ti\"}".into();
         row.last_seen_at = "2026-12-24T12:01:00.000000+00:00".into();
-        upsert_market_observation(&connection, &row).unwrap();
+        assert!(upsert_market_observation(&connection, &row).unwrap());
+        row.recognition_version += 1;
+        assert!(upsert_market_observation(&connection, &row).unwrap());
+        row.last_seen_at = "2026-12-24T18:00:59+05:00".into();
+        assert!(!upsert_market_observation(&connection, &row).unwrap());
+        row.last_seen_at = "2026-12-24T18:01:00+05:00".into();
+        assert!(upsert_market_observation(&connection, &row).unwrap());
         assert_eq!(
             all_market_observations(&connection).unwrap()[0].last_seen_at,
-            "2026-12-24T12:01:00.000000+00:00"
+            "2026-12-24T18:01:00+05:00"
         );
     }
 
