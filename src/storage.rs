@@ -3098,6 +3098,15 @@ pub fn upsert_market_observation(
     connection: &Connection,
     row: &MarketObservationRow,
 ) -> StorageResult<()> {
+    // Watch cycles re-read the same listings every interval. Rewriting an
+    // unchanged observation only to bump `last_seen_at` wastes WAL bandwidth,
+    // so refresh the row at most once an hour unless its content changed.
+    let reseen_cutoff = chrono::DateTime::parse_from_rfc3339(&row.last_seen_at)
+        .ok()
+        .map(|date| {
+            (date - chrono::Duration::hours(1)).to_rfc3339_opts(SecondsFormat::Micros, false)
+        })
+        .unwrap_or_default();
     connection.execute(
         "INSERT INTO market_observations(
              model_key, base_model_key, url, olx_id, city, price_kzt, published_at,
@@ -3120,7 +3129,14 @@ pub fn upsert_market_observation(
              category_id=excluded.category_id,
              specs_json=excluded.specs_json,
              identity_json=excluded.identity_json,
-             recognition_version=excluded.recognition_version",
+             recognition_version=excluded.recognition_version
+         WHERE excluded.snapshot <> market_observations.snapshot
+            OR excluded.city IS NOT market_observations.city
+            OR excluded.olx_id IS NOT market_observations.olx_id
+            OR excluded.price_kzt IS NOT market_observations.price_kzt
+            OR excluded.model_key IS NOT market_observations.model_key
+            OR excluded.base_model_key IS NOT market_observations.base_model_key
+            OR market_observations.last_seen_at < ?",
         params![
             row.model_key,
             row.base_model_key,
@@ -3139,7 +3155,8 @@ pub fn upsert_market_observation(
             row.category_id,
             row.specs_json,
             row.identity_json,
-            row.recognition_version
+            row.recognition_version,
+            reseen_cutoff
         ],
     )?;
     Ok(())
@@ -4712,6 +4729,55 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("hunter.sqlite3");
         (dir, path)
+    }
+
+    #[test]
+    fn unchanged_observation_skips_frequent_reseen_writes() {
+        let (_dir, path) = temp_db();
+        initialize(&path).unwrap();
+        let connection = connect(&path).unwrap();
+        let mut row = MarketObservationRow {
+            url: "https://www.olx.kz/d/obyavlenie/x-ID1.html".into(),
+            olx_id: Some("1".into()),
+            model_key: "gpu:rtx:4070".into(),
+            base_model_key: Some("gpu:rtx:4070".into()),
+            product_type: "gpu".into(),
+            category_id: Some(38),
+            specs_json: "{}".into(),
+            identity_json: "{}".into(),
+            recognition_version: 6,
+            city: Some("Алматы".into()),
+            price_kzt: 250_000,
+            published_at: Some("2026-12-24T09:00:00+00:00".into()),
+            seller_id: Some("s1".into()),
+            snapshot: "{\"title\":\"RTX 4070\"}".into(),
+            source: "search".into(),
+            observed_at: "2026-12-24T10:00:00.000000+00:00".into(),
+            last_seen_at: "2026-12-24T10:00:00.000000+00:00".into(),
+            expires_at: "2027-01-23T10:00:00.000000+00:00".into(),
+        };
+        upsert_market_observation(&connection, &row).unwrap();
+        row.last_seen_at = "2026-12-24T10:01:00.000000+00:00".into();
+        row.expires_at = "2027-01-23T10:01:00.000000+00:00".into();
+        upsert_market_observation(&connection, &row).unwrap();
+        assert_eq!(
+            all_market_observations(&connection).unwrap()[0].last_seen_at,
+            "2026-12-24T10:00:00.000000+00:00"
+        );
+        row.last_seen_at = "2026-12-24T12:00:00.000000+00:00".into();
+        row.expires_at = "2027-01-23T12:00:00.000000+00:00".into();
+        upsert_market_observation(&connection, &row).unwrap();
+        assert_eq!(
+            all_market_observations(&connection).unwrap()[0].last_seen_at,
+            "2026-12-24T12:00:00.000000+00:00"
+        );
+        row.snapshot = "{\"title\":\"RTX 4070 Ti\"}".into();
+        row.last_seen_at = "2026-12-24T12:01:00.000000+00:00".into();
+        upsert_market_observation(&connection, &row).unwrap();
+        assert_eq!(
+            all_market_observations(&connection).unwrap()[0].last_seen_at,
+            "2026-12-24T12:01:00.000000+00:00"
+        );
     }
 
     fn listing(index: i64) -> Listing {
