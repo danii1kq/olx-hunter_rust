@@ -112,6 +112,11 @@ static DB_DIAGNOSTICS_BY_PATH: once_cell::sync::Lazy<Mutex<HashMap<PathBuf, Arc<
     once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
 static DB_QUEUES: once_cell::sync::Lazy<AsyncMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> =
     once_cell::sync::Lazy::new(|| AsyncMutex::new(HashMap::new()));
+// Keep one SQLite connection per database path. In WAL mode opening and
+// closing a connection on every call recreates and reinitializes the
+// `-shm`/`-wal` sidecars, which turns idle polling into continuous disk writes.
+static DB_CONNECTIONS: once_cell::sync::Lazy<AsyncMutex<HashMap<PathBuf, Arc<Mutex<Connection>>>>> =
+    once_cell::sync::Lazy::new(|| AsyncMutex::new(HashMap::new()));
 
 fn diagnostics_for(path: &Path) -> Arc<DbDiagnostics> {
     let mut map = DB_DIAGNOSTICS_BY_PATH.lock().expect("db diagnostics mutex");
@@ -127,6 +132,26 @@ async fn db_queue(path: &Path) -> Arc<AsyncMutex<()>> {
         .entry(key)
         .or_insert_with(|| Arc::new(AsyncMutex::new(())))
         .clone()
+}
+
+async fn db_connection(path: &Path) -> Result<Arc<Mutex<Connection>>, ServiceError> {
+    let key = path.to_path_buf();
+    let mut connections = DB_CONNECTIONS.lock().await;
+    if !path.exists() {
+        connections.remove(&key);
+    }
+    if let Some(connection) = connections.get(&key) {
+        return Ok(connection.clone());
+    }
+    let connection = Arc::new(Mutex::new(storage::connect(&key)?));
+    connections.insert(key, connection.clone());
+    Ok(connection)
+}
+
+/// Drops the cached connection so schema migrations can switch journal modes.
+async fn db_connection_close(path: &Path) {
+    let mut connections = DB_CONNECTIONS.lock().await;
+    connections.remove(path);
 }
 
 fn sqlite_busy(error: &rusqlite::Error) -> bool {
@@ -236,15 +261,18 @@ where
     let diagnostics = diagnostics_for(&path);
     let queue = db_queue(&path).await;
     let _guard = queue.lock().await;
+    let connection = db_connection(&path).await?;
     tokio::task::spawn_blocking(move || {
         let mut work = work;
         let mut retry_index = 0usize;
         loop {
             let started = Instant::now();
-            let outcome = (|| {
-                let mut connection = storage::connect(&path)?;
+            let outcome: Result<T, ServiceError> = {
+                let mut connection = connection
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 work(&mut connection)
-            })();
+            };
             record_db_duration(&diagnostics, started.elapsed().as_millis() as u64);
             match outcome {
                 Ok(value) => return Ok(value),
@@ -295,11 +323,15 @@ pub async fn prepare_database(path: PathBuf, recover: bool) -> Result<(), Servic
     match ScanLock::acquire(&lock_path) {
         Ok(_lock) => {
             let init_path = path.clone();
-            db_call(&path, move |_| {
-                storage::initialize(&init_path)?;
-                Ok(())
-            })
-            .await?;
+            let queue = db_queue(&path).await;
+            let guard = queue.lock().await;
+            db_connection_close(&path).await;
+            tokio::task::spawn_blocking(move || storage::initialize(&init_path))
+                .await
+                .map_err(|error| {
+                    ServiceError::Message(format!("фоновая задача упала: {error}"))
+                })??;
+            drop(guard);
             db_call(&path, move |connection| {
                 crate::market::ensure_market_backfill(connection)?;
                 Ok(())
@@ -2526,6 +2558,22 @@ mod tests {
     use super::*;
     use crate::analysis::{AnalyseFuture, Verdict};
     use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn db_calls_reuse_one_connection_per_path() {
+        let dir =
+            std::env::temp_dir().join(format!("olx-hunter-db-reuse-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("hunter.sqlite3");
+        prepare_database(db.clone(), false).await.unwrap();
+        let first = db_connection(&db).await.unwrap();
+        let second = db_connection(&db).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        drop(first);
+        drop(second);
+        db_connection_close(&db).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     struct MockCollector {
         calls: AtomicUsize,
