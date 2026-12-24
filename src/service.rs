@@ -110,12 +110,9 @@ struct DbDiagnostics {
 
 static DB_DIAGNOSTICS_BY_PATH: once_cell::sync::Lazy<Mutex<HashMap<PathBuf, Arc<DbDiagnostics>>>> =
     once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
-static DB_QUEUES: once_cell::sync::Lazy<AsyncMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> =
-    once_cell::sync::Lazy::new(|| AsyncMutex::new(HashMap::new()));
-// Keep one SQLite connection per database path. In WAL mode opening and
-// closing a connection on every call recreates and reinitializes the
-// `-shm`/`-wal` sidecars, which turns idle polling into continuous disk writes.
-static DB_CONNECTIONS: once_cell::sync::Lazy<AsyncMutex<HashMap<PathBuf, Arc<Mutex<Connection>>>>> =
+// One connection per path keeps the WAL open between calls. Its mutex is also the queue.
+type DbSlot = Arc<AsyncMutex<Option<Connection>>>;
+static DB_QUEUES: once_cell::sync::Lazy<AsyncMutex<HashMap<PathBuf, DbSlot>>> =
     once_cell::sync::Lazy::new(|| AsyncMutex::new(HashMap::new()));
 
 fn diagnostics_for(path: &Path) -> Arc<DbDiagnostics> {
@@ -125,33 +122,9 @@ fn diagnostics_for(path: &Path) -> Arc<DbDiagnostics> {
         .clone()
 }
 
-async fn db_queue(path: &Path) -> Arc<AsyncMutex<()>> {
-    let key = path.to_path_buf();
+async fn db_queue(path: &Path) -> DbSlot {
     let mut queues = DB_QUEUES.lock().await;
-    queues
-        .entry(key)
-        .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-        .clone()
-}
-
-async fn db_connection(path: &Path) -> Result<Arc<Mutex<Connection>>, ServiceError> {
-    let key = path.to_path_buf();
-    let mut connections = DB_CONNECTIONS.lock().await;
-    if !path.exists() {
-        connections.remove(&key);
-    }
-    if let Some(connection) = connections.get(&key) {
-        return Ok(connection.clone());
-    }
-    let connection = Arc::new(Mutex::new(storage::connect(&key)?));
-    connections.insert(key, connection.clone());
-    Ok(connection)
-}
-
-/// Drops the cached connection so schema migrations can switch journal modes.
-async fn db_connection_close(path: &Path) {
-    let mut connections = DB_CONNECTIONS.lock().await;
-    connections.remove(path);
+    queues.entry(path.to_owned()).or_default().clone()
 }
 
 fn sqlite_busy(error: &rusqlite::Error) -> bool {
@@ -259,20 +232,22 @@ where
 {
     let path = path.to_path_buf();
     let diagnostics = diagnostics_for(&path);
-    let queue = db_queue(&path).await;
-    let _guard = queue.lock().await;
-    let connection = db_connection(&path).await?;
+    // Cancellation of the caller must not release the slot while SQLite is still working.
+    let mut slot = db_queue(&path).await.lock_owned().await;
     tokio::task::spawn_blocking(move || {
+        if !path.exists() {
+            *slot = None;
+        }
         let mut work = work;
         let mut retry_index = 0usize;
         loop {
             let started = Instant::now();
-            let outcome: Result<T, ServiceError> = {
-                let mut connection = connection
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                work(&mut connection)
-            };
+            let outcome = (|| {
+                if slot.is_none() {
+                    *slot = Some(storage::connect(&path)?);
+                }
+                work(slot.as_mut().expect("open database connection"))
+            })();
             record_db_duration(&diagnostics, started.elapsed().as_millis() as u64);
             match outcome {
                 Ok(value) => return Ok(value),
@@ -323,16 +298,8 @@ pub async fn prepare_database(path: PathBuf, recover: bool) -> Result<(), Servic
     match ScanLock::acquire(&lock_path) {
         Ok(_lock) => {
             let init_path = path.clone();
-            let queue = db_queue(&path).await;
-            let guard = queue.lock().await;
-            db_connection_close(&path).await;
-            tokio::task::spawn_blocking(move || storage::initialize(&init_path))
-                .await
-                .map_err(|error| {
-                    ServiceError::Message(format!("фоновая задача упала: {error}"))
-                })??;
-            drop(guard);
             db_call(&path, move |connection| {
+                storage::initialize_connection(&init_path, connection)?;
                 crate::market::ensure_market_backfill(connection)?;
                 Ok(())
             })
@@ -424,12 +391,8 @@ pub async fn run_scan(
     }
     let _lock = ScanLock::acquire(&db_path.parent().unwrap_or(Path::new(".")).join("scan.lock"))?;
     let init_path = db_path.clone();
-    db_call(&db_path, move |_| {
-        storage::initialize(&init_path)?;
-        Ok(())
-    })
-    .await?;
     db_call(&db_path, move |connection| {
+        storage::initialize_connection(&init_path, connection)?;
         crate::market::ensure_market_backfill(connection)?;
         Ok(())
     })
@@ -2387,12 +2350,8 @@ pub async fn reanalyze_listing(
 ) -> Result<(), ServiceError> {
     let _lock = ScanLock::acquire(&db_path.parent().unwrap_or(Path::new(".")).join("scan.lock"))?;
     let init_path = db_path.clone();
-    db_call(&db_path, move |_| {
-        storage::initialize(&init_path)?;
-        Ok(())
-    })
-    .await?;
     let (config, snapshot) = db_call(&db_path, move |connection| {
+        storage::initialize_connection(&init_path, connection)?;
         let run = storage::find_run(connection, run_id)?
             .ok_or_else(|| ServiceError::Message("Запуск не найден".into()))?;
         let mut config = Config::from_profile_json(&run.profile).map_err(ServiceError::Message)?;
@@ -2574,12 +2533,26 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("hunter.sqlite3");
         prepare_database(db.clone(), false).await.unwrap();
-        let first = db_connection(&db).await.unwrap();
-        let second = db_connection(&db).await.unwrap();
-        assert!(Arc::ptr_eq(&first, &second));
-        drop(first);
-        drop(second);
-        db_connection_close(&db).await;
+        db_call(&db, |c| {
+            c.execute_batch(
+                "CREATE TEMP TABLE probe(id); INSERT INTO probe VALUES(7); PRAGMA user_version=17;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        prepare_database(db.clone(), false).await.unwrap();
+        db_call(&db, |c| {
+            assert_eq!(storage::schema_version(c)?, storage::SCHEMA_VERSION);
+            assert_eq!(
+                c.query_row("SELECT id FROM probe", [], |row| row.get::<_, i64>(0))?,
+                7
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        db_queue(&db).await.lock().await.take();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

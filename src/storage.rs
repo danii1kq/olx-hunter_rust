@@ -329,8 +329,12 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
         std::fs::create_dir_all(parent)
             .map_err(|error| StorageError::Message(error.to_string()))?;
     }
-    let mut connection = connect(path)?;
-    let version = schema_version(&connection)?;
+    initialize_connection(path, &mut connect(path)?)
+}
+
+/// Use the worker's existing connection while holding the scan lock.
+pub(crate) fn initialize_connection(path: &Path, connection: &mut Connection) -> StorageResult<()> {
+    let version = schema_version(connection)?;
     if version == SCHEMA_VERSION {
         return Ok(());
     }
@@ -354,7 +358,7 @@ pub fn initialize(path: &Path) -> StorageResult<()> {
             suffix
         ));
         if !backup_path.exists() {
-            backup_with_check(&connection, &backup_path)?;
+            backup_with_check(connection, &backup_path)?;
         }
     }
     connection.pragma_update(None, "journal_mode", "WAL")?;
