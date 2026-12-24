@@ -67,7 +67,8 @@ pub fn max_job_attempts() -> i64 {
 }
 
 pub fn worker_poll_ms() -> u64 {
-    env_i64("OLX_MARKET_WORKER_POLL_MS", 100, 10, 10_000) as u64
+    // New jobs signal Notify immediately. Only delayed retries need an idle poll.
+    env_i64("OLX_MARKET_WORKER_POLL_MS", 1_000, 10, 10_000) as u64
 }
 
 pub fn retry_delay_seconds(attempt: i64) -> i64 {
