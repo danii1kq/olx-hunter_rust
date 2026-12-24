@@ -2851,6 +2851,20 @@ mod tests {
     }
 
     #[test]
+    fn repeated_gpu_names_are_not_mixed_models() {
+        let identify = |title: &str| {
+            recognize(&Listing {
+                title: title.into(),
+                price_kzt: Some(250_000),
+                ..Default::default()
+            })
+        };
+        assert!(!identify("RTX 4070 Ti Super / rtx4070 ti super 16GB").multiple_models);
+        assert!(identify("RTX 4070 12GB / RTX 4070 Ti 12GB").multiple_models);
+        assert!(identify("RX 6700 XT 12GB / RX 7700 XT 12GB").multiple_models);
+    }
+
+    #[test]
     fn gpu_market_buckets_keep_model_vram_variant_condition_and_format_separate() {
         let used = serde_json::json!({"state": "Б/у", "subcategory": "Видеокарты"});
         let new = serde_json::json!({"state": "Новый", "subcategory": "Видеокарты"});

@@ -16,7 +16,7 @@ use super::normalize::{
     join_variant, latin_text, lower, model_tokens, parse_wattage, raw_tokens, variant_token_list,
 };
 
-static GPU_MODEL_RE: Lazy<Regex> = Lazy::new(|| {
+pub(super) static GPU_MODEL_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
         r"(?i)\b(rtx|gtx|rx)\s*[-]?\s*(\d{3,4})\s*(ti\s*super|super\s*ti|ti|super|xtx|xt|gre)?\b",
     )
@@ -35,6 +35,7 @@ static CPU_MODEL_RE: Lazy<Regex> = Lazy::new(|| {
 });
 
 pub fn detect_component_type(title: &str) -> &'static str {
+    static RAM_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\bram\b").expect("valid regex"));
     let text = lower(title);
     if text.contains("видеокарт")
         || text.contains("graphics card")
@@ -55,7 +56,7 @@ pub fn detect_component_type(title: &str) -> &'static str {
         || text.contains("ddr3")
         || text.contains("ddr4")
         || text.contains("ddr5")
-        || Regex::new(r"(?i)\bram\b").is_ok_and(|regex| regex.is_match(&text))
+        || RAM_RE.is_match(&text)
     {
         "ram"
     } else if text.contains("процессор") || text.contains(" cpu") || CPU_MODEL_RE.is_match(&text)

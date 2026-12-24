@@ -335,30 +335,21 @@ fn variant_signature(text: &str) -> String {
 fn has_multiple_models(title: &str, identity: &ProductIdentity) -> bool {
     let lowered = normalize::lower(title);
     if identity.product_type == "gpu" {
-        let mut models = std::collections::HashSet::new();
-        for captures in Regex::new(r"(?i)\b(rtx|gtx|rx)\s*[-]?\s*(\d{3,4})\s*(ti\s*super|super\s*ti|ti|super|xtx|xt|gre)?\b")
-            .ok()
-            .into_iter()
-            .flat_map(|regex| {
-                regex
-                    .captures_iter(title)
-                    .map(|captures| {
-                        format!(
-                            "{}{}{}",
-                            captures[1].to_lowercase(),
-                            &captures[2],
-                            captures
-                                .get(3)
-                                .map(|m| m.as_str().to_lowercase().replace(' ', ""))
-                                .unwrap_or_default()
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
+        let mut models = components::GPU_MODEL_RE
+            .captures_iter(title)
+            .map(|captures| {
+                (
+                    captures[1].to_lowercase(),
+                    captures.get(2).expect("GPU number").as_str(),
+                    captures
+                        .get(3)
+                        .map(|m| m.as_str().to_lowercase().replace(' ', "")),
+                )
+            });
+        if models
+            .next()
+            .is_some_and(|first| models.any(|model| model != first))
         {
-            models.insert(captures);
-        }
-        if models.len() > 1 {
             return true;
         }
         if matches!(identity.brand.as_deref(), Some("nvidia")) && lowered.contains("amd") {
@@ -420,16 +411,15 @@ fn has_multiple_models(title: &str, identity: &ProductIdentity) -> bool {
         }
         // Mixed Apple generations without repeated "iPhone" words.
         if identity.brand.as_deref() == Some("apple") {
-            let gens: std::collections::HashSet<String> = Regex::new(r"(?i)\biphone\s*(\d{1,2})\b")
-                .ok()
-                .map(|regex| {
-                    regex
-                        .captures_iter(&lowered)
-                        .map(|captures| captures[1].to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
-            if gens.len() > 1 {
+            static IPHONE_NUMBER_RE: Lazy<Regex> =
+                Lazy::new(|| Regex::new(r"(?i)\biphone\s*(\d{1,2})\b").expect("valid regex"));
+            let mut gens = IPHONE_NUMBER_RE
+                .captures_iter(&lowered)
+                .map(|c| c.extract::<1>().1[0]);
+            if gens
+                .next()
+                .is_some_and(|first| gens.any(|gen_id| gen_id != first))
+            {
                 return true;
             }
         }
